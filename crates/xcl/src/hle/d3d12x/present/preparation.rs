@@ -74,7 +74,10 @@ pub(crate) fn before_guest(boot: &Boot) -> Result<(), String> {
         Some(hwnd)
     } else { None };
     let result = std::thread::scope(|scope| {
-        let worker = scope.spawn(|| prepare_for_launch(root, &progress));
+        // (history preparation builds pipelines on this thread: the workers' stack)
+        let worker = crate::shaders::worker_thread("xcl-prepare".into())
+            .spawn_scoped(scope, || prepare_for_launch(root, &progress))
+            .expect("the shader preparation thread");
         // (a line every 5 s: a log that stands still for long reads as a frozen process)
         let (began, mut said) = (Instant::now(), Instant::now());
         while !worker.is_finished() {

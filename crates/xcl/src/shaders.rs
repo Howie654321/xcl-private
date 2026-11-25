@@ -13,6 +13,7 @@ use std::sync::Mutex;
 
 use crate::gpu::{dxbc, pack, rdna2, recomp, shader, xbox};
 use crate::hle::d3d12x::gfx_records;
+use crate::hle::d3d12x::pso_async::WORKER_STACK;
 pub(crate) mod pso_corpus;
 pub(crate) mod pipeline_library;
 mod milestone;
@@ -1198,7 +1199,9 @@ pub fn run(path: &Path, args: &[String]) -> i32 {
         }
     };
     if let Some((manifest, cutoff)) = milestone {
-        return match milestone::run(&input, manifest, cutoff, runtime_windows(), opts.split) {
+        // it translates and builds on its thread: the workers' stack
+        let windows = runtime_windows();
+        return match on_worker_stack("xcl-milestone", || milestone::run(&input, manifest, cutoff, windows, opts.split)) {
             Ok(()) => 0,
             Err(e) => { eprintln!("xcl shaders: {e}"); 2 }
         };
@@ -1382,12 +1385,106 @@ enum MeasureError {
     Failed(String),
 }
 
+/// A thread for offline pipeline builds, named (an overflow message names it) and with the stack
+/// of the runtime's pipeline workers (`WORKER_STACK`): the driver compiles on the calling thread,
+/// and on the main thread's 1 MB or a default thread's 2 MB a build the workers make could
+/// overflow (RADV under Wine on the compact form's biggest programs, #1269)
+pub(crate) fn worker_thread(name: String) -> std::thread::Builder {
+    std::thread::Builder::new().name(name).stack_size(WORKER_STACK)
+}
+
+/// `f` on a `worker_thread`
+fn on_worker_stack<T: Send>(name: &str, f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        let h = worker_thread(name.into()).spawn_scoped(s, f).expect("a pipeline thread");
+        h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
+    })
+}
+
+/// `f` on `n` `worker_thread`s (`{name}-{k}`) at once, all joined when it returns
+fn on_worker_threads(name: &str, n: usize, f: impl Fn() + Sync) {
+    std::thread::scope(|s| {
+        for k in 0..n {
+            worker_thread(format!("{name}-{k}")).spawn_scoped(s, &f).expect("a pipeline thread");
+        }
+    });
+}
+
+#[cfg(test)]
+mod worker_stack_tests {
+    use super::{on_worker_stack, WORKER_STACK};
+
+    fn stack_reserve() -> usize {
+        let (mut lo, mut hi) = (0usize, 0usize);
+        unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut lo, &mut hi) };
+        hi - lo
+    }
+
+    #[test]
+    fn offline_builds_run_on_the_runtime_workers_stack() {
+        assert!(on_worker_stack("xcl-test", stack_reserve) >= WORKER_STACK);
+        assert_eq!(on_worker_stack("xcl-test", || 7), 7);
+    }
+
+    /// (stack reserve, name) of every `precompile` thread that ran, from every test
+    static PRECOMPILE_THREADS: std::sync::Mutex<Vec<(usize, Option<String>)>> = std::sync::Mutex::new(Vec::new());
+
+    /// called on `precompile`'s threads
+    pub(super) fn note_precompile_thread() {
+        let name = std::thread::current().name().map(String::from);
+        PRECOMPILE_THREADS.lock().unwrap().push((stack_reserve(), name));
+    }
+
+    #[test]
+    fn precompile_threads_are_named_and_get_the_workers_stack() {
+        // (a missing file: no translation, no device, nothing written to a cache)
+        let missing = std::env::temp_dir().join(format!("xcl-precompile-stack-{}.bin", std::process::id()));
+        let input = super::Input::Files(vec![missing]);
+        super::precompile(&input, 1, 4, Some(false), None, false, None, None, None, std::time::Instant::now(), None, None).unwrap();
+        let seen = PRECOMPILE_THREADS.lock().unwrap();
+        assert!(!seen.is_empty());
+        for (stack, name) in seen.iter() {
+            assert!(*stack >= WORKER_STACK, "{name:?}: {stack} B");
+            assert!(name.as_deref().is_some_and(|n| n.starts_with("xcl-precompile-")), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn deferred_pipeline_jobs_build_on_the_workers_stack() {
+        let stacks = std::sync::Mutex::new(Vec::new());
+        super::run_pipeline_jobs(vec![0, 1, 2], 2, |_| stacks.lock().unwrap().push(stack_reserve()));
+        let stacks = stacks.into_inner().unwrap();
+        assert_eq!(stacks.len(), 3);
+        assert!(stacks.iter().all(|&s| s >= WORKER_STACK));
+    }
+
+    // (the graphics and corpus builders' own call sites need a device; this pins their helper)
+    #[test]
+    fn worker_threads_are_named_and_get_the_workers_stack() {
+        let seen = std::sync::Mutex::new(Vec::new());
+        super::on_worker_threads("xcl-graphics-pipeline", 3, || {
+            seen.lock().unwrap().push((stack_reserve(), std::thread::current().name().map(String::from)));
+        });
+        let mut seen = seen.into_inner().unwrap();
+        seen.sort_by(|a, b| a.1.cmp(&b.1));
+        assert!(seen.iter().all(|&(s, _)| s >= WORKER_STACK));
+        let names: Vec<_> = seen.into_iter().filter_map(|(_, n)| n).collect();
+        assert_eq!(names, ["xcl-graphics-pipeline-0", "xcl-graphics-pipeline-1", "xcl-graphics-pipeline-2"]);
+    }
+
+    #[test]
+    fn a_panic_on_the_worker_reaches_the_caller() {
+        let r = std::panic::catch_unwind(|| on_worker_stack("xcl-test", || panic!("build")));
+        assert!(r.is_err());
+    }
+}
+
 /// Compile one exact console compute shader through DXC, then time only the driver's
 /// `CreateComputePipelineState`. The implicit D3D and driver caches must both be disabled;
 /// refusing to do that is an error rather than a misleading warm-cache measurement.
 /// This is the HLSL path the runtime uses by default (not `XCL_DIRECT_DXIL`).
 fn measure_pso(input: &Input, hash: u64, repeat: usize, windows: u32, split: Option<bool>) -> i32 {
-    match measure_pso_result(input, hash, repeat, windows, split) {
+    match on_worker_stack("xcl-measure-pso", || measure_pso_result(input, hash, repeat, windows, split)) {
         Ok(()) => 0,
         Err(MeasureError::Unavailable(e) | MeasureError::Failed(e)) => {
             eprintln!("xcl shaders --measure-pso: {e}");
@@ -2400,8 +2497,9 @@ impl Pipelines {
         let next = AtomicUsize::new(0);
         let failure = Mutex::new(None);
         std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| loop {
+            for k in 0..workers {
+                // the driver builds each piece on this thread: the workers' stack too
+                worker_thread(format!("xcl-pipeline-piece-{k}")).spawn_scoped(scope, || loop {
                     if failure.lock().unwrap_or_else(|e| e.into_inner()).is_some() { break }
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(piece) = pieces.get(i) else { break };
@@ -2410,7 +2508,7 @@ impl Pipelines {
                         if first.is_none() { *first = Some(error) }
                         break;
                     }
-                });
+                }).expect("a pipeline piece thread");
             }
         });
         failure.into_inner().unwrap_or_else(|e| e.into_inner()).map_or(Ok(()), Err)
@@ -2425,12 +2523,13 @@ impl Pipelines {
         } else {
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
-                for _ in 0..workers {
-                    s.spawn(|| loop {
+                for k in 0..workers {
+                    // the driver builds each piece on this thread: the workers' stack too
+                    worker_thread(format!("xcl-pipeline-piece-{k}")).spawn_scoped(s, || loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(piece) = pieces.get(i) else { break };
                         self.make_one(piece, samplers, root, None);
-                    });
+                    }).expect("a pipeline piece thread");
                 }
             });
         }
@@ -2921,13 +3020,14 @@ fn run_pipeline_jobs<T: Send>(jobs: Vec<T>, workers: usize, build: impl Fn(&T) +
     let workers = workers.min(jobs.len());
     let jobs = Mutex::new(jobs.into_iter());
     std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| loop {
+        for k in 0..workers {
+            // the driver builds on this thread: the workers' stack
+            worker_thread(format!("xcl-pipeline-{k}")).spawn_scoped(scope, || loop {
                 let job = jobs.lock().unwrap().next();
                 let Some(job) = job else { break };
                 // Release the job's buffers as soon as its driver build returns.
                 build(&job);
-            });
+            }).expect("a pipeline thread");
         }
     });
 }
@@ -3727,42 +3827,39 @@ fn graphics_worker(job: &Path, windows: u32, requested: Option<usize>) -> i32 {
     let verified = AtomicUsize::new(0);
     let (next, made, failed) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(missing));
     let t0 = std::time::Instant::now();
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(&index) = ready.get(i) else { break };
-                let r = &records[index];
-                let code = |key| shaders.get(&key).map(Vec::as_slice);
-                // (a pipeline that panics fails; the others are built)
-                let key = recipe_keys[index];
-                let run = || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match r {
-                    GraphicsHistoryRecord::Legacy(record) => {
-                        let desc = record.desc(record.shaders.map(code));
-                        unsafe { real::prepare_graphics(device, &desc, record.depth_bounds) }
-                    }
-                    GraphicsHistoryRecord::Mesh(record) => {
-                        unsafe { real::replay_mesh_record(device, record, record.shaders.map(code)).is_ok() }
-                    }
-                })).unwrap_or(false);
-                let ok = if let Some(book) = &book {
-                    if !pipeline_library::building() && book.can_defer(key) {
-                        verified.fetch_add(1, Ordering::Relaxed);
-                        true
-                    } else {
-                        let (ok, files) = warm_replay::capture(run);
-                        if ok { book.add(key, files, matches!(r, GraphicsHistoryRecord::Mesh(_))); }
-                        ok
-                    }
-                } else { run() };
-                if ok {
-                    let d = made.fetch_add(1, Ordering::Relaxed) + 1;
-                    eprintln!("  {d}/{n} ({:.0} s)", t0.elapsed().as_secs_f64());
-                } else {
-                    failed.fetch_add(1, Ordering::Relaxed);
-                    eprintln!("xcl shaders: failed graphics record {} (shader set {:016x})", index + 1, r.identity().0);
-                }
-            });
+    // the driver builds on these threads: the workers' stack
+    on_worker_threads("xcl-graphics-pipeline", threads, || loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        let Some(&index) = ready.get(i) else { break };
+        let r = &records[index];
+        let code = |key| shaders.get(&key).map(Vec::as_slice);
+        // (a pipeline that panics fails; the others are built)
+        let key = recipe_keys[index];
+        let run = || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match r {
+            GraphicsHistoryRecord::Legacy(record) => {
+                let desc = record.desc(record.shaders.map(code));
+                unsafe { real::prepare_graphics(device, &desc, record.depth_bounds) }
+            }
+            GraphicsHistoryRecord::Mesh(record) => {
+                unsafe { real::replay_mesh_record(device, record, record.shaders.map(code)).is_ok() }
+            }
+        })).unwrap_or(false);
+        let ok = if let Some(book) = &book {
+            if !pipeline_library::building() && book.can_defer(key) {
+                verified.fetch_add(1, Ordering::Relaxed);
+                true
+            } else {
+                let (ok, files) = warm_replay::capture(run);
+                if ok { book.add(key, files, matches!(r, GraphicsHistoryRecord::Mesh(_))); }
+                ok
+            }
+        } else { run() };
+        if ok {
+            let d = made.fetch_add(1, Ordering::Relaxed) + 1;
+            eprintln!("  {d}/{n} ({:.0} s)", t0.elapsed().as_secs_f64());
+        } else {
+            failed.fetch_add(1, Ordering::Relaxed);
+            eprintln!("xcl shaders: failed graphics record {} (shader set {:016x})", index + 1, r.identity().0);
         }
     });
     if let Some(book) = book { book.save(); }
@@ -3902,8 +3999,13 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
         if split { ", split wave64 for a GPU with 32-lane waves" } else { "" }
     );
     std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| loop {
+        for k in 0..threads {
+            // translation and `--pipelines`' driver builds run here: the stack of the runtime's
+            // pipeline workers, not a default thread's
+            worker_thread(format!("xcl-precompile-{k}")).spawn_scoped(s, || loop {
+                // (a test checks that each of these threads has the workers' stack and its name)
+                #[cfg(test)]
+                worker_stack_tests::note_precompile_thread();
                 if startup.is_some_and(|p| p.cancel.load(Ordering::Relaxed)) { break; }
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 if i >= n {
@@ -4063,7 +4165,7 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                 }
                 if let Some(proof) = &pack_proof { proof.record(i, stage_outputs); }
                 record_done();
-            });
+            }).expect("a precompile thread");
         }
     });
     if let Some(selected) = selected {

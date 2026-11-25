@@ -152,26 +152,23 @@ impl Corpus {
         let next = AtomicUsize::new(0);
         let completed = Mutex::new(graphics_count);
         let error = Mutex::new(None);
-        std::thread::scope(|scope| {
-            for _ in 0..parallel.min(self.compute.len()) {
-                scope.spawn(|| loop {
-                    if progress.cancel.load(Ordering::Acquire) || error.lock().unwrap().is_some() { break; }
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some((key,path)) = self.compute.get(i) else { break };
-                    let result = std::fs::read(path).map_err(|e| e.to_string()).and_then(|code| {
-                        if crate::gpu::shader::fnv64(&code) != *key || !super::is_compute_container(&code) {
-                            return Err("Compute shader identity or stage differs from the staged recipe".into());
-                        }
-                        pipelines.prepare_compute(&code, self.windows, false)?;
-                        let mut done = completed.lock().unwrap();
-                        *done += 1;
-                        progress.complete_corpus(*done)
-                    });
-                    if let Err(e) = result {
-                        error.lock().unwrap().get_or_insert_with(|| format!("{}: {e}", path.display()));
-                        break;
-                    }
-                });
+        // the driver builds on these threads: the workers' stack
+        super::on_worker_threads("xcl-corpus-pipeline", parallel.min(self.compute.len()), || loop {
+            if progress.cancel.load(Ordering::Acquire) || error.lock().unwrap().is_some() { break; }
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some((key,path)) = self.compute.get(i) else { break };
+            let result = std::fs::read(path).map_err(|e| e.to_string()).and_then(|code| {
+                if crate::gpu::shader::fnv64(&code) != *key || !super::is_compute_container(&code) {
+                    return Err("Compute shader identity or stage differs from the staged recipe".into());
+                }
+                pipelines.prepare_compute(&code, self.windows, false)?;
+                let mut done = completed.lock().unwrap();
+                *done += 1;
+                progress.complete_corpus(*done)
+            });
+            if let Err(e) = result {
+                error.lock().unwrap().get_or_insert_with(|| format!("{}: {e}", path.display()));
+                break;
             }
         });
         if let Some(book) = &pipelines.warm_blobs {
