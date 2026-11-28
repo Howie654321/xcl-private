@@ -107,6 +107,8 @@ unsafe impl Send for Entry {}
 struct Table {
     /// Active PC textures (newest at each range) → its place in the title's memory
     by_res: BTreeMap<usize, Entry>,
+    /// Active textures whose data originates in title CPU memory.
+    cpu_backed_count: usize,
     /// Active `(va, PC texture)` → end address (`va + size`); entries with different `(va, end)` are disjoint
     by_va: BTreeMap<(usize, usize), usize>,
     /// Older overlapped textures kept dormant until released or uncovered when a newer one is released
@@ -122,12 +124,26 @@ impl Table {
     const fn new() -> Self {
         Table {
             by_res: BTreeMap::new(),
+            cpu_backed_count: 0,
             by_va: BTreeMap::new(),
             shadowed: BTreeMap::new(),
             shadowed_by_va: BTreeMap::new(),
             max_shadowed_size: 0,
             next_generation: 0,
         }
+    }
+
+    fn add_active(&mut self, res: usize, entry: Entry) {
+        self.cpu_backed_count += entry.cpu_backed as usize;
+        if let Some(previous) = self.by_res.insert(res, entry) {
+            self.cpu_backed_count -= previous.cpu_backed as usize;
+        }
+    }
+
+    fn take_active(&mut self, res: usize) -> Option<Entry> {
+        let entry = self.by_res.remove(&res)?;
+        self.cpu_backed_count -= entry.cpu_backed as usize;
+        Some(entry)
     }
 
     fn has_active_overlap(&self, va: usize, end: usize) -> bool {
@@ -174,7 +190,7 @@ impl Table {
         let (mut pending_delta, mut retired, mut to_unmap) = (0isize, 0usize, Vec::new());
         for (ova, ores, _) in self.active_overlaps(va, end) {
             self.by_va.remove(&(ova, ores));
-            if let Some(old) = self.by_res.remove(&ores) {
+            if let Some(old) = self.take_active(ores) {
                 if old.pending {
                     pending_delta -= 1;
                 }
@@ -209,7 +225,7 @@ impl Table {
         let end = va.saturating_add(entry.tex.size() as usize);
         let mut pending_delta = 0isize;
         let mut to_unmap = Vec::new();
-        if let Some(old) = self.by_res.remove(&res) {
+        if let Some(old) = self.take_active(res) {
             self.by_va.remove(&(old.va, res));
             if old.pending {
                 pending_delta -= 1;
@@ -223,7 +239,7 @@ impl Table {
                 continue;
             }
             self.by_va.remove(&(ova, ores));
-            if let Some(mut old) = self.by_res.remove(&ores) {
+            if let Some(mut old) = self.take_active(ores) {
                 if old.pending {
                     pending_delta -= 1;
                 }
@@ -254,7 +270,7 @@ impl Table {
             pending_delta += 1;
         }
         self.by_va.insert((va, res), end);
-        self.by_res.insert(res, entry);
+        self.add_active(res, entry);
         (pending_delta, to_unmap)
     }
 
@@ -268,7 +284,7 @@ impl Table {
             }
             return (true, 0, Vec::new());
         }
-        let Some(old) = self.by_res.remove(&res) else { return (false, 0, Vec::new()) };
+        let Some(old) = self.take_active(res) else { return (false, 0, Vec::new()) };
         self.by_va.remove(&(old.va, res));
         let mut pending_delta = if old.pending { -1 } else { 0 };
         let va = old.va;
@@ -297,7 +313,7 @@ impl Table {
                     pending_delta += 1;
                 }
                 self.by_va.insert((sva, sres), send);
-                self.by_res.insert(sres, e);
+                self.add_active(sres, e);
             }
         }
         if self.shadowed.is_empty() {
@@ -381,7 +397,7 @@ unsafe fn committed_allocation_bytes(device: *mut c_void, resource: *mut c_void,
 
 fn update_lengths(t: &Table) {
     TEXTURES_LEN.store(t.by_res.len(), Ordering::Relaxed);
-    CPU_TEXTURES_LEN.store(t.by_res.values().filter(|e| e.cpu_backed).count(), Ordering::Relaxed);
+    CPU_TEXTURES_LEN.store(t.cpu_backed_count, Ordering::Relaxed);
 }
 
 /// Whether a non-depth render target / UAV texture is small enough to be a CPU-filled glyph or UI
@@ -727,7 +743,9 @@ pub fn forget(res: usize) {
         let mut t = TEXTURES.lock().unwrap();
         let (removed, delta, remap_ptrs) = t.remove(res);
         adjust_pending(delta);
-        update_lengths(&t);
+        if removed {
+            update_lengths(&t);
+        }
         (removed, unsafe { clone_resources(&remap_ptrs) })
     };
     for r in &to_remap {
@@ -4080,9 +4098,9 @@ mod tests {
             generation,
         };
         let mut table = Table::new();
-        table.by_res.insert(1, entry(7, false));
-        table.by_res.insert(2, entry(8, false));
-        table.by_res.insert(3, entry(9, true));
+        table.add_active(1, entry(7, false));
+        table.add_active(2, entry(8, false));
+        table.add_active(3, entry(9, true));
 
         assert_eq!(requeue_generations(&mut table, &[(1, 7), (2, 7), (3, 9), (4, 1)]), [1]);
         assert!(table.by_res[&1].pending);
@@ -4151,12 +4169,24 @@ mod tests {
         table.insert(3, entry(7, 0x20_0000, 8 * M, true)); // shared pages, not committed
         table.insert(4, entry(8, 0x30_0000, 11 * M, false));
         table.insert(5, entry(7, 0x40_0000, 0, false)); // separate small-texture heap
+        assert_eq!(table.cpu_backed_count, 4, "shadowed entries are inactive");
         assert_eq!(table.committed_bytes_for(7), (2, 5 * M));
         assert_eq!(table.committed_bytes_for(8), (1, 11 * M));
         assert!(table.remove(2).0);
+        assert_eq!(table.cpu_backed_count, 4, "the uncovered CPU source replaces the removed one");
         assert_eq!(table.committed_bytes_for(7), (1, 3 * M), "the uncovered sampled texture is counted once");
         assert!(table.remove(1).0);
+        assert_eq!(table.cpu_backed_count, 3);
         assert_eq!(table.committed_bytes_for(7), (0, 0), "logical release removes the partial diagnostic owner");
+
+        let mut gpu = entry(7, 0x20_0000, 0, true);
+        gpu.cpu_backed = false;
+        table.insert(6, gpu);
+        assert_eq!(table.cpu_backed_count, 2, "a GPU target shadows the CPU source at its address");
+        assert!(table.remove(6).0);
+        assert_eq!(table.cpu_backed_count, 3);
+        assert_eq!(table.retire_range(0x20_0000, 0x21_0000).1, 1);
+        assert_eq!(table.cpu_backed_count, 2);
     }
 
     fn readback_for(tex: &xg::Texture, format: u32, subresource: u32) -> (ReadbackFootprint, Vec<u8>, Vec<u8>) {
