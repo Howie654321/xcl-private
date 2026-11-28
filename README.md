@@ -246,7 +246,8 @@ next to `xcl.exe`, directly next to `xcl.exe`, in `%LOCALAPPDATA%\XCL\D3D12\`, o
   missing-lane reads can still differ. With `XCL_DIRECT_DXIL=1` and `XCL_PER_LANE=1`, compute groups
   made up of complete native waves can use the per-lane form for branches on whole-wave masks;
   split-wave64 programs that access LDS stay on the HLSL path to preserve instruction order
-  between their two hardware wave32 halves.
+  between their two hardware wave32 halves. Direct DXIL compute supports 2-D and 3-D thread groups,
+  with the same console thread numbering as the HLSL path.
   Test results on other GPUs: [#42](https://github.com/ivall/xcl/issues/42).
 
 ```powershell
@@ -272,6 +273,16 @@ xcl rpf D:\data\shaders.rpf --extract NAME --out folder
   With presentation disabled, preparation runs without a window. A staged corpus still gates
   launch when the null renderer is selected. For an unstaged title set `XCL_PREPARE=0`
   to skip startup preparation, or `XCL_PREPARE_GRAPHICS=0` to skip optional graphics history.
+  Pipeline workers share a read-only mapping of the shader pack. A worker that exits with an
+  error or stops reporting completed records ends the preparation pass and reports the problem.
+  Compute workers visit only compute records identified by the first pass, and log driver
+  compiles, cache hits, and write failures. A reusable whole compute pipeline lets ordinary
+  startup leave its alternate dispatch chain for runtime. A staged corpus still builds all
+  variants. Warm packs reuse verified standalone vertex and pixel translations and raw stages.
+  The progress deadline defaults to 900 seconds per worker and can be set in seconds with
+  `XCL_PREPARE_WORKER_STALL_SECONDS`.
+  Compute shader cache entries follow the current direct DXIL routing policy and translator.
+  A policy change rechecks previously translated compute shaders and can reuse DXC's HLSL cache.
   Native recipes validated on this adapter and driver reuse their verified blobs across
   rebuilds. Compute verification also survives changes to the preparation worker count.
   Changes to translation, pipeline layout, settings or cache files trigger validation. During

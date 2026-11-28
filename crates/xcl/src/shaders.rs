@@ -18,6 +18,8 @@ pub(crate) mod pipeline_library;
 mod warm_blobs;
 mod warm_pack;
 mod warm_library;
+mod pack_mapping;
+mod workers;
 pub(crate) mod warm_replay;
 
 pub(crate) fn warm_settings_key() -> u64 { warm_settings(std::env::vars_os()) }
@@ -32,9 +34,9 @@ fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::O
         if matches!(name.as_str(),
             "XCL_HOST" | "XCL_DATA_ROOT" | "XCL_ADAPTER" | "XCL_DXIL_CACHE" | "XCL_UMA_MB" |
             "XCL_PRECOMPILE_PARENT" | "XCL_PREPARATION_PARENT" | "XCL_PREPARATION_MENU" |
-            "XCL_PRECOMPILE_SLICE" | "XCL_PRECOMPILE_COVERAGE_MAP" | "XCL_PRECOMPILE_COVERAGE_DIR" |
+            "XCL_PRECOMPILE_SLICE" | "XCL_PRECOMPILE_COMPUTE_RECORDS" |
             "XCL_DXC_THREADS" | "XCL_PIPELINE_THREADS" | "XCL_PREPARE_WORKERS" | "XCL_PIPELINE_LIBRARY_OUT" | "XCL_PREPARE" |
-            "XCL_PREPARE_GRAPHICS" | "XCL_PREPARE_ALL_LIVE" | "XCL_RUN_SECONDS" | "XCL_PRESS_AT" |
+            "XCL_PREPARE_GRAPHICS" | "XCL_PREPARE_ALL_LIVE" | "XCL_PREPARE_WORKER_STALL_SECONDS" | "XCL_RUN_SECONDS" | "XCL_PRESS_AT" |
             "XCL_PRESS_AFTER_POLL" | "XCL_ACTIVITY" | "XCL_SKIP_BINK" | "XCL_FRAME_DUMP" |
             "XCL_FRAME_DUMP_FULL" | "XCL_GPU_CULPRIT" | "XCL_DSTORAGE_LATE_PAGE_MS" | "XCL_DISPATCH_TILE_AXIS") {
             continue;
@@ -50,7 +52,8 @@ fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::O
 fn warm_settings_ignore_worker_identity_but_keep_backend_changes() {
     let key = |entries: &[(&str, &str)]| warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())));
     let offline = key(&[("XCL_DIRECT_DXIL", "1")]);
-    let worker = key(&[("XCL_PRECOMPILE_PARENT", "812"), ("XCL_DXC_THREADS", "2"), ("xcl_direct_dxil", "1")]);
+    let worker = key(&[("XCL_PRECOMPILE_PARENT", "812"), ("XCL_PRECOMPILE_COMPUTE_RECORDS", "worker.bin"),
+        ("XCL_DXC_THREADS", "2"), ("xcl_direct_dxil", "1")]);
     assert_eq!(offline, worker);
     assert_ne!(offline, key(&[("xcl_direct_dxil", "all")]));
 }
@@ -745,7 +748,7 @@ impl Agg {
 }
 
 enum Input {
-    Pack { data: Vec<u8>, records: Vec<pack::Record> },
+    Pack { data: pack_mapping::PackMapping, records: Vec<pack::Record> },
     Files(Vec<PathBuf>),
 }
 
@@ -1032,7 +1035,7 @@ pub fn run(path: &Path, args: &[String]) -> i32 {
         let n = files.len();
         (Input::Files(files), format!("folder, {n} files"))
     } else {
-        let data = match std::fs::read(path) {
+        let data = match pack_mapping::PackMapping::open(path) {
             Ok(d) => d,
             Err(e) => {
                 eprintln!("xcl shaders: {}: {e}", path.display());
@@ -1088,14 +1091,15 @@ pub fn run(path: &Path, args: &[String]) -> i32 {
         }
         // the runtime's key: heap windows with `XCL_HEAP_WINDOWS=1` (`pso::mem_windows`)
         let windows = runtime_windows();
-        let coverage = match ComputeCoverage::worker() {
-            Ok(coverage) => coverage,
+        let work = match compute_worker_records(input.len()) {
+            Ok(work) => work,
             Err(e) => { eprintln!("xcl shaders: {e}"); return 2; }
         };
         let indirect = (opts.used_only && opts.pipelines)
             .then(crate::hle::d3d12x::real::earlier_indirect_split_records);
         return match precompile(&input, opts.limit, windows, opts.split, opts.only.as_deref(), opts.pipelines,
-            selected.as_ref(), indirect.as_ref(), opts.threads, t0, None, coverage.as_ref()) {
+            selected.as_ref(), indirect.as_ref(), opts.threads, t0, None, None,
+            work.as_deref().map(ComputeRecords::Work)) {
             Ok(()) => 0,
             Err(e) => { eprintln!("xcl shaders: {e}"); 2 }
         };
@@ -1353,6 +1357,7 @@ struct Pipelines {
     elsewhere: AtomicUsize,
     split_programs: AtomicUsize,
     split_pieces: AtomicUsize,
+    deferred_chains: AtomicUsize,
     indirect_programs: AtomicUsize,
     /// programs over `max_dxil` with no blob yet, and their DXIL bytes
     capped: AtomicUsize,
@@ -1646,6 +1651,18 @@ fn claim_path_for(blob: &Path) -> PathBuf {
 }
 
 impl Claim {
+    fn acquire_required(blob: &Path) -> ClaimAcquire {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let claim = Self::acquire(blob);
+            if !matches!(claim, ClaimAcquire::HeldElsewhere) || Instant::now() >= deadline {
+                return claim;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     fn acquire(blob: &Path) -> ClaimAcquire {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE};
@@ -2086,6 +2103,7 @@ impl Pipelines {
                 elsewhere: AtomicUsize::new(0),
                 split_programs: AtomicUsize::new(0),
                 split_pieces: AtomicUsize::new(0),
+                deferred_chains: AtomicUsize::new(0),
                 indirect_programs: AtomicUsize::new(0),
                 capped: AtomicUsize::new(0),
                 capped_bytes: AtomicUsize::new(0),
@@ -2135,17 +2153,15 @@ impl Pipelines {
     fn prepare_compute(&self, blob: &[u8], windows: u32) -> Result<(), String> {
         let split = recomp::pso::wave32_only_for_device(&self.dev);
         let program = recomp::pso::console_to_dxil_in(blob, recomp::pso::Stage::Compute, 0, split, windows)?;
-        self.prepare_compiled_compute(&program)
+        self.prepare_compiled_compute(&program, false)
     }
 
-    fn prepare_compiled_compute(&self, program: &recomp::pso::Compiled) -> Result<(), String> {
+    fn prepare_compiled_compute(&self, program: &recomp::pso::Compiled, defer_chains: bool) -> Result<(), String> {
         let make = |dxil: &[u8], root| {
             self.make_required(dxil, &program.samplers, root, None, true)
         };
-        make(&program.dxil, PipelineRoot::Whole)?;
-        if let Some(chain) = program.dispatch_chain.as_deref().filter(|c| c.pieces.len() >= 2) {
-            for piece in &chain.pieces { make(piece, PipelineRoot::DirectChain)?; }
-            make(&program.dxil, PipelineRoot::DirectChain)?;
+        if prepare_compute_variants(program, defer_chains, make)? {
+            self.deferred_chains.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -2175,7 +2191,7 @@ impl Pipelines {
     }
 
     fn make_required(&self, dxil: &[u8], samplers: &[recomp::pso::StaticSampler], root: PipelineRoot,
-                     path_override: Option<PathBuf>, required: bool) -> Result<(), String> {
+                     path_override: Option<PathBuf>, required: bool) -> Result<bool, String> {
         use windows::Win32::Graphics::Direct3D12::*;
         let sampler_words: Vec<u32> = samplers
             .iter()
@@ -2251,7 +2267,7 @@ impl Pipelines {
             if !pipeline_library::building() && book.contains(&warm_blobs::stamp(path, layout, blob)) {
                 self.verified.fetch_add(1, Ordering::Relaxed);
                 drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
-                return Ok(());
+                return Ok(true);
             }
         }
         if let Some(pso) = pipeline_library::load_compute(&library_name, &desc) {
@@ -2262,7 +2278,7 @@ impl Pipelines {
             if done % 25 == 0 {
                 eprintln!("  pipelines: {} made, {} refused", self.made.load(Ordering::Relaxed), self.refused.load(Ordering::Relaxed));
             }
-            return library;
+            return library.map(|()| true);
         }
         let over_cap = self.max_dxil != 0 && dxil.len() > self.max_dxil;
         // over the cap and no blob from an earlier run: the driver's compile of this one takes
@@ -2280,7 +2296,7 @@ impl Pipelines {
         // a full driver compile when the blob is stale. Claim before either path so only one
         // process can validate/rebuild/remove this exact cache entry at a time.
         let _claim = match path.as_deref() {
-            Some(path) => match Claim::acquire(path) {
+            Some(path) => match if required { Claim::acquire_required(path) } else { Claim::acquire(path) } {
                 ClaimAcquire::Acquired(claim) => Some(claim),
                 ClaimAcquire::HeldElsewhere if required => None,
                 ClaimAcquire::HeldElsewhere => {
@@ -2336,6 +2352,7 @@ impl Pipelines {
             drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
             return Err(format!("The cached compute pipeline was rejected and {} bytes of DXIL exceed the limit", dxil.len()));
         }
+        let mut reusable = from_cache.is_some();
         let r = if let Some(pso) = from_cache {
             if let (Some(((book, layout), path)), Some(blob)) = (receipt, cached.as_ref()) {
                 book.record(warm_blobs::stamp(path, layout, blob));
@@ -2369,6 +2386,7 @@ impl Pipelines {
                     Err(_) => PersistenceOutcome::BlobUnavailable,
                 },
             });
+            reusable = matches!(persistence, Some(PersistenceOutcome::Saved));
             record_fresh_creation(persistence, &self.created, &self.persistence);
             if let Some(outcome) = persistence {
                 if matches!(outcome, PersistenceOutcome::BlobUnavailable | PersistenceOutcome::WriteFailed)
@@ -2394,8 +2412,21 @@ impl Pipelines {
             eprintln!("  pipelines: {} made, {} refused", self.made.load(Ordering::Relaxed), self.refused.load(Ordering::Relaxed));
         }
         r.map(drop).map_err(|e| format!("Creating native compute pipeline ({} bytes of DXIL): {e}", dxil.len()))?;
-        library
+        library.map(|()| reusable)
     }
+}
+
+/// The runtime tries a cached whole PSO first. If it has one, build the alternate chain only
+/// when needed at runtime. A staged pipeline corpus still prepares all its declared variants.
+fn prepare_compute_variants(program: &recomp::pso::Compiled, defer_chains: bool,
+    mut make: impl FnMut(&[u8], PipelineRoot) -> Result<bool, String>,
+) -> Result<bool, String> {
+    let reusable = make(&program.dxil, PipelineRoot::Whole)?;
+    let Some(chain) = program.dispatch_chain.as_deref().filter(|c| c.pieces.len() >= 2) else { return Ok(false) };
+    if defer_chains && reusable { return Ok(true); }
+    for piece in &chain.pieces { make(piece, PipelineRoot::DirectChain)?; }
+    make(&program.dxil, PipelineRoot::DirectChain)?;
+    Ok(false)
 }
 
 fn pipeline_key(blob: &[u8]) -> u64 {
@@ -2590,7 +2621,7 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
     let mut inputs = Vec::new();
     let pack = root.join("shaders.rpf");
     if pack.try_exists().map_err(|e| e.to_string())? {
-        let data = std::fs::read(&pack).map_err(|e| format!("Reading {}: {e}", pack.display()))?;
+        let data = pack_mapping::PackMapping::open(&pack).map_err(|e| format!("Reading {}: {e}", pack.display()))?;
         if !data.starts_with(pack::RPF9_MAGIC) { return Err(format!("Unrecognized shader pack: {}", pack.display())); }
         let records = pack::scan(&data, 0x40);
         if records.is_empty() { return Err(format!("No readable shader records in {}", pack.display())); }
@@ -2608,21 +2639,22 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
     let workers = prepare_workers();
     for input in &inputs {
         let coverage = corpus.filter(|c| c.compute_directory().is_some())
-            .map(|corpus| ComputeCoverage::Published(corpus, Mutex::default(), AtomicUsize::new(0)));
+            .map(|corpus| ComputeCoverage { corpus, selected: AtomicUsize::new(0) });
         if progress.cancel.load(Ordering::Relaxed) { return Err("Shader preparation cancelled".into()); }
         // a pack: its stages here, its compute pipelines in worker processes (the driver builds
         // about two pipelines at a time for one process, whatever the processors)
         if workers > 1 && matches!(input, Input::Pack { .. }) {
-            let n = input.len();
+            let indices = Mutex::new(Vec::new());
             precompile(input, usize::MAX, windows, None, None, false, None, None, None,
-                std::time::Instant::now(), Some(progress), coverage.as_ref())?;
+                std::time::Instant::now(), Some(progress), coverage.as_ref(), Some(ComputeRecords::Collect(&indices)))?;
             if progress.cancel.load(Ordering::Relaxed) { return Err("Shader preparation cancelled".into()); }
-            if coverage.as_ref().is_some_and(ComputeCoverage::all_staged) { continue; }
-            pipelines_in_workers(&pack, windows, workers, n, progress, coverage.as_ref())?;
+            let mut indices = indices.into_inner().unwrap();
+            indices.sort_unstable();
+            pipelines_in_workers(&pack, windows, workers, &indices, progress)?;
             continue;
         }
         precompile(input, usize::MAX, windows, None, None, true, None, None, None,
-            std::time::Instant::now(), Some(progress), coverage.as_ref())?;
+            std::time::Instant::now(), Some(progress), coverage.as_ref(), None)?;
     }
     if progress.cancel.load(Ordering::Relaxed) { return Err("Shader preparation cancelled".into()); }
     if std::env::var("XCL_PREPARE_GRAPHICS").is_ok_and(|v| v.trim() == "0") { return Ok(()); }
@@ -2630,74 +2662,54 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
 }
 
 /// Only records verified byte-for-byte against the discovered corpus may leave their native
-/// preparation to that pass. A worker also checks the index, key and bytes of its own pack.
-enum ComputeCoverage<'a> {
-    Published(&'a pso_corpus::Corpus, Mutex<BTreeMap<usize, u64>>, AtomicUsize),
-    Slice(PathBuf, BTreeMap<usize, u64>),
+/// preparation to that pass. Workers use the parent's indices in the same read-locked pack.
+struct ComputeCoverage<'a> {
+    corpus: &'a pso_corpus::Corpus,
+    selected: AtomicUsize,
 }
 
-const COVERAGE_MAP: &str = "XCL_PRECOMPILE_COVERAGE_MAP";
-const COVERAGE_DIR: &str = "XCL_PRECOMPILE_COVERAGE_DIR";
+const COMPUTE_RECORDS: &str = "XCL_PRECOMPILE_COMPUTE_RECORDS";
 
-struct CoverageFile(PathBuf);
-impl Drop for CoverageFile {
+#[derive(Clone, Copy)]
+enum ComputeRecords<'a> {
+    Collect(&'a Mutex<Vec<usize>>),
+    Work(&'a [usize]),
+}
+
+fn compute_worker_records(records: usize) -> Result<Option<Vec<usize>>, String> {
+    if std::env::var_os("XCL_PRECOMPILE_PARENT").is_none() { return Ok(None); }
+    let Some(path) = std::env::var_os(COMPUTE_RECORDS) else { return Ok(None) };
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", Path::new(&path).display()))?;
+    parse_compute_worker_records(&bytes, records).map(Some)
+}
+
+fn parse_compute_worker_records(bytes: &[u8], records: usize) -> Result<Vec<usize>, String> {
+    let indices: Vec<_> = bytes.chunks_exact(8)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize).collect();
+    if bytes.len() % 8 != 0 || indices.is_empty() || indices.last().is_some_and(|&i| i >= records)
+        || !indices.windows(2).all(|pair| pair[0] < pair[1])
+    {
+        return Err("Invalid compute worker record list".into());
+    }
+    Ok(indices)
+}
+
+struct WorkerFile(PathBuf);
+impl Drop for WorkerFile {
     fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
 }
 
 impl ComputeCoverage<'_> {
-    fn all_staged(&self) -> bool {
-        matches!(self, Self::Published(_, _, remaining) if remaining.load(Ordering::Relaxed) == 0)
-    }
-
-    fn covers(&self, index: usize, blob: &[u8]) -> Result<bool, String> {
+    fn covers(&self, blob: &[u8]) -> Result<bool, String> {
         let key = shader::fnv64(blob);
-        let path = match self {
-            Self::Published(corpus, _, remaining) => match corpus.compute_path(key) {
-                Some(path) => path.to_path_buf(),
-                None => { remaining.fetch_add(1, Ordering::Relaxed); return Ok(false); }
-            },
-            Self::Slice(dir, keys) if keys.get(&index) == Some(&key) => dir.join(format!("{key:016x}.dxbc")),
-            Self::Slice(..) => return Ok(false),
-        };
-        let staged = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let Some(path) = self.corpus.compute_path(key) else { return Ok(false); };
+        let staged = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         if blob != staged {
             if shader::fnv64(&staged) != key { return Err(format!("Staged compute shader {key:016x} changed")); }
-            if let Self::Published(_, _, remaining) = self { remaining.fetch_add(1, Ordering::Relaxed); }
             return Ok(false);
         }
-        if let Self::Published(_, selected, _) = self { selected.lock().unwrap().insert(index, key); }
+        self.selected.fetch_add(1, Ordering::Relaxed);
         Ok(true)
-    }
-
-    fn slice_file(&self) -> Result<Option<(CoverageFile, &Path)>, String> {
-        use std::io::Write;
-        let Self::Published(corpus, selected, _) = self else { return Ok(None) };
-        let Some(dir) = corpus.compute_directory() else { return Ok(None) };
-        let selected = selected.lock().unwrap();
-        if selected.is_empty() { return Ok(None); }
-        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
-        let path = std::env::temp_dir().join(format!("xcl-compute-coverage-{}-{nonce}.bin", std::process::id()));
-        let mut file = std::fs::File::create_new(&path).map_err(|e| e.to_string())?;
-        let cleanup = CoverageFile(path);
-        let mut bytes = Vec::with_capacity(selected.len()*16);
-        for (&i, &key) in selected.iter() { bytes.extend_from_slice(&(i as u64).to_le_bytes()); bytes.extend_from_slice(&key.to_le_bytes()); }
-        file.write_all(&bytes).map_err(|e| e.to_string())?;
-        Ok(Some((cleanup, dir)))
-    }
-
-    fn worker() -> Result<Option<Self>, String> {
-        if std::env::var_os("XCL_PRECOMPILE_PARENT").is_none() { return Ok(None); }
-        let Some(path) = std::env::var_os(COVERAGE_MAP) else { return Ok(None) };
-        let dir = std::env::var_os(COVERAGE_DIR).ok_or("Missing staged compute directory for worker")?;
-        Self::read_slice(Path::new(&path), PathBuf::from(dir)).map(Some)
-    }
-
-    fn read_slice(path: &Path, dir: PathBuf) -> Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        if bytes.len() % 16 != 0 { return Err("Incomplete compute worker coverage map".into()); }
-        let keys = bytes.chunks_exact(16).map(|b| (u64::from_le_bytes(b[..8].try_into().unwrap()) as usize,
-            u64::from_le_bytes(b[8..].try_into().unwrap()))).collect();
-        Ok(Self::Slice(dir, keys))
     }
 }
 
@@ -2789,25 +2801,33 @@ mod claim_tests {
     }
 }
 
-/// The compute pipelines of `pack` built by `workers` processes of this program, each on its own
-/// slice of the records (`XCL_PRECOMPILE_SLICE`). A failed worker prevents guest entry.
-fn pipelines_in_workers(pack: &Path, windows: u32, workers: usize, records: usize, progress: &LaunchPreparation,
-                        coverage: Option<&ComputeCoverage>) -> Result<(), String> {
+/// Workers visit only the compute records the parent identified while translating the pack.
+fn pipelines_in_workers(pack: &Path, windows: u32, workers: usize, indices: &[usize], progress: &LaunchPreparation) -> Result<(), String> {
+    use std::io::Write;
+    if indices.is_empty() { return Ok(()); }
+    let workers = workers.min(indices.len());
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    let map = coverage.map(|c| c.slice_file()).transpose()?.flatten();
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
+    let path = std::env::temp_dir().join(format!("xcl-compute-records-{}-{nonce}.bin", std::process::id()));
+    let mut file = std::fs::File::create_new(&path).map_err(|e| e.to_string())?;
+    let list = WorkerFile(path);
+    let bytes: Vec<_> = indices.iter().flat_map(|&index| (index as u64).to_le_bytes()).collect();
+    file.write_all(&bytes).map_err(|e| e.to_string())?;
+    drop(file);
     let t0 = std::time::Instant::now();
-    crate::xlog_info!("Shader preparation: compute pipelines in {workers} worker processes");
-    let (cancelled, failed, _) = in_workers(workers, records, progress, |i| {
+    crate::xlog_info!("Shader preparation: {} compute records in {workers} worker processes", indices.len());
+    let summaries = in_workers(workers, indices.len(), progress, |i| {
         let mut c = worker_command(&me);
-        if let Some((file, dir)) = &map { c.env(COVERAGE_MAP, &file.0).env(COVERAGE_DIR, dir); }
-        c.arg("shaders").arg(pack).args(["--precompile", "--only", "cs", "--pipelines", "--windows"]).arg((windows & !recomp::HEAP_WINDOWS).to_string());
+        c.env(COMPUTE_RECORDS, &list.0);
+        c.arg("shaders").arg(pack).args(["--precompile", "--pipelines", "--windows"]).arg((windows & !recomp::HEAP_WINDOWS).to_string());
         if std::env::var_os("XCL_ADAPTER").is_none() && !progress.adapter.is_empty() { c.env("XCL_ADAPTER", &progress.adapter); }
         c.env("XCL_PRECOMPILE_SLICE", format!("{i}/{workers}"));
         c
-    });
-    if cancelled { return Err("Shader preparation cancelled".into()); }
-    if failed != 0 { return Err(format!("{failed} of {workers} compute pipeline workers failed")); }
-    crate::xlog_info!("Shader preparation: compute pipelines done in {:.0} s ({failed} of {workers} workers failed)", t0.elapsed().as_secs_f64());
+    })?;
+    for (index, summary) in summaries.into_iter().enumerate() {
+        if !summary.is_empty() { crate::xlog_info!("Shader preparation: compute worker {index}: {summary}"); }
+    }
+    crate::xlog_info!("Shader preparation: compute pipelines done in {:.0} s", t0.elapsed().as_secs_f64());
     Ok(())
 }
 
@@ -2817,7 +2837,7 @@ fn worker_command(me: &Path) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut c = std::process::Command::new(me);
-    for gone in ["XCL_HOST", "XCL_PREPARATION_PARENT", "XCL_PREPARATION_MENU", "XCL_RUN_SECONDS", COVERAGE_MAP, COVERAGE_DIR] { c.env_remove(gone); }
+    for gone in ["XCL_HOST", "XCL_PREPARATION_PARENT", "XCL_PREPARATION_MENU", "XCL_RUN_SECONDS", COMPUTE_RECORDS] { c.env_remove(gone); }
     c.env("XCL_PRECOMPILE_PARENT", std::process::id().to_string());
     if std::env::var_os("XCL_DXC_THREADS").is_none() { c.env("XCL_DXC_THREADS", "2"); }
     if std::env::var_os("XCL_PIPELINE_THREADS").is_none() { c.env("XCL_PIPELINE_THREADS", "1"); }
@@ -2825,67 +2845,17 @@ fn worker_command(me: &Path) -> std::process::Command {
     c
 }
 
-/// `workers` worker processes (`command(i)`), their progress lines (`progress_count`, each of its
-/// own part) the count of `records` in all on the screen while they run: whether preparation was
-/// cancelled (they are ended then), how many failed, and the summary line each wrote last
-/// (`graphics_summary`).
-fn in_workers(workers: usize, records: usize, progress: &LaunchPreparation, mut command: impl FnMut(usize) -> std::process::Command) -> (bool, usize, Vec<String>) {
-    use std::io::BufRead;
-    // the workers' pass has its own count on the screen: the records they have passed
+/// Switch the preparation window to worker progress while the subprocesses are active.
+fn in_workers(workers: usize, records: usize, progress: &LaunchPreparation, command: impl FnMut(usize) -> std::process::Command) -> Result<Vec<String>, String> {
     let (done_before, total_before) = (progress.done.load(Ordering::Relaxed), progress.total.load(Ordering::Relaxed));
     progress.done.store(0, Ordering::Relaxed);
     progress.total.store(records, Ordering::Relaxed);
     progress.workers.store(workers, Ordering::Relaxed);
-    let counts: Vec<AtomicUsize> = (0..workers).map(|_| AtomicUsize::new(0)).collect();
-    let summaries: Vec<Mutex<String>> = (0..workers).map(|_| Mutex::new(String::new())).collect();
-    let mut children = Vec::new();
-    for i in 0..workers {
-        match command(i).spawn() {
-            Ok(child) => children.push((i, child)),
-            Err(e) => crate::xlog_warn!("Shader preparation: worker {i} did not start: {e}"),
-        }
-    }
-    let cancelled = std::thread::scope(|s| {
-        for (i, child) in children.iter_mut() {
-            let Some(err) = child.stderr.take() else { continue };
-            let (count, summary) = (&counts[*i], &summaries[*i]);
-            s.spawn(move || {
-                // (a builder ends its progress lines with a line feed; others pass by)
-                let mut r = std::io::BufReader::new(err);
-                let mut buf = Vec::new();
-                while r.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
-                    for part in String::from_utf8_lossy(&buf).split(['\r', '\n']) {
-                        if let Some(d) = progress_count(part) { count.store(d, Ordering::Relaxed); }
-                        if graphics_summary(part).is_some() { *summary.lock().unwrap() = part.to_string(); }
-                    }
-                    buf.clear();
-                }
-            });
-        }
-        loop {
-            // (a worker counts the records of its own slice)
-            let d: usize = counts.iter().map(|c| c.load(Ordering::Relaxed)).sum();
-            progress.done.store(d.min(records), Ordering::Relaxed);
-            if progress.cancel.load(Ordering::Relaxed) {
-                for (_, child) in children.iter_mut() { let _ = child.kill(); }
-                return true;
-            }
-            if children.iter_mut().all(|(_, child)| !matches!(child.try_wait(), Ok(None))) { return false; }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    });
-    let mut failed = workers - children.len();
-    for (i, child) in children.iter_mut() {
-        match child.wait() {
-            Ok(st) if st.success() => {}
-            Ok(st) => { failed += 1; crate::xlog_warn!("Shader preparation: worker {i} ended with {st}"); }
-            Err(e) => { failed += 1; crate::xlog_warn!("Shader preparation: worker {i}: {e}"); }
-        }
-    }
+    let result = workers::run(workers, records, progress, workers::stall_timeout(), command);
     progress.workers.store(0, Ordering::Relaxed);
     progress.total.store(total_before, Ordering::Relaxed);
     progress.done.store(done_before, Ordering::Relaxed);
-    (cancelled, failed, summaries.into_iter().map(|s| s.into_inner().unwrap()).collect())
+    result
 }
 
 /// The graphics pipelines earlier runs used (`gfx_records`), built before the title starts by
@@ -2966,7 +2936,7 @@ fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress:
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     crate::xlog_info!("Shader preparation: the {} graphics pipelines earlier runs used, in {workers} worker processes", buildable.len());
     progress.graphics.store(true, Ordering::Relaxed);
-    let (cancelled, failed, summaries) = in_workers(workers, buildable.len(), progress, |i| {
+    let result = in_workers(workers, buildable.len(), progress, |i| {
         let mut c = worker_command(&me);
         c.arg("shaders").arg(&jobs[i].0).args(["--graphics-records", "--windows"]).arg((windows & !recomp::HEAP_WINDOWS).to_string());
         // (the title's adapter: its blobs are the ones it takes)
@@ -2975,14 +2945,14 @@ fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress:
     });
     progress.graphics.store(false, Ordering::Relaxed);
     for (path, _) in &jobs { let _ = std::fs::remove_file(path); }
-    if cancelled { return Err("Shader preparation cancelled".into()); }
+    let summaries = result?;
     let sum = summaries.iter().filter_map(|s| graphics_summary(s)).fold([0usize; 4], |a, b| std::array::from_fn(|k| a[k] + b[k]));
-    if failed != 0 || sum[1] != 0 || sum[0] != buildable.len() {
-        return Err(format!("Graphics preparation incomplete: {} of {} confirmed, {} refused, {failed} workers failed",
+    if sum[1] != 0 || sum[0] != buildable.len() {
+        return Err(format!("Graphics preparation incomplete: {} of {} confirmed, {} refused",
             sum[0], buildable.len(), sum[1]));
     }
     crate::xlog_info!(
-        "Shader preparation: graphics pipelines done in {:.0} s: {} made, {} failed; driver blobs: {} from disk, {} kept ({failed} of {workers} workers failed)",
+        "Shader preparation: graphics pipelines done in {:.0} s: {} made, {} failed; driver blobs: {} from disk, {} kept",
         t0.elapsed().as_secs_f64(), sum[0], sum[1], sum[2], sum[3]
     );
     Ok(())
@@ -3250,7 +3220,7 @@ fn standalone_graphics_variants(blob: &[u8], sh: &xbox::XboxShader, split: bool,
 fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, only: Option<&str>, pipelines: bool,
     selected: Option<&std::collections::HashSet<u64>>, indirect: Option<&std::collections::HashSet<u64>>,
     pipeline_threads: Option<usize>, t0: std::time::Instant, startup: Option<&LaunchPreparation>,
-    coverage: Option<&ComputeCoverage>) -> Result<(), String> {
+    coverage: Option<&ComputeCoverage>, compute_records: Option<ComputeRecords<'_>>) -> Result<(), String> {
     if startup.is_none() { end_with_parent(); }
     let mandatory = startup.is_some() || std::env::var_os("XCL_PRECOMPILE_PARENT").is_some();
     let pipelines = if pipelines {
@@ -3268,7 +3238,8 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
         None
     };
     let pipelines = pipelines.as_ref();
-    let n = input.len().min(limit);
+    let work = match compute_records { Some(ComputeRecords::Work(work)) => Some(work), _ => None };
+    let n = work.map_or(input.len(), <[usize]>::len).min(limit);
     // `XCL_PRECOMPILE_SLICE=i/n` (experiment): this process takes only every n-th shader, from the
     // i-th, so n processes share the work and each has its own driver compiler
     let slice = precompile_slice(startup.is_some(), std::env::var("XCL_PRECOMPILE_SLICE").ok().as_deref());
@@ -3327,13 +3298,14 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
         for _ in 0..threads {
             s.spawn(|| loop {
                 if startup.is_some_and(|p| p.cancel.load(Ordering::Relaxed)) { break; }
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= n {
+                let position = next.fetch_add(1, Ordering::Relaxed);
+                if position >= n {
                     break;
                 }
-                if slice.is_some_and(|(part, count)| i % count != part) {
+                if slice.is_some_and(|(part, count)| position % count != part) {
                     continue;
                 }
+                let i = work.map_or(position, |indices| indices[position]);
                 let record_done = || {
                     let d = done.fetch_add(1, Ordering::Relaxed) + 1;
                     if let Some(p) = startup { p.done.fetch_add(1, Ordering::Relaxed); }
@@ -3345,7 +3317,7 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                 }
                 let (name, blob) = input.get(i);
                 let Some(blob) = blob else {
-                    if startup.is_some() { failed.fetch_add(1, Ordering::Relaxed); }
+                    if startup.is_some() || work.is_some() { failed.fetch_add(1, Ordering::Relaxed); }
                     record_done();
                     continue;
                 };
@@ -3358,7 +3330,7 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                     matched.lock().unwrap().extend(keys);
                 }
                 let Some(sh) = xbox::parse(&blob) else {
-                    if startup.is_some() && !matches!(shader::classify(&blob).0, shader::Kind::Dxil | shader::Kind::Dxbc) {
+                    if work.is_some() || startup.is_some() && !matches!(shader::classify(&blob).0, shader::Kind::Dxil | shader::Kind::Dxbc) {
                         failed.fetch_add(1, Ordering::Relaxed);
                     }
                     record_done();
@@ -3372,7 +3344,7 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                 // into the translation cache too, so the title does not translate it again
                 if sh.fssm.iter().any(|f| matches!(recomp::interface(&blob, &sh, f), Some(recomp::Mode::Compute(_)))) {
                     if let Some(coverage) = coverage {
-                        match coverage.covers(i, &blob) {
+                        match coverage.covers(&blob) {
                             Ok(true) => { record_done(); continue; }
                             Err(e) => {
                                 failed.fetch_add(1, Ordering::Relaxed);
@@ -3384,11 +3356,14 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                             Ok(false) => {}
                         }
                     }
+                    if let Some(ComputeRecords::Collect(indices)) = compute_records {
+                        indices.lock().unwrap().push(i);
+                    }
                     match recomp::pso::console_to_dxil_in(&blob, recomp::pso::Stage::Compute, 0, split, windows) {
                         Ok(c) => {
                             if let Some(p) = pipelines {
                                 if mandatory {
-                                    if let Err(e) = p.prepare_compiled_compute(&c) {
+                                    if let Err(e) = p.prepare_compiled_compute(&c, true) {
                                         failed.fetch_add(1, Ordering::Relaxed);
                                         let mut logs = errors.lock().unwrap();
                                         if logs.len() < 10 { logs.push(format!("{name}: {e}")); }
@@ -3414,9 +3389,26 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                     record_done();
                     continue;
                 }
+                if work.is_some() {
+                    failed.fetch_add(1, Ordering::Relaxed);
+                    let mut logs = errors.lock().unwrap();
+                    if logs.len() < 10 { logs.push(format!("{name}: expected a compute shader")); }
+                    record_done();
+                    continue;
+                }
+                let mut stage_outputs = Vec::new();
+                let mut complete = true;
                 for (stage, sampler_base, split, windows) in standalone_graphics_variants(&blob, &sh, graphics_split, windows) {
                     match recomp::pso::console_to_dxil_in(&blob, stage, sampler_base, split, windows) {
-                        Ok(_) => compiled.fetch_add(1, Ordering::Relaxed),
+                        Ok(program) => {
+                            if pack_proof.is_some() {
+                                match recomp::pso::standalone_cache_artifact(&blob, stage, sampler_base, split, windows, &program) {
+                                    Some(output) => stage_outputs.push(output),
+                                    None => complete = false,
+                                }
+                            }
+                            compiled.fetch_add(1, Ordering::Relaxed)
+                        }
                         Err(e) => {
                             let mut g = errors.lock().unwrap();
                             if g.len() < 10 {
@@ -3426,7 +3418,6 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                         }
                     };
                 }
-                let mut stage_outputs = Vec::new();
                 for f in &sh.fssm {
                     let Some(mode) = recomp::interface(&blob, &sh, f) else { continue };
                     let jobs: Vec<(&str, Option<String>)> = match &mode {
@@ -3447,6 +3438,7 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                         let t = match recomp::translate(code, &opt) {
                             Ok(t) if t.complete() => t,
                             Ok(_) => {
+                                complete = false;
                                 if startup.is_some() { skipped.fetch_add(1, Ordering::Relaxed); }
                                 continue;
                             }
@@ -3464,7 +3456,8 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                             match recomp::dxc::compile_cached(src, "main", profile) {
                                 Ok((bytes, hit)) => {
                                     if pack_proof.is_some() {
-                                        stage_outputs.push((recomp::dxc::cache_key(src, "main", profile), bytes.len() as u64));
+                                        let key = recomp::dxc::cache_key(src, "main", profile);
+                                        stage_outputs.push((PathBuf::from(format!("{key:016x}.dxil")), bytes.len() as u64));
                                     }
                                     if hit { &cached } else { &compiled }.fetch_add(1, Ordering::Relaxed)
                                 }
@@ -3479,7 +3472,7 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                         }
                     }
                 }
-                if let Some(proof) = &pack_proof { proof.record(i, stage_outputs); }
+                if let Some(proof) = pack_proof.as_ref().filter(|_| complete) { proof.record(i, stage_outputs); }
                 record_done();
             });
         }
@@ -3495,8 +3488,8 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
     }
     let failed = failed.into_inner();
     let skipped_reason = if startup.is_some() { "runtime pairing or unsupported translation" } else { "GS – paired at pipeline creation" };
-    if let Some(ComputeCoverage::Published(_, selected, _)) = coverage {
-        let count = selected.lock().unwrap().len();
+    if let Some(coverage) = coverage {
+        let count = coverage.selected.load(Ordering::Relaxed);
         if count != 0 { crate::xlog_info!("Shader preparation: {count} byte-matched compute records will be built by the staged corpus"); }
     }
     println!(
@@ -3519,6 +3512,14 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
         println!("pipelines loaded from the driver cache {}", p.reused.load(Ordering::Relaxed));
         let created = p.created.load(Ordering::Relaxed);
         let persistence = p.persistence.snapshot();
+        if std::env::var_os("XCL_PRECOMPILE_PARENT").is_some() {
+            eprintln!(
+                "compute pipelines: {created} created, {} disk hits, {} verified, {} refused, {} deferred chains; {} blobs saved, {} unavailable, {} disabled, {} writes failed",
+                p.reused.load(Ordering::Relaxed), p.verified.load(Ordering::Relaxed),
+                p.refused.load(Ordering::Relaxed), p.deferred_chains.load(Ordering::Relaxed),
+                persistence.saved, persistence.blob_unavailable, persistence.disabled, persistence.write_failed,
+            );
+        }
         println!(
             "fresh GPU pipeline creations {created}: driver blobs saved {}, unavailable {}, persistence disabled {}, cache writes failed {}",
             persistence.saved, persistence.blob_unavailable, persistence.disabled, persistence.write_failed,
@@ -4080,6 +4081,42 @@ mod tests {
     use super::*;
     use crate::gpu::xbox::tests::{fssm, sample, CODE};
 
+    #[test]
+    fn compute_worker_lists_must_be_sorted_unique_and_inside_the_pack() {
+        let bytes = |indices: &[u64]| indices.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>();
+        assert_eq!(parse_compute_worker_records(&bytes(&[2, 5, 8]), 9).unwrap(), vec![2, 5, 8]);
+        assert!(parse_compute_worker_records(&bytes(&[2, 5, 8]), 8).is_err());
+        assert!(parse_compute_worker_records(&bytes(&[2, 2]), 9).is_err());
+        assert!(parse_compute_worker_records(&bytes(&[5, 2]), 9).is_err());
+        assert!(parse_compute_worker_records(&bytes(&[2])[..7], 9).is_err());
+    }
+
+    #[test]
+    fn ordinary_compute_skips_chain_only_with_a_reusable_whole_pipeline() {
+        let program = recomp::pso::Compiled {
+            dxil: vec![1],
+            samplers: Vec::new(),
+            dispatch_remap: None,
+            dispatch_chain: Some(std::sync::Arc::new(crate::gpu::dxil::kernel::DispatchChain {
+                dwords_per_group: 1,
+                pieces: vec![vec![2], vec![3]],
+            })),
+        };
+        for (allow_defer, reusable) in [(true, true), (true, false), (false, true)] {
+            let mut made = Vec::new();
+            let deferred = prepare_compute_variants(&program, allow_defer, |dxil, root| {
+                made.push((dxil[0], root));
+                Ok(reusable)
+            }).unwrap();
+            assert_eq!(deferred, allow_defer && reusable);
+            let mut expected = vec![(1, PipelineRoot::Whole)];
+            if !deferred {
+                expected.extend([2, 3, 1].map(|byte| (byte, PipelineRoot::DirectChain)));
+            }
+            assert_eq!(made, expected);
+        }
+    }
+
     fn compute_sample() -> Vec<u8> {
         let mut compute = fssm(&CODE, &[(6, 3)]);
         for offset in [0x13C, 0x140, 0x144] {
@@ -4102,31 +4139,23 @@ mod tests {
         std::fs::write(base.join("windows"), "4").unwrap();
         std::fs::write(base.join("complete"), "0 1").unwrap();
         let corpus = pso_corpus::discover(&root).unwrap().unwrap();
-        let parent = ComputeCoverage::Published(&corpus, Mutex::default(), AtomicUsize::new(0));
-        assert!(parent.covers(3, &blob).unwrap());
-        assert!(parent.all_staged(), "no compute slice workers needed");
-        assert!(!parent.covers(6, b"different source").unwrap());
-        assert!(!parent.all_staged(), "uncovered compute records still need the slice");
-        let (map, directory) = parent.slice_file().unwrap().unwrap();
-        let child = ComputeCoverage::read_slice(&map.0, directory.to_owned()).unwrap();
-        assert!(child.covers(3, &blob).unwrap());
-        assert!(!child.covers(7, &blob).unwrap(), "index absent from the checked pack");
-        assert!(!child.covers(3, b"changed input").unwrap(), "parent and child pack differ");
+        let parent = ComputeCoverage { corpus: &corpus, selected: AtomicUsize::new(0) };
+        assert!(parent.covers(&blob).unwrap());
+        assert!(!parent.covers(b"different source").unwrap());
+        assert_eq!(parent.selected.load(Ordering::Relaxed), 1);
         std::fs::write(&file, b"changed after discovery").unwrap();
-        assert!(child.covers(3, &blob).is_err(), "corrupt staged data cannot satisfy a recipe");
+        assert!(parent.covers(&blob).is_err(), "corrupt staged data cannot satisfy a recipe");
         std::fs::remove_file(&file).unwrap();
-        assert!(parent.covers(3, &blob).is_err(), "missing staged data cannot satisfy a recipe");
+        assert!(parent.covers(&blob).is_err(), "missing staged data cannot satisfy a recipe");
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn launch_owner_ignores_inherited_slices_and_workers_drop_foreign_coverage() {
+    fn launch_owner_ignores_inherited_slices_and_workers_drop_foreign_record_lists() {
         assert_eq!(precompile_slice(true, Some("1/2")), None);
         assert_eq!(precompile_slice(false, Some("1/2")), Some((1, 2)));
         let command = worker_command(Path::new("xcl.exe"));
-        for name in [COVERAGE_MAP, COVERAGE_DIR] {
-            assert!(command.get_envs().any(|(key, value)| key == name && value.is_none()));
-        }
+        assert!(command.get_envs().any(|(key, value)| key == COMPUTE_RECORDS && value.is_none()));
     }
 
     #[test]
@@ -4290,7 +4319,7 @@ mod tests {
             println!("XCL_SAMPLE_RPF not set – skipping");
             return;
         };
-        let data = std::fs::read(&p).unwrap();
+        let data = pack_mapping::PackMapping::open(Path::new(&p)).unwrap();
         let mut records = pack::scan(&data, 0x40);
         records.truncate(300);
         let agg = analyze(&Input::Pack { data, records }, false, 0, false);

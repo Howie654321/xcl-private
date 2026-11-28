@@ -238,7 +238,7 @@ pub fn console_to_dxil_in(blob: &[u8], stage: Stage, sampler_base: u32, split_wa
     let windows = windows_for_stage(windows, stage);
     let compile_one = || compile_console_shader(blob, stage, sampler_base, windows, split_wave64);
     if !cache_allowed(stage, |name| std::env::var_os(name).is_some()) {
-        return compile_one().map(|(c, _)| c);
+        return compile_one();
     }
     let key = ShaderKey {
         hash: crate::gpu::shader::fnv64(blob),
@@ -254,6 +254,21 @@ pub fn console_to_dxil_in(blob: &[u8], stage: Stage, sampler_base: u32, split_wa
     cached_shader(shader_cache(), key, blob, from_disk).map(|shader| shader.as_ref().clone())
 }
 
+/// A successful standalone translation's on-disk artifact, relative to the DXIL cache directory.
+pub(crate) fn standalone_cache_artifact(blob: &[u8], stage: Stage, sampler_base: u32,
+    split_wave64: bool, windows: u32, compiled: &Compiled,
+) -> Option<(PathBuf, u64)> {
+    let ident = translated::identity();
+    if ident == 0 || compiled.dispatch_chain.is_some()
+        || !cache_allowed(stage, |name| std::env::var_os(name).is_some())
+    {
+        return None;
+    }
+    let path = translated::file(std::path::Path::new(""), ident, blob, stage, sampler_base, windows_for_stage(windows, stage), split_wave64);
+    let len = translated::standalone_entry_len(compiled);
+    Some((path, len))
+}
+
 /// Translations on disk: a console program's (DXIL, static samplers) by its bytes, so a run
 /// does not translate again what an earlier run of the same XCL build translated. The DXIL
 /// cache is keyed by the generated HLSL, so it needs the translation first: a retail game's
@@ -261,7 +276,7 @@ pub fn console_to_dxil_in(blob: &[u8], stage: Stage, sampler_base: u32, split_wa
 /// each at every start. Keyed by two hashes and the length of the bytes, the stage and the
 /// translation parameters; translator sources and the DXC toolchain identify compatible builds.
 /// `XCL_TRANSLATED_CACHE=0` turns it off.
-pub(crate) fn translation_cache_identity() -> u64 { translated::identity() }
+pub(crate) fn translation_cache_identity() -> u64 { translated::compute_identity() }
 
 mod translated {
     use super::{Compiled, Stage};
@@ -271,6 +286,11 @@ mod translated {
     const MAGIC: &[u8; 8] = b"XCLTRAN3";
     const ERR_MAGIC: &[u8; 8] = b"XCLTERR1";
     const MAX_CACHED_ERR_BYTES: usize = 64 * 1024;
+
+    pub(super) fn standalone_entry_len(program: &Compiled) -> u64 {
+        // Eight-byte magic, three u64 header fields, four u32 fields, and the payload.
+        48 + 17 * program.samplers.len() as u64 + program.dxil.len() as u64
+    }
 
     pub(super) fn identity_for(source: &str, toolchain: &str) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -463,6 +483,7 @@ mod translated {
         }
         b.extend_from_slice(&(c.dxil.len() as u32).to_le_bytes());
         b.extend_from_slice(&c.dxil);
+        debug_assert_eq!(b.len() as u64, standalone_entry_len(c));
         if let Some(chain) = &c.dispatch_chain {
             b.extend_from_slice(&chain.dwords_per_group.to_le_bytes());
             b.extend_from_slice(&(chain.pieces.len() as u32).to_le_bytes());
@@ -563,8 +584,6 @@ mod translated {
         }
     }
 
-    /// `cached_rerouted` for a translation that is never rerouted (the tests')
-    #[cfg(test)]
     pub(super) fn cached_in(
         dir: &Path,
         ident: u64,
@@ -608,9 +627,8 @@ mod translated {
         }
     }
 
-    /// `translate` through the disk (`identity()` zero: not used). An enormous compute program
-    /// the direct translator made (`translate` says so) is kept under `rerouted_identity`, which
-    /// follows that translator's version: the HLSL path's identity does not.
+    /// Cache the selected backend for the current compute policy, including HLSL fallbacks.
+    /// A fallback from an older policy cannot prevent an attempt at direct DXIL.
     pub(super) fn cached(
         dir: &Path,
         blob: &[u8],
@@ -618,9 +636,15 @@ mod translated {
         sampler_base: u32,
         windows: u32,
         split: bool,
-        translate: impl FnOnce() -> Result<(Compiled, bool), String>,
+        translate: impl FnOnce() -> Result<Compiled, String>,
     ) -> Result<Compiled, String> {
-        cached_rerouted(dir, identity(), direct_output(), blob, stage, sampler_base, windows, split, translate)
+        let ident = if stage == Stage::Compute { compute_identity() } else { identity() };
+        cached_in(dir, ident, blob, stage, sampler_base, windows, split, translate)
+    }
+
+    pub(super) fn compute_identity() -> u64 {
+        static ID: OnceLock<u64> = OnceLock::new();
+        *ID.get_or_init(|| compute_policy_identity(identity(), direct_output(), super::huge_direct_min()))
     }
 
     /// What the direct translator's output depends on besides the HLSL path's identity: its
@@ -653,54 +677,11 @@ mod translated {
         }
     }
 
-    /// The identity of `ident`'s entries the direct translator (`direct`: `direct_output`) made
-    /// in its place (`pso::enormous`).
-    pub(super) fn rerouted_identity(ident: u64, direct: u64) -> u64 {
-        identity_for(&format!("{ident:016x}"), &format!("xcl-enormous-direct-{direct:016x}"))
-    }
-
-    pub(super) fn cached_rerouted(
-        dir: &Path,
-        ident: u64,
-        direct: u64,
-        blob: &[u8],
-        stage: Stage,
-        sampler_base: u32,
-        windows: u32,
-        split: bool,
-        translate: impl FnOnce() -> Result<(Compiled, bool), String>,
-    ) -> Result<Compiled, String> {
+    pub(super) fn compute_policy_identity(ident: u64, direct: u64, huge_min: Option<usize>) -> u64 {
         if ident == 0 {
-            return translate().map(|(c, _)| c);
+            return 0;
         }
-        let rerouted = rerouted_identity(ident, direct);
-        for id in [ident, rerouted] {
-            if let Some(c) = load_in(&file(dir, id, blob, stage, sampler_base, windows, split), id, blob) {
-                super::dxc::note_memory_hit();
-                return Ok(c);
-            }
-        }
-        let err_path = file(dir, rerouted, blob, stage, sampler_base, windows, split).with_extension("err");
-        if let Some(reason) = load_err_in(&err_path, rerouted, blob) {
-            return Err(reason);
-        }
-        match translate() {
-            Ok((c, direct)) => {
-                if err_path.is_file() {
-                    let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
-                    let _ = std::fs::remove_file(&err_path);
-                }
-                let id = if direct { rerouted } else { ident };
-                store_in(&file(dir, id, blob, stage, sampler_base, windows, split), id, blob, &c);
-                Ok(c)
-            }
-            Err(reason) => {
-                if !super::dxc::cached_only_missed() && is_cacheable_error(&reason) {
-                    store_err_in(&err_path, rerouted, blob, &reason);
-                }
-                Err(reason)
-            }
-        }
+        identity_for(&format!("{ident:016x}"), &format!("xcl-compute-policy-v1-{direct:016x}-{}", huge_min.unwrap_or(0)))
     }
 }
 
@@ -715,9 +696,7 @@ fn enormous(stage: Stage, hlsl_len: usize) -> bool {
 
 // Changes here, in `fspx`, or in `console_translation` that alter the cached result must bump
 // `TRANSLATION_GLUE_REVISION` in build.rs; cache serialization changes need not bump it.
-/// The program's DXIL, and whether it is an `enormous` one the direct translator made (its
-/// disk cache entry then follows that translator's version: `translated::cached`).
-fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split_wave64: bool) -> Result<(Compiled, bool), String> {
+fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split_wave64: bool) -> Result<Compiled, String> {
     // `XCL_DIRECT_DXIL=1`: compute shaders through the direct DXIL translator, the HLSL path
     // for what it cannot translate yet
     if stage == Stage::Compute && crate::gpu::dxil::kernel::enabled() {
@@ -725,7 +704,7 @@ fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows:
         match direct_compute(blob, sampler_base, windows, split_wave64) {
             Ok(c) => {
                 crate::gpu::dxil::coverage::record_translated("CS");
-                return Ok((c, false));
+                return Ok(c);
             }
             Err(e) => direct_fallback("CS", &e),
         }
@@ -738,7 +717,7 @@ fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows:
             match direct_compute(blob, sampler_base, windows, split_wave64) {
                 Ok(c) if c.dxil.len() >= min => {
                     crate::xlog_info!("[SHADER] huge compute program {:016x}: direct DXIL ({} B)", crate::gpu::shader::fnv64(blob), c.dxil.len());
-                    return Ok((c, true));
+                    return Ok(c);
                 }
                 Ok(_) => {}
                 Err(e) => crate::xlog_info!("[SHADER] huge-program direct DXIL unavailable: {}", e.lines().next().unwrap_or("")),
@@ -755,7 +734,7 @@ fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows:
         match direct_graphics(blob, stage, sampler_base, windows, split_wave64) {
             Ok(c) => {
                 crate::gpu::dxil::coverage::record_translated(if stage == Stage::Vertex { "VS" } else { "PS" });
-                return Ok((c, false));
+                return Ok(c);
             }
             Err(e) => direct_fallback(if stage == Stage::Vertex { "VS" } else { "PS" }, &e),
         }
@@ -773,7 +752,7 @@ fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows:
                     t.hlsl.len() >> 10,
                     c.dxil.len() >> 10
                 );
-                return Ok((c, true));
+                return Ok(c);
             }
             Err(e) => direct_fallback("CS", &e),
         }
@@ -808,7 +787,7 @@ fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows:
         t.hlsl = t.hlsl.replacen("    if (!xcl_live) discard;\n    return xo;\n}", &format!("    xo.t0 = {expr};\n    return xo;\n}}"), 1);
     }
     let dxil = dxc::compile_cached(&t.hlsl, "main", profile)?.0;
-    Ok((Compiled { dispatch_chain: None, dxil, samplers: t.static_samplers, dispatch_remap: t.dispatch_remap }, false))
+    Ok(Compiled { dispatch_chain: None, dxil, samplers: t.static_samplers, dispatch_remap: t.dispatch_remap })
 }
 
 /// Every `X_T.Sample(args)` of generated HLSL as `X_T.SampleLevel(args, 0.0f)`.
@@ -1147,9 +1126,6 @@ pub(crate) fn direct_compute(blob: &[u8], sampler_base: u32, windows: u32, split
     let sh = xbox::parse(blob).ok_or("not a console shader container")?;
     let f = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 6)).ok_or("no hardware CS variant")?;
     let Some(Mode::Compute(cs)) = interface(blob, &sh, f) else { return Err("not a compute interface".into()) };
-    if direct_compute_needs_hlsl(&cs) {
-        return Err("multidimensional groups need the HLSL console-linear thread reorder".into());
-    }
     let p = f.programs.first().ok_or("FSSM without a program")?;
     let code = &f.data[p.offset..p.offset + p.len];
     let wave64 = super::fssm_wave64(f, code);
@@ -1171,19 +1147,6 @@ pub(crate) fn direct_compute(blob: &[u8], sampler_base: u32, windows: u32, split
     let k = crate::gpu::dxil::kernel::translate_compute(code, o, &cs)?;
     dump_direct(blob, &k.dxil);
     Ok(Compiled { dispatch_chain: k.dispatch_chain, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None })
-}
-
-fn direct_compute_needs_hlsl(cs: &super::CsInterface) -> bool {
-    cs.threads[1] > 1 || cs.threads[2] > 1
-}
-
-#[cfg(test)]
-#[test]
-fn direct_compute_routes_multidimensional_thread_groups_to_hlsl() {
-    let cs = |threads| super::CsInterface { threads, user_sgprs: 0, tgid: [false; 3], tg_size: false, tid_components: 3 };
-    assert!(!direct_compute_needs_hlsl(&cs([64, 1, 1])));
-    assert!(direct_compute_needs_hlsl(&cs([8, 8, 1])));
-    assert!(direct_compute_needs_hlsl(&cs([4, 4, 4])));
 }
 
 /// `XCL_DXIL_DUMP=<hash>[,<hash>…]` (`[SHADER]` hashes, or `all`): writes the direct path's
@@ -1364,7 +1327,7 @@ fn console_mesh_with(
             split_wave64: split,
             cache_dir: cache_dir.to_path_buf(),
         };
-        let from_disk = || translated::cached(cache_dir, blob, Stage::Mesh, 0, windows, split, || compile_one().map(|c| (c, false)));
+        let from_disk = || translated::cached(cache_dir, blob, Stage::Mesh, 0, windows, split, compile_one);
         cached_shader(cache, key, blob, from_disk)?.as_ref().clone()
     } else {
         compile_one()?
@@ -2006,39 +1969,33 @@ mod shader_cache_tests {
         assert!(!enormous(Stage::Pixel, at + 1));
     }
 
-    /// A rerouted translation comes back from the disk under its own identity, which follows the
-    /// direct translator's version; the HLSL path's entries are not touched by a version bump.
     #[test]
-    fn rerouted_disk_entries_follow_the_direct_translator() {
-        use translated::{cached_rerouted, rerouted_identity};
-        let dir = std::env::temp_dir().join(format!("xcl-translated-rerouted-{}", std::process::id()));
+    fn compute_cache_reconsiders_old_hlsl_and_reuses_current_choices() {
+        use translated::{cached_in, compute_policy_identity, file, store_in};
+        let dir = std::env::temp_dir().join(format!("xcl-translated-policy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (enormous_blob, plain_blob) = (b"console-enormous".as_slice(), b"console-plain".as_slice());
+        let (direct_blob, fallback_blob) = (b"console-direct".as_slice(), b"console-fallback".as_slice());
         let ident = 0x1234;
-        let go = |blob: &[u8], version: u64, marker: u8, rerouted: bool, calls: &mut u32| {
-            cached_rerouted(&dir, ident, version, blob, Stage::Compute, 0, 1, true, || {
+        store_in(&file(&dir, ident, direct_blob, Stage::Compute, 0, 1, true), ident, direct_blob, &compiled(1));
+        let go = |blob: &[u8], policy: u64, marker: u8, calls: &mut u32| {
+            cached_in(&dir, policy, blob, Stage::Compute, 0, 1, true, || {
                 *calls += 1;
-                Ok((compiled(marker), rerouted))
-            })
-            .unwrap()
-            // (`compiled`: a DXIL container whose marker byte is 67, not its first byte)
-            .dxil[67]
+                Ok(compiled(marker))
+            }).unwrap().dxil[67]
         };
+        let current = compute_policy_identity(ident, 7, Some(64 << 10));
+        let updated = compute_policy_identity(ident, 8, Some(64 << 10));
         let mut calls = 0;
-        assert_eq!(go(enormous_blob, 7, 1, true, &mut calls), 1);
-        assert_eq!(go(enormous_blob, 7, 9, true, &mut calls), 1, "rerouted hit");
-        assert_eq!(calls, 1);
-        let rerouted_file = translated::file(&dir, rerouted_identity(ident, 7), enormous_blob, Stage::Compute, 0, 1, true);
-        assert!(rerouted_file.exists(), "kept under the rerouted identity");
-        assert!(!translated::file(&dir, ident, enormous_blob, Stage::Compute, 0, 1, true).exists(), "not under the HLSL one");
-        assert_eq!(go(plain_blob, 7, 2, false, &mut calls), 2);
-        assert_eq!(calls, 2);
-        // a new direct translator: the rerouted program is translated again, the HLSL one is not
-        assert_eq!(go(enormous_blob, 8, 3, true, &mut calls), 3, "a version bump misses");
-        assert_eq!(go(plain_blob, 8, 9, false, &mut calls), 2, "HLSL entry kept");
+        assert_eq!(go(direct_blob, current, 2, &mut calls), 2, "older HLSL cannot decide the new policy");
+        assert_eq!(go(direct_blob, current, 9, &mut calls), 2);
+        assert_eq!(go(fallback_blob, current, 3, &mut calls), 3);
+        assert_eq!(go(fallback_blob, current, 9, &mut calls), 3, "current HLSL fallback is cached");
+        assert_eq!(go(fallback_blob, updated, 4, &mut calls), 4, "retry after a translator change");
         assert_eq!(calls, 3);
-        assert_ne!(rerouted_identity(ident, 7), ident);
-        assert_ne!(rerouted_identity(ident, 7), rerouted_identity(ident + 1, 7));
+        assert_ne!(current, ident);
+        assert_ne!(current, compute_policy_identity(ident, 7, None));
+        assert_ne!(current, compute_policy_identity(ident, 7, Some(128 << 10)));
+        assert_eq!(compute_policy_identity(0, 7, Some(64 << 10)), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2050,13 +2007,13 @@ mod shader_cache_tests {
         if let Ok(case) = std::env::var(RUN) {
             let (marker, expected) = case.split_once(':').unwrap();
             let marker = marker.parse::<u8>().unwrap();
-            let read = |blob: &[u8], value, rerouted| {
-                translated::cached(&dxc::cache_dir(), blob, Stage::Compute, 0, 1, true, || {
-                    Ok((compiled(value), rerouted))
+            let read = |blob: &[u8], value, stage| {
+                translated::cached(&dxc::cache_dir(), blob, stage, 0, 1, true, || {
+                    Ok(compiled(value))
                 }).unwrap().dxil[67]
             };
-            assert_eq!(read(b"console-enormous", marker, true), expected.parse::<u8>().unwrap());
-            assert_eq!(read(b"console-plain", marker + 16, false), 17);
+            assert_eq!(read(b"console-enormous", marker, Stage::Compute), expected.parse::<u8>().unwrap());
+            assert_eq!(read(b"console-plain", marker + 16, Stage::Vertex), 17);
             return;
         }
 
@@ -2689,50 +2646,52 @@ mod shader_cache_tests {
     fn translated_cache_rerouted_caches_refusals_and_skips_transient_errors() {
         let dir = std::env::temp_dir().join(format!("xcl-rerouted-refusal-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let ident = 0x5555_6666_7777_8888u64;
+        let base = 0x5555_6666_7777_8888u64;
+        let ident = translated::compute_policy_identity(base, 7, Some(64 << 10));
+        let updated = translated::compute_policy_identity(base, 8, Some(64 << 10));
 
         // 1. Deterministic refusal cached under rerouted identity; version bump invalidates it.
         let blob = b"console-rerouted-refusal";
-        let err1 = translated::cached_rerouted(&dir, ident, 7, blob, Stage::Compute, 0, 1, false, || {
+        let err1 = translated::cached_in(&dir, ident, blob, Stage::Compute, 0, 1, false, || {
             Err("unsupported opcode".into())
         })
         .err()
         .unwrap();
-        let err2 = translated::cached_rerouted(&dir, ident, 7, blob, Stage::Compute, 0, 1, false, || {
+        let err2 = translated::cached_in(&dir, ident, blob, Stage::Compute, 0, 1, false, || {
             panic!("cached rerouted refusal must not re-lower")
         })
         .err()
         .unwrap();
         assert_eq!(err2, err1);
-        let ok_v8 = translated::cached_rerouted(&dir, ident, 8, blob, Stage::Compute, 0, 1, false, || {
-            Ok((compiled(11), true))
+        let ok_v8 = translated::cached_in(&dir, updated, blob, Stage::Compute, 0, 1, false, || {
+            Ok(compiled(11))
         })
         .unwrap();
         assert_eq!(ok_v8.dxil, compiled(11).dxil);
 
-        // 2. Cross-process lock error ("DXIL cache: ...") is NOT cached by cached_rerouted.
+        // 2. Cross-process lock errors stay retryable.
         let lock_blob = b"console-rerouted-lock-err";
-        let lock_err = translated::cached_rerouted(&dir, ident, 7, lock_blob, Stage::Compute, 0, 1, false, || {
+        let lock_err = translated::cached_in(&dir, ident, lock_blob, Stage::Compute, 0, 1, false, || {
             Err("DXIL cache: cannot create the cross-process mutex".into())
         })
         .err()
         .unwrap();
         assert!(lock_err.contains("cross-process mutex"));
-        let ok_after_lock = translated::cached_rerouted(&dir, ident, 7, lock_blob, Stage::Compute, 0, 1, false, || {
-            Ok((compiled(12), false))
+        let ok_after_lock = translated::cached_in(&dir, ident, lock_blob, Stage::Compute, 0, 1, false, || {
+            Ok(compiled(12))
         })
         .unwrap();
         assert_eq!(ok_after_lock.dxil, compiled(12).dxil);
 
         // 3. DXC internal compiler error (which can wrap E_OUTOFMEMORY) is NOT cached.
         let ice_blob = b"console-rerouted-dxc-ice";
-        let _ = translated::cached_rerouted(&dir, ident, 7, ice_blob, Stage::Compute, 0, 1, false, || {
+        let _ = translated::cached_in(&dir, ident, ice_blob, Stage::Compute, 0, 1, false, || {
             Err("DXIL cache C:\\cache\\0003.dxil (cs_6_6, entry \"main\", 128 B HLSL): dxc: Internal Compiler error: ".into())
         })
         .err()
         .unwrap();
-        let ok_after_ice = translated::cached_rerouted(&dir, ident, 7, ice_blob, Stage::Compute, 0, 1, false, || {
-            Ok((compiled(13), false))
+        let ok_after_ice = translated::cached_in(&dir, ident, ice_blob, Stage::Compute, 0, 1, false, || {
+            Ok(compiled(13))
         })
         .unwrap();
         assert_eq!(ok_after_ice.dxil, compiled(13).dxil);
