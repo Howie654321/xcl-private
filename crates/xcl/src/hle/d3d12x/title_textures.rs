@@ -649,6 +649,7 @@ pub(super) fn publish_submission_effects(queue: Option<WriterQueueId>, writes: &
         return;
     }
     let mut newly_written = Vec::new();
+    let mut watch_changed = false;
     {
         let mut t = TEXTURES.lock().unwrap();
         if let Some(queue) = queue {
@@ -663,6 +664,7 @@ pub(super) fn publish_submission_effects(queue: Option<WriterQueueId>, writes: &
                 apply_gpu_writer(&mut e.gpu_writers, n, write.subresource, writer);
                 if !e.gpu_written {
                     e.gpu_written = true;
+                    watch_changed |= e.cpu_backed;
                     GPU_WRITTEN.fetch_add(1, Ordering::Relaxed);
                     newly_written.push(write.res);
                 }
@@ -678,6 +680,9 @@ pub(super) fn publish_submission_effects(queue: Option<WriterQueueId>, writes: &
                 continue;
             }
             apply_transition(&mut e.states, n, transition.subresource, transition.after);
+        }
+        if watch_changed {
+            TEXTURES_GEN.fetch_add(1, Ordering::Release);
         }
     }
     if !newly_written.is_empty() {
@@ -903,7 +908,7 @@ fn cached_watch_ranges(u: &crate::gpu::uma::Uma, measure: bool) -> Arc<WatchRang
         .unwrap()
         .by_res
         .values()
-        .filter(|e| e.cpu_backed)
+        .filter(|e| e.cpu_backed && !e.gpu_written)
         .filter_map(|e| watched_texture_span(e.src, e.tex.size()))
         .collect();
     wanted.extend(super::sparse::mapped_ranges());
@@ -2835,7 +2840,11 @@ fn publish_download(download: &ReadyDownload) -> Result<bool, String> {
     }
     if entry.gpu_writers.iter().all(Option::is_none) {
         entry.gpu_writers.clear();
+        let watch_changed = entry.gpu_written && entry.cpu_backed;
         entry.gpu_written = false;
+        if watch_changed {
+            TEXTURES_GEN.fetch_add(1, Ordering::Release);
+        }
     }
     Ok(true)
 }

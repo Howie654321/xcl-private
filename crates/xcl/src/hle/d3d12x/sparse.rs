@@ -2480,7 +2480,7 @@ fn early_remove(early: &mut BTreeMap<usize, usize>, a: usize, b: usize) {
 /// generation counter incremented whenever the set of mapped tiles changes (for watch_ranges cache)
 static MAPPED_GEN: AtomicU64 = AtomicU64::new(0);
 
-/// Generation counter of `mapped_ranges()` (changes only when tiles are mapped or unmapped).
+/// Generation of the cached CPU write-watch ranges.
 pub fn mapped_gen() -> u64 {
     MAPPED_GEN.load(Ordering::Acquire)
 }
@@ -3626,12 +3626,14 @@ impl State {
 
     unsafe fn commit_range_with_protection(&mut self, a: usize, n: usize, writable: bool) {
         self.ensure_mapped(a, n, |_| (0xFFFF, 0));
+        let mut watch_changed = false;
         let mut pg = a & !(PAGE - 1);
         let end = a.saturating_add(n);
         while pg < end {
             let t = pg & !(TILE - 1);
             let tile_end = t.saturating_add(TILE).min(end);
             if let Some(entry) = self.mapped.get_mut(&t) {
+                watch_changed |= entry.holes == u16::MAX;
                 let mut p = pg;
                 while p < tile_end {
                     let bit = 1u16 << ((p - t) / PAGE);
@@ -3648,6 +3650,10 @@ impl State {
                 break;
             }
             pg = tile_end;
+        }
+        if watch_changed {
+            self.runs = None;
+            MAPPED_GEN.fetch_add(1, Ordering::Release);
         }
         self.mapping_epoch = self.mapping_epoch.wrapping_add(1);
     }
@@ -3938,13 +3944,16 @@ fn resident_pages_writable(p: usize, end: usize) -> bool {
     true
 }
 
-/// The sparse windows' tiles with video memory as sorted (start, end) runs: where a CPU write
-/// has to reach the GPU.
+/// The sparse windows' video-backed tiles with CPU pages, as sorted (start, end) runs.
+/// A title commit invalidates these ranges before making a formerly GPU-only tile watchable.
 pub fn mapped_ranges() -> Vec<(usize, usize)> {
     let mut g = lock_state();
     let Some(s) = g.as_mut() else { return Vec::new() };
     if s.runs.is_none() {
-        let mut tiles: Vec<usize> = s.mapped.keys().copied().collect();
+        let mut tiles: Vec<usize> = s.mapped.iter()
+            .filter(|(_, entry)| entry.holes != u16::MAX)
+            .map(|(&tile, _)| tile)
+            .collect();
         tiles.sort_unstable();
         let mut runs: Vec<(usize, usize)> = Vec::new();
         for t in tiles {
@@ -6407,6 +6416,17 @@ mod tests {
             let page0 = std::slice::from_raw_parts(base as *const u8, PAGE);
             scan_page(page0, base, &entry.sent[0], &mut dirty);
             assert_eq!(dirty, vec![(base, CHUNK)]);
+
+            // A cached range that omitted the fully reserved tile must be invalidated
+            // when the title commits a CPU page inside that existing GPU mapping.
+            s.runs = Some(vec![(base, base + TILE)]);
+            let before = mapped_gen();
+            let second = base + TILE;
+            assert!(!VirtualAlloc(second as *const c_void, PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+            s.commit_range(second, PAGE);
+            assert_eq!(s.mapped[&second].holes, 0xFFFE);
+            assert!(s.runs.is_none());
+            assert!(mapped_gen() > before);
 
             s.wait_for(s.value);
             drop(s);
