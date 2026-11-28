@@ -1890,6 +1890,7 @@ pub(super) enum PreparationOutcome {
     Ready,
     RetryRequired,
     ExecutedUntracked,
+    DeviceRemoved,
 }
 
 impl From<SubmitResult> for PreparationOutcome {

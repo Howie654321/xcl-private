@@ -10167,6 +10167,7 @@ pub(super) unsafe fn prepare_title_submission(queue: *mut c_void) {
     let reason = match outcome {
         PreparationOutcome::RetryRequired => "sparse upload preparation still failed after bounded retries",
         PreparationOutcome::ExecutedUntracked => "a sparse upload executed without a retirement signal",
+        PreparationOutcome::DeviceRemoved => "the title texture upload device was removed",
         PreparationOutcome::Ready => unreachable!(),
     };
     let message = format!("{reason} – the title is stopped before its GPU submission");
@@ -10228,7 +10229,7 @@ pub fn drain_gpu() {
 
 /// DRED gives us a linked list in driver order. Keep the diagnostic bounded even on a
 /// long chain, with room in the log for work that the GPU had already started.
-unsafe fn report_dred_lists(head: *const D3D12_AUTO_BREADCRUMB_NODE, mut report: impl FnMut(&D3D12_AUTO_BREADCRUMB_NODE, usize)) {
+unsafe fn report_dred_lists(head: *const D3D12_AUTO_BREADCRUMB_NODE, mut report: impl FnMut(&D3D12_AUTO_BREADCRUMB_NODE, usize)) -> usize {
     const SCAN_LIMIT: usize = 4096;
     const REPORT_LIMIT: usize = 64;
     let nodes = || std::iter::successors(head.as_ref(), |node| node.pNext.as_ref()).take(SCAN_LIMIT);
@@ -10239,10 +10240,11 @@ unsafe fn report_dred_lists(head: *const D3D12_AUTO_BREADCRUMB_NODE, mut report:
             if done < node.BreadcrumbCount && (done != 0) == started {
                 report(node, done as usize);
                 reported += 1;
-                if reported == REPORT_LIMIT { return; }
+                if reported == REPORT_LIMIT { return reported; }
             }
         }
     }
+    reported
 }
 
 #[cfg(test)]
@@ -10369,9 +10371,9 @@ mod dred_tests {
             nodes[i - 1].pNext = &nodes[i];
         }
         let mut reported = Vec::new();
-        unsafe { report_dred_lists(nodes.as_ptr(), |node, done| reported.push((std::ptr::from_ref(node), done))) };
+        let count = unsafe { report_dred_lists(nodes.as_ptr(), |node, done| reported.push((std::ptr::from_ref(node), done))) };
         assert_eq!(reported.first(), Some(&(std::ptr::from_ref(&nodes[605]), 1)));
-        assert_eq!(reported.len(), 64);
+        assert_eq!((count, reported.len()), (64, 64));
         for (i, &(node, done)) in reported[1..].iter().enumerate() {
             assert_eq!((node, done), (std::ptr::from_ref(&nodes[i]), 0));
         }
@@ -10396,7 +10398,13 @@ pub fn log_device_removed() {
         crate::xlog_error!("system commit at the removal: {} of {} MB ({} MB left)", commit >> 20, limit >> 20, limit.saturating_sub(commit) >> 20);
     }
     unsafe {
-        let Ok(dred) = dev.cast::<ID3D12DeviceRemovedExtendedData>() else { return };
+        let dred = match dev.cast::<ID3D12DeviceRemovedExtendedData>() {
+            Ok(dred) => dred,
+            Err(e) => {
+                crate::xlog_error!("DRED: device diagnostics interface unavailable ({:#x})", e.code().0 as u32);
+                return;
+            }
+        };
         if let Ok(pf) = dred.GetPageFaultAllocationOutput() {
             let names = |mut n: *const D3D12_DRED_ALLOCATION_NODE| {
                 let mut v = Vec::new();
@@ -10412,21 +10420,33 @@ pub fn log_device_removed() {
             let window = uma_window_vas().iter().position(|&w| va >= w && va < w + 0x1_0000_0000).map(|k| format!(" = window {k} + {:#x}", va - uma_window_vas()[k])).unwrap_or_default();
             crate::xlog_error!("DRED page fault at GPU VA {va:#x}{window}; allocations there: [{}]; recently freed: [{}]", names(pf.pHeadExistingAllocationNode), names(pf.pHeadRecentFreedAllocationNode));
         }
-        if let Ok(bc) = dred.GetAutoBreadcrumbsOutput() {
-            report_dred_lists(bc.pHeadAutoBreadcrumbNode, |node, done| {
-                let count = node.BreadcrumbCount as usize;
-                let ops: Vec<String> = (done.saturating_sub(3)..(done + 3).min(count)).map(|i| format!("{}{}", if i == done { ">" } else { "" }, (*node.pCommandHistory.add(i)).0)).collect();
-                let list = node.pCommandList.as_ref().map_or(std::ptr::null_mut(), |l| l.as_raw());
-                let history: Vec<i32> = if node.pCommandHistory.is_null() { Vec::new() } else { std::slice::from_raw_parts(node.pCommandHistory, count).iter().map(|o| o.0).collect() };
-                let name = if node.pCommandListDebugNameW.is_null() { None } else { node.pCommandListDebugNameW.to_string().ok() };
-                let key = super::dred::node_list(list as usize, name.as_deref());
-                let mut bound = super::dred::bound_at(key, &history, done).map(|l| format!("; pipeline bound there: {l}")).unwrap_or_default();
-                let after = super::dred::bound_after(key, &history, done);
-                if !after.is_empty() {
-                    bound += &format!("; bound after it: {}", after.iter().take(4).cloned().collect::<Vec<_>>().join(", "));
-                }
-                crate::xlog_error!("DRED: list {:p} on queue {:p}: {done} of {count} operations done, around: {}{bound}", list, node.pCommandQueue.as_ref().map_or(std::ptr::null_mut(), |q| q.as_raw()), ops.join(" "));
-            });
+        let bc = match dred.GetAutoBreadcrumbsOutput() {
+            Ok(bc) => bc,
+            Err(e) => {
+                crate::xlog_error!("DRED: command-list breadcrumb query failed ({:#x})", e.code().0 as u32);
+                return;
+            }
+        };
+        if bc.pHeadAutoBreadcrumbNode.is_null() {
+            crate::xlog_error!("DRED: driver returned no command-list breadcrumbs");
+            return;
+        }
+        let reported = report_dred_lists(bc.pHeadAutoBreadcrumbNode, |node, done| {
+            let count = node.BreadcrumbCount as usize;
+            let list = node.pCommandList.as_ref().map_or(std::ptr::null_mut(), |l| l.as_raw());
+            let history: Vec<i32> = if node.pCommandHistory.is_null() { Vec::new() } else { std::slice::from_raw_parts(node.pCommandHistory, count).iter().map(|o| o.0).collect() };
+            let ops: Vec<String> = (done.saturating_sub(3)..(done + 3).min(history.len())).map(|i| format!("{}{}", if i == done { ">" } else { "" }, history[i])).collect();
+            let name = if node.pCommandListDebugNameW.is_null() { None } else { node.pCommandListDebugNameW.to_string().ok() };
+            let key = super::dred::node_list(list as usize, name.as_deref());
+            let mut bound = super::dred::bound_at(key, &history, done).map(|l| format!("; pipeline bound there: {l}")).unwrap_or_default();
+            let after = super::dred::bound_after(key, &history, done);
+            if !after.is_empty() {
+                bound += &format!("; bound after it: {}", after.iter().take(4).cloned().collect::<Vec<_>>().join(", "));
+            }
+            crate::xlog_error!("DRED: list {:p} on queue {:p}: {done} of {count} operations done, around: {}{bound}", list, node.pCommandQueue.as_ref().map_or(std::ptr::null_mut(), |q| q.as_raw()), ops.join(" "));
+        });
+        if reported == 0 {
+            crate::xlog_error!("DRED: no incomplete lists found in the sampled command-list breadcrumbs");
         }
     }
 }

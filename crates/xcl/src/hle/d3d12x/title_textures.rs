@@ -1142,8 +1142,7 @@ unsafe fn refresh_once(queue: *mut c_void, mut look: Option<&mut super::sparse::
         super::sparse::note_texture_selection(sample, wait, hold, visited, dirty_tests, matches, retained);
     }
     seed_stream_recheck(&todo, &ranges.ranges, recheck_frame);
-    upload_all(todo, ID3D12CommandQueue::from_raw_borrowed(&queue));
-    super::sparse::PreparationOutcome::Ready
+    upload_all(todo, ID3D12CommandQueue::from_raw_borrowed(&queue))
 }
 
 #[cfg(feature = "texture-selection-bench")]
@@ -1638,7 +1637,8 @@ fn requeue_generations(table: &mut Table, keys: &[(usize, u64)]) -> Vec<usize> {
 }
 
 /// The uploads `todo`, in batches of up to `BATCH_BYTES` and `BATCH_ITEMS` (one list and one wait each).
-unsafe fn upload_all(todo: Vec<(ID3D12Resource, Upload)>, title: Option<&ID3D12CommandQueue>) {
+unsafe fn upload_all(todo: Vec<(ID3D12Resource, Upload)>, title: Option<&ID3D12CommandQueue>) -> super::sparse::PreparationOutcome {
+    use super::sparse::PreparationOutcome;
     static N: AtomicU64 = AtomicU64::new(0);
     let warn = |e: &str| {
         if N.fetch_add(1, Ordering::Relaxed) < 4 {
@@ -1696,38 +1696,35 @@ unsafe fn upload_all(todo: Vec<(ID3D12Resource, Upload)>, title: Option<&ID3D12C
         }
         let d = device as *mut c_void;
         let Some(dev) = ID3D12Device::from_raw_borrowed(&d) else { continue };
-        if let Some(tq) = title_queue_for(dev, title) {
-            match own_work(|| submit_on_title_queue(dev, &tq, &batch, &zero_mips)) {
-                Ok(failed) => {
-                    for (_, e) in failed {
-                        warn(&e);
-                    }
-                    UPLOADS.fetch_add(batch.len() as u64, Ordering::Relaxed);
-                }
-                Err(e) => warn(&e),
-            }
-            continue;
-        }
-        let queue = match upload_queue(dev, device) {
-            Ok(q) => q,
-            Err(e) => {
-                warn(&e);
-                continue;
-            }
+        let result = if let Some(tq) = title_queue_for(dev, title) {
+            own_work(|| submit_on_title_queue(dev, &tq, &batch, &zero_mips))
+        } else {
+            upload_queue(dev, device).and_then(|queue| own_work(|| {
+                super::vram::before_execute(&queue);
+                texture::upload_batch_with_zero_mips(dev, &queue, &batch, &zero_mips)
+            }))
         };
-        match own_work(|| {
-            super::vram::before_execute(&queue);
-            texture::upload_batch_with_zero_mips(dev, &queue, &batch, &zero_mips)
-        }) {
+        let any_failure = match result {
             Ok(failed) => {
+                let any_failure = !failed.is_empty();
                 for (_, e) in failed {
                     warn(&e);
                 }
                 UPLOADS.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                any_failure
             }
-            Err(e) => warn(&e),
+            Err(e) => {
+                warn(&e);
+                true
+            }
+        };
+        // Report after refresh unwinds, outside its lock, before the title can enter a wait
+        // for GPU work that can no longer complete.
+        if any_failure && dev.GetDeviceRemovedReason().is_err() {
+            return PreparationOutcome::DeviceRemoved;
         }
     }
+    PreparationOutcome::Ready
 }
 
 /// (`vram::level_pages`) Before an upload of title texture `r`: its levels with texels in `subs`
