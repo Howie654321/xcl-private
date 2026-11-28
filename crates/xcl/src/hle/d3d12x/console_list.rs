@@ -846,8 +846,10 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
                 let values = [get(8), get(9), get(10), get(11)];
                 let res = q(2) as *mut c_void;
                 let (gpu, cpu) = (super::console_heap::slot(q(0)), super::console_heap::slot(q(1)));
+                let allowed = gpu.as_ref().zip(cpu.as_ref()).is_some_and(|(g, c)| super::list_x::console_uav_clear_allowed(g, c));
+                super::list_x::note_placed_buffer_uav_clear(res as usize, allowed);
                 match (gpu, cpu, ID3D12Resource::from_raw_borrowed(&res)) {
-                    (Some(g), Some(c), Some(r)) if g.pc_gpu_uav != 0 => {
+                    (Some(g), Some(c), Some(r)) if allowed => {
                         let (gh, ch) = (D3D12_GPU_DESCRIPTOR_HANDLE { ptr: g.pc_gpu_uav }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c.pc_uav as usize });
                         if get(1) != 0 {
                             let f = values.map(f32::from_bits);

@@ -5914,8 +5914,29 @@ enum UavClearHandles {
 fn uav_clear_handles(gpu: Option<super::console_heap::Slot>, cpu: Option<super::console_heap::Slot>) -> UavClearHandles {
     match (gpu, cpu) {
         (None, None) => UavClearHandles::Pc,
-        (Some(g), Some(c)) if !g.sampler && !c.sampler && g.pc_gpu_uav != 0 => UavClearHandles::Console { gpu: g.pc_gpu_uav, cpu: c.pc_uav },
+        (Some(g), Some(c)) if console_uav_clear_allowed(&g, &c) => UavClearHandles::Console { gpu: g.pc_gpu_uav, cpu: c.pc_uav },
         _ => UavClearHandles::Unusable,
+    }
+}
+
+pub(super) fn console_uav_clear_allowed(gpu: &super::console_heap::Slot, cpu: &super::console_heap::Slot) -> bool {
+    !gpu.sampler && !cpu.sampler && gpu.pc_gpu_uav != 0
+        && !super::console_heap::buffer_uav_blocked(gpu)
+        && !super::console_heap::buffer_uav_blocked(cpu)
+}
+
+pub(super) fn note_placed_buffer_uav_clear(res: usize, allowed: bool) {
+    let delta = real::buffer_delta(res);
+    if delta != 0 {
+        static SENT: AtomicU64 = AtomicU64::new(0);
+        static BLOCKED: AtomicU64 = AtomicU64::new(0);
+        let count = (if allowed { &SENT } else { &BLOCKED }).fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= 8 || count.is_power_of_two() {
+            crate::xlog_info!(
+                "D3D12.X: {} placed buffer UAV clear #{count} (resource={res:#x}, delta={delta:#x})",
+                if allowed { "recorded" } else { "skipped" }
+            );
+        }
     }
 }
 
@@ -5924,13 +5945,15 @@ fn uav_clear_handles(gpu: Option<super::console_heap::Slot>, cpu: Option<super::
 /// console heap slots (heap #9 / #10), not PC descriptors
 unsafe fn clear_uav(this: *mut c_void, slot: usize, gpu: u64, cpu: u64, res: usize, values: *const c_void, n: u32, rects: *const windows::Win32::Foundation::RECT) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailCopy);
-    let (gpu, cpu) = match uav_clear_handles(super::console_heap::slot(gpu), super::console_heap::slot(cpu)) {
+    let handles = uav_clear_handles(super::console_heap::slot(gpu), super::console_heap::slot(cpu));
+    note_placed_buffer_uav_clear(res, handles != UavClearHandles::Unusable);
+    let (gpu, cpu) = match handles {
         UavClearHandles::Console { gpu, cpu } => (gpu, cpu),
         UavClearHandles::Pc => (gpu, cpu),
         UavClearHandles::Unusable => {
             static N: AtomicU64 = AtomicU64::new(0);
             if once(&N, 1) {
-                crate::xlog_warn!("D3D12.X: ClearUnorderedAccessView with GPU handle {gpu:#x} / CPU handle {cpu:#x}: not both a console slot with a shader-visible UAV – not done");
+                crate::xlog_warn!("D3D12.X: skipped ClearUnorderedAccessView with unusable GPU handle {gpu:#x} or CPU handle {cpu:#x}");
             }
             return;
         }

@@ -533,6 +533,9 @@ pub(super) fn take_after_release(obj: usize, generation: Option<u64>, lifetime: 
 
 /// Return a taken heap's slots and shadow memory after its native object is gone.
 pub fn free(Taken(h): Taken) {
+    if let Some(blocked) = BLOCKED_BUFFER_UAVS.get() {
+        blocked.lock().unwrap().remove(&h.generation);
+    }
     for (p, &f) in h.pages.iter().enumerate().filter(|&(_, &f)| f != UNMAPPED) {
         if h.sampler {
             release_global_sampler(f, sampler_page_descriptors(h.n, p as u32));
@@ -825,6 +828,31 @@ pub unsafe fn publish_range(first: &Slot, n: u32) {
 /// view slot address → the resource its view names (`XCL_TRACE_FRAME` diagnostics)
 static RES: Mutex<Option<std::collections::HashMap<usize, usize>>> = Mutex::new(None);
 
+/// A native UAV that could not describe a placed buffer's title range must not be cleared.
+static BLOCKED_BUFFER_UAVS: std::sync::OnceLock<Mutex<std::collections::HashMap<u64, std::collections::HashSet<u32>>>> = std::sync::OnceLock::new();
+
+pub(super) fn set_buffer_uav_blocked(slot: &Slot, blocked: bool) {
+    let states = if blocked {
+        BLOCKED_BUFFER_UAVS.get_or_init(Mutex::default)
+    } else if let Some(states) = BLOCKED_BUFFER_UAVS.get() {
+        states
+    } else {
+        return;
+    };
+    let mut states = states.lock().unwrap();
+    if blocked {
+        states.entry(slot.generation).or_default().insert(slot.k);
+    } else if let Some(slots) = states.get_mut(&slot.generation) {
+        slots.remove(&slot.k);
+    }
+}
+
+pub(super) fn buffer_uav_blocked(slot: &Slot) -> bool {
+    BLOCKED_BUFFER_UAVS.get().is_some_and(|states| {
+        states.lock().unwrap().get(&slot.generation).is_some_and(|slots| slots.contains(&slot.k))
+    })
+}
+
 /// The view in slot `s` names `res` (0: none).
 pub fn note_resource(s: &Slot, res: usize) {
     if s.sampler || !super::present::trace_frame() {
@@ -864,6 +892,7 @@ pub fn copy_words(src: &Slot, dst: &Slot) {
     write(dst, &w[..n]);
     if !src.sampler {
         note_resource(dst, resource_at(src.at).unwrap_or(0));
+        set_buffer_uav_blocked(dst, buffer_uav_blocked(src));
     }
 }
 
@@ -877,6 +906,7 @@ pub fn copy_words_captured(src: &Slot, dst: &Slot) -> ([u32; 8], [u32; 8]) {
     }
     write(dst, &destination);
     note_resource(dst, resource_at(src.at).unwrap_or(0));
+    set_buffer_uav_blocked(dst, buffer_uav_blocked(src));
     (source, destination)
 }
 

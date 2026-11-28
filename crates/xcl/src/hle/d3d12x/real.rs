@@ -3000,6 +3000,13 @@ fn null_uav_desc(
         .or_else(|| rd.map(resource_dim_to_view))
         .unwrap_or(D3D12_UAV_DIMENSION_TEXTURE2D.0);
     match dim {
+        1 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV { NumElements: 1, ..Default::default() },
+            },
+        },
         2 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_FLOAT,
             ViewDimension: D3D12_UAV_DIMENSION_TEXTURE1D,
@@ -3165,6 +3172,90 @@ fn uav_companion_srv(
     Some(srv)
 }
 
+/// Build the native descriptor for a placed buffer that begins below its title address.
+/// The caller still emits the original descriptor's offset to translated shaders.
+fn shift_placed_buffer_uav(
+    mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    delta: u64,
+    buffer_end: u64,
+    counter: Option<(u64, u64)>,
+) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
+    if desc.ViewDimension != D3D12_UAV_DIMENSION_BUFFER {
+        return None;
+    }
+    // SAFETY: the descriptor dimension above identifies the active field.
+    let mut buffer = unsafe { desc.Anonymous.Buffer };
+    let raw = buffer.Flags == D3D12_BUFFER_UAV_FLAG_RAW;
+    let stride = if raw {
+        4
+    } else if buffer.StructureByteStride != 0 {
+        u64::from(buffer.StructureByteStride)
+    } else {
+        let fmt = crate::gpu::desc::gfx10_format(desc.Format)?;
+        u64::from(crate::gpu::desc::format_bytes(fmt))
+    };
+    if delta % stride != 0 {
+        return None;
+    }
+    buffer.FirstElement = buffer.FirstElement.checked_add(delta / stride)?;
+    if raw && buffer.FirstElement % u64::from(D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT / 4) != 0 {
+        return None;
+    }
+    let available = (buffer_end / stride).checked_sub(buffer.FirstElement)?;
+    buffer.NumElements = u64::from(buffer.NumElements).min(available) as u32;
+    if buffer.NumElements == 0 {
+        return None;
+    }
+    if let Some((counter_delta, counter_end)) = counter {
+        let offset = buffer.CounterOffsetInBytes.checked_add(counter_delta)?;
+        if raw || buffer.StructureByteStride == 0 ||
+            offset % u64::from(D3D12_UAV_COUNTER_PLACEMENT_ALIGNMENT) != 0 ||
+            offset.checked_add(4)? > counter_end {
+            return None;
+        }
+        buffer.CounterOffsetInBytes = offset;
+    }
+    desc.Anonymous.Buffer = buffer;
+    Some(desc)
+}
+
+#[cfg(test)]
+#[test]
+fn shifted_placed_uav_keeps_adjacent_title_ranges_and_checks_counter_alignment() {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_UNKNOWN};
+    let view = |format, raw, stride, first, count, counter| D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                FirstElement: first,
+                NumElements: count,
+                StructureByteStride: stride,
+                CounterOffsetInBytes: counter,
+                Flags: if raw { D3D12_BUFFER_UAV_FLAG_RAW } else { D3D12_BUFFER_UAV_FLAG_NONE },
+            },
+        },
+    };
+    let raw = view(DXGI_FORMAT_R32_TYPELESS, true, 0, 0, u32::MAX, 0);
+    for delta in [0x8f50, 0x9b50] {
+        let shifted = shift_placed_buffer_uav(raw, delta, delta + 3072, None).unwrap();
+        let native = unsafe { shifted.Anonymous.Buffer };
+        assert_eq!((native.FirstElement * 4, native.NumElements * 4), (delta, 3072));
+        assert_eq!(unsafe { raw.Anonymous.Buffer.FirstElement }, 0);
+    }
+    assert!(shift_placed_buffer_uav(raw, 4, 64, None).is_none());
+    let typed = view(DXGI_FORMAT_R16_UINT, false, 0, 3, 2, 0);
+    let typed = shift_placed_buffer_uav(typed, 10, 20, None).unwrap();
+    assert_eq!(unsafe { typed.Anonymous.Buffer.FirstElement }, 8);
+    let structured = view(DXGI_FORMAT_UNKNOWN, false, 0x10, 2, 4, 4096);
+    let shifted = shift_placed_buffer_uav(structured, 0x40, 0x200, Some((4096, 8196))).unwrap();
+    let buffer = unsafe { shifted.Anonymous.Buffer };
+    assert_eq!((buffer.FirstElement, buffer.CounterOffsetInBytes), (6, 8192));
+    assert!(shift_placed_buffer_uav(structured, 0x40, 0x200, Some((16, 8196))).is_none());
+    assert!(shift_placed_buffer_uav(structured, 0x40, 0x200, Some((4096, 8195))).is_none());
+    assert!(shift_placed_buffer_uav(structured, 0x42, 0x200, None).is_none());
+}
+
 unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void, counter: *mut c_void, desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, cpu: u64) {
     let requested_view = desc.as_ref();
     let rd_opt = ID3D12Resource::from_raw_borrowed(&res).map(|r| r.GetDesc());
@@ -3221,7 +3312,39 @@ unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void, 
     }
     let no_uav = no_uav.is_some();
     let null_desc = null_uav_desc(desc.as_ref(), rd_opt.as_ref());
-    let raw_view = desc.as_ref().copied().zip(rd_opt.as_ref()).and_then(|(mut view, r)| {
+    let (native_shifted, shifted_buffer_rejected) = match rd_opt.filter(|rd| rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        Some(rd) if !no_uav => {
+            let delta = buffer_delta(res as usize);
+            let counter_delta = if counter.is_null() { 0 } else { buffer_delta(counter as usize) };
+            if delta == 0 && counter_delta == 0 {
+                (None, false)
+            } else {
+                let extent = |resource, delta: u64, native_width: u64| {
+                    console_buffer(resource).map_or(native_width, |(_, size)| native_width.min(delta.saturating_add(size as u64)))
+                };
+                let count_range = ID3D12Resource::from_raw_borrowed(&counter).map(|r| {
+                    (counter_delta, extent(counter as usize, counter_delta, r.GetDesc().Width))
+                });
+                let corrected = copy.and_then(|view| shift_placed_buffer_uav(view, delta, extent(res as usize, delta, rd.Width), count_range));
+                static SHIFTED: AtomicU64 = AtomicU64::new(0);
+                static REJECTED: AtomicU64 = AtomicU64::new(0);
+                let rejected = corrected.is_none();
+                let total = (if rejected { &REJECTED } else { &SHIFTED }).fetch_add(1, Ordering::Relaxed) + 1;
+                if total <= 8 || total.is_power_of_two() {
+                    crate::xlog_info!(
+                        "D3D12.X: placed buffer UAV #{} {} (resource={res:p}, data offset={delta:#x}, counter offset={counter_delta:#x}, format={:?}, first={:?}, native first={:?})",
+                        total, if rejected { "unrepresentable" } else { "shifted" }, copy.map(|v| v.Format.0),
+                        copy.filter(|v| v.ViewDimension == D3D12_UAV_DIMENSION_BUFFER).map(|v| v.Anonymous.Buffer.FirstElement),
+                        corrected.map(|v| v.Anonymous.Buffer.FirstElement)
+                    );
+                }
+                (corrected, rejected)
+            }
+        }
+        _ => (None, false),
+    };
+    let pc_desc = native_shifted.as_ref().map_or(desc, |c| c as *const _);
+    let raw_view = pc_desc.as_ref().copied().zip(rd_opt.as_ref()).and_then(|(mut view, r)| {
         if r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || view.ViewDimension != D3D12_UAV_DIMENSION_BUFFER {
             return None;
         }
@@ -3240,19 +3363,22 @@ unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void, 
         Some((resource, view))
     });
     let pc_uav = |at: u64| {
-        if let Some((resource, view)) = &raw_view {
+        if shifted_buffer_rejected {
+            f(this, std::ptr::null_mut(), std::ptr::null_mut(), &null_desc, at)
+        } else if let Some((resource, view)) = &raw_view {
             let counter = if resource.is_null() { std::ptr::null_mut() } else { counter };
             f(this, *resource, counter, view, at)
         } else if no_uav {
             f(this, std::ptr::null_mut(), std::ptr::null_mut(), &null_desc, at)
         } else {
-            f(this, res, counter, desc, at)
+            f(this, res, counter, pc_desc, at)
         }
     };
     let Some(slot) = super::console_heap::slot(cpu) else { return pc_uav(cpu) };
     let _tracked_write_lock = super::vram::lock_tracked_srv_write();
     super::vram::clear_tracked_srv(&slot);
     pc_uav(slot.pc_uav);
+    super::console_heap::set_buffer_uav_blocked(&slot, shifted_buffer_rejected);
     super::console_heap::publish(&slot, true);
     super::console_heap::note_resource(&slot, res as usize);
     let Some(r) = ID3D12Resource::from_raw_borrowed(&res) else {
