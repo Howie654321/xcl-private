@@ -265,12 +265,19 @@ pub(super) fn pool_for(queue: &QueueInner) -> Option<Arc<DecompressPool>> {
         return pool.clone();
     }
     DECOMPRESS_POOL.get_or_init(|| {
-        if !std::env::var("XCL_DSTORAGE_PARALLEL_DECOMPRESS").is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true")) {
+        let enabled = match std::env::var("XCL_DSTORAGE_PARALLEL_DECOMPRESS") {
+            Ok(value) => value == "1" || value.eq_ignore_ascii_case("true"),
+            Err(std::env::VarError::NotPresent) => !cfg!(test) && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 12),
+            Err(std::env::VarError::NotUnicode(_)) => false,
+        };
+        if !enabled {
             return None;
         }
         let workers = std::env::var("XCL_DSTORAGE_WORKERS").ok().and_then(|value| value.parse().ok()).unwrap_or(4).clamp(1, 16);
         let budget_mib = std::env::var("XCL_DSTORAGE_MEMORY_BUDGET_MIB").ok().and_then(|value| value.parse().ok()).unwrap_or(32).clamp(1, 1024);
-        DecompressPool::new(workers, budget_mib * 1024 * 1024)
+        let pool = DecompressPool::new(workers, budget_mib * 1024 * 1024)?;
+        crate::xlog_info!("DirectStorage: parallel decompression enabled for file zlib requests ({workers} workers, {budget_mib} MiB staging)");
+        Some(pool)
     }).clone()
 }
 
@@ -470,6 +477,12 @@ impl<'a> Pipeline<'a> {
         });
         if let Err(hr) = result {
             self.queue.update_error(hr, task.req, task.file.as_deref(), since_status);
+        } else {
+            static RETIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let count = RETIRED.fetch_add(1, Ordering::Relaxed) + 1;
+            if count.is_power_of_two() {
+                crate::xlog_info!("DirectStorage: {count} parallel file decompressions retired in queue order");
+            }
         }
         #[cfg(test)]
         notify_test(self.queue, TestEvent::Retired(task.seq));

@@ -393,9 +393,10 @@ xcl rpf D:\data\shaders.rpf --extract NAME --out folder
   Zero-filled mip uploads in a batch share one staging span and still clear any mapped tiles.
 - `XCL_SMALL_TEXTURES=1` packs eligible small sampled textures that fall back from shared
   pages into up to 64 MiB of heaps. Each texture takes a fresh range sized by the D3D12 device.
-- `XCL_DSTORAGE_PARALLEL_DECOMPRESS=1` enables parallel CPU decompression for file-backed zlib
-  requests with virtual destinations. Defaults: four workers and a shared 32 MiB staging budget
-  (`XCL_DSTORAGE_WORKERS`, `XCL_DSTORAGE_MEMORY_BUDGET_MIB`). Requests retire in queue order.
+- Parallel CPU decompression is enabled on hosts with at least 12 available hardware threads for
+  file-backed zlib requests with virtual destinations. Set `XCL_DSTORAGE_PARALLEL_DECOMPRESS=1` to
+  enable it on other hosts or `0` to disable it. Defaults are four workers and a shared 32 MiB
+  staging budget (`XCL_DSTORAGE_WORKERS`, `XCL_DSTORAGE_MEMORY_BUDGET_MIB`). Requests retire in queue order.
 - Every run writes `report.json` (called stubs, unknown D3D12.X slots and interfaces, XGameRuntime
   classes asked for, shader statistics, audio formats, crash).
   `d3d12.presents` counts presentations, not visible content. With `XCL_FRAME_DUMP=N` (`N > 1`),
