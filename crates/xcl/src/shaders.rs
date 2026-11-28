@@ -2664,7 +2664,16 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
     if windows > 1 && recomp::pso::heap_windows() { windows |= recomp::HEAP_WINDOWS; }
     let workers = prepare_workers();
     let history = progress.history_only && corpus.is_none();
-    let used = history.then(|| crate::hle::d3d12x::pso_async::earlier_used_keys());
+    let used = history.then(|| {
+        let mut used = crate::hle::d3d12x::pso_async::earlier_used_keys();
+        let indirect = crate::hle::d3d12x::real::earlier_indirect_split_records();
+        let previous = used.len();
+        // Indirect use also happens after the compute shell's first-use callback. Include
+        // those source hashes so the regular preparation can create their whole PSOs.
+        used.extend(indirect);
+        crate::xlog_info!("Shader preparation: {} additional compute records from prior indirect dispatches", used.len() - previous);
+        used
+    });
     if let Some(used) = &used {
         crate::xlog_info!("Shader preparation: looking up {} recorded pipeline keys; unrecorded shaders compile as needed", used.len());
     }
