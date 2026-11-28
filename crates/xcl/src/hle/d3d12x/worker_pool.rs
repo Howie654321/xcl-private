@@ -3,7 +3,7 @@
 //! and waits for the workers, so nothing of the submit is left running when `run` returns.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
 /// What one `run` shares: the function and how many calls it makes (one per item).
@@ -51,6 +51,9 @@ struct Shared {
 struct Pool {
     shared: Arc<Shared>,
 }
+
+// The shared workers help one caller at a time.
+static ONE: Mutex<()> = Mutex::new(());
 
 fn worker(s: Arc<Shared>) {
     let mut seen = 0u64;
@@ -127,9 +130,15 @@ pub(super) fn run(items: usize, f: &(dyn Fn(usize) + Sync)) -> Shares {
         (0..items).for_each(f);
         return Shares { by_caller: items, ..Shares::default() };
     };
-    // one job at a time
-    static ONE: Mutex<()> = Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // A busy pool must not keep another submitting thread from sending its own work to the GPU.
+    let _one = match ONE.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(err)) => err.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            (0..items).for_each(f);
+            return Shares { by_caller: items, ..Shares::default() };
+        }
+    };
     // SAFETY: the pointer outlives the workers' use of it (`run` waits for them below)
     let erased: *const (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync), &'static (dyn Fn(usize) + Sync)>(f) };
     {
@@ -175,6 +184,29 @@ pub(super) fn run(items: usize, f: &(dyn Fn(usize) + Sync)) -> Shares {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_pool_does_not_delay_an_independent_caller() {
+        if pool().is_none() {
+            return;
+        }
+        let lease = ONE.lock().unwrap_or_else(|err| err.into_inner());
+        let (sent, received) = std::sync::mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            let expected_thread = std::thread::current().id();
+            let hits = AtomicUsize::new(0);
+            let shares = run(10, &|_| {
+                if std::thread::current().id() == expected_thread {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            sent.send((hits.into_inner(), shares.by_caller)).unwrap();
+        });
+        let result = received.recv_timeout(Duration::from_secs(2));
+        drop(lease);
+        caller.join().unwrap();
+        assert_eq!(result.unwrap(), (10, 10));
+    }
 
     #[test]
     fn every_item_runs_once() {
