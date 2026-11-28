@@ -615,16 +615,16 @@ pub(super) fn begin_submit(lists: &[*mut c_void]) -> Option<BeginSubmit> {
 }
 
 impl BeginSubmit {
-    /// The queue's submission turn and our list pins keep these exact recordings stable
-    /// while we wait. Poll the fences after releasing the allocator state lock.
-    unsafe fn wait_for_same_queue_recordings(&self, queue: usize) {
+    /// Under the queue's submission turn, wait for a tracked prior execution of a captured
+    /// native recording. Poll native fences after releasing the allocator state lock.
+    unsafe fn wait_for_same_queue_recordings(&self, queue: usize) -> Result<(), String> {
         let limit = resubmit_wait_limit();
         if limit.is_zero() || self.entries.is_empty() {
-            return;
+            return Ok(());
         }
         let prior = {
             let state = lock_for_submit();
-            let Some(state) = state.as_ref() else { return };
+            let Some(state) = state.as_ref() else { return Ok(()) };
             let mut prior: Vec<(ID3D12Fence, u64)> = Vec::new();
             for entry in &self.entries {
                 if state.list_lifetimes.get(&entry.list) != Some(&entry.lifetime) {
@@ -645,20 +645,20 @@ impl BeginSubmit {
         let started = std::time::Instant::now();
         let mut waited = false;
         for (fence, value) in prior {
-            let completed = fence.GetCompletedValue();
+            let completed = super::real::native_fence_completed(&fence);
             if completed >= value && completed != u64::MAX {
                 continue;
             }
             waited = true;
             let _stall = crate::stall::span(crate::stall::StallKind::GpuWait);
-            if !poll_previous_fence(completed, value, started, limit, || fence.GetCompletedValue()) {
-                super::real::stop_if_device_removed();
-                let reason = format!("previous execution of the same command recording did not retire within {} ms on queue {queue:#x}", limit.as_millis());
-                crate::xlog_error!("D3D12.X: {reason}");
-                crate::report::write_final(Some(reason));
-                super::real::end_title(0x8000_4005);
+            if let Err(observed) = poll_previous_fence(completed, value, started, limit, || super::real::native_fence_completed(&fence)) {
+                return Err(format!(
+                    "previous execution of the same command recording did not retire before reuse on queue {queue:#x} (wait limit {} ms, fence {:p}, target {value}, observed {observed})",
+                    limit.as_millis(), fence.as_raw(),
+                ));
             }
         }
+        Ok(())
         if waited {
             static WAITS: AtomicU64 = AtomicU64::new(0);
             let n = WAITS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -681,12 +681,12 @@ fn resubmit_wait_limit() -> std::time::Duration {
     std::time::Duration::from_millis(ms)
 }
 
-fn poll_previous_fence(mut completed: u64, target: u64, started: std::time::Instant, limit: std::time::Duration, mut poll: impl FnMut() -> u64) -> bool {
+fn poll_previous_fence(mut completed: u64, target: u64, started: std::time::Instant, limit: std::time::Duration, mut poll: impl FnMut() -> u64) -> Result<(), u64> {
     while completed < target && started.elapsed() < limit {
         std::thread::sleep(std::time::Duration::from_micros(200));
         completed = poll();
     }
-    completed != u64::MAX && completed >= target
+    if completed != u64::MAX && completed >= target { Ok(()) } else { Err(completed) }
 }
 
 impl Drop for BeginSubmit {
@@ -863,6 +863,7 @@ fn reserve_and_execute_with<B, P>(
 #[derive(Default)]
 pub(super) struct SubmissionGate {
     failed: bool,
+    wait_failure: Option<String>,
 }
 
 impl SubmissionGate {
@@ -874,11 +875,15 @@ impl SubmissionGate {
         prepare: impl FnOnce(),
         execute: impl FnOnce(),
     ) -> bool {
+        let wait_failure = &mut self.wait_failure;
         reserve_and_execute_with(
             &mut self.failed,
             || {
                 let begin = begin_submit(lists)?;
-                begin.wait_for_same_queue_recordings(queue as usize);
+                if let Err(e) = begin.wait_for_same_queue_recordings(queue as usize) {
+                    *wait_failure = Some(e);
+                    return None;
+                }
                 Some(begin)
             },
             prepare,
@@ -905,7 +910,11 @@ impl SubmissionGate {
             self.failed = true;
             return ReceiptedSubmission::NotExecuted;
         };
-        begin.wait_for_same_queue_recordings(queue as usize);
+        if let Err(e) = begin.wait_for_same_queue_recordings(queue as usize) {
+            self.wait_failure = Some(e);
+            self.failed = true;
+            return ReceiptedSubmission::NotExecuted;
+        }
         prepare();
         let pending = begin.execution_possible();
         execute();
@@ -920,6 +929,15 @@ impl SubmissionGate {
 
     pub(super) fn failed(&self) -> bool {
         self.failed
+    }
+
+    /// The caller has left the queue's submission turn and can shut the title down.
+    pub(super) fn stop_if_wait_failed(&self) {
+        let Some(reason) = &self.wait_failure else { return };
+        super::real::stop_if_device_removed();
+        crate::xlog_error!("D3D12.X: {reason}");
+        crate::report::write_final(Some(reason.clone()));
+        super::real::end_title(0x8000_4005);
     }
 }
 
@@ -2670,8 +2688,8 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let start = Instant::now();
-        assert!(poll_previous_fence(0, 4, start, Duration::from_secs(1), || 4));
-        assert!(!poll_previous_fence(0, 4, start, Duration::ZERO, || unreachable!()));
-        assert!(!poll_previous_fence(u64::MAX, 4, start, Duration::from_secs(1), || unreachable!()));
+        assert_eq!(poll_previous_fence(0, 4, start, Duration::from_secs(1), || 4), Ok(()));
+        assert_eq!(poll_previous_fence(0, 4, start, Duration::ZERO, || unreachable!()), Err(0));
+        assert_eq!(poll_previous_fence(u64::MAX, 4, start, Duration::from_secs(1), || unreachable!()), Err(u64::MAX));
     }
 }

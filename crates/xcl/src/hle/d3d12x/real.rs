@@ -10079,6 +10079,7 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
             (true, chunk.submit_effects(this))
         })
     });
+    gate.stop_if_wait_failed();
     super::alloc_pool::note_execute_call(chunks);
     super::present::note_execute(this, &submitted);
     stop_if_device_removed();

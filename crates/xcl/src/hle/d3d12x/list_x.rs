@@ -4743,6 +4743,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
             }
         }
     }
+    gate.stop_if_wait_failed();
     if !gate.failed() && !waits.is_empty() {
         if wait_after_cpu_write {
             for completion in prior_cpu_completions.drain(..) {
@@ -4780,6 +4781,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
         }
         submitted
     });
+    gate.stop_if_wait_failed();
     if !current_submitted {
         if once(&ERR, 8) {
             crate::xlog_warn!("D3D12.X: KickoffX – could not reserve submission retirement state; resetting the unsubmitted recording");
