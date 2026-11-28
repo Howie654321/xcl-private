@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D12::{D3D12_BARRIER_GROUP, D3D12_BARRIER_TYPE_TEXTURE, D3D12_TEXTURE_BARRIER};
 
 #[derive(Default)]
 struct Probe {
@@ -84,7 +86,9 @@ pub(super) fn clear(path: &str, list: *mut c_void, res: usize, rects: u32, allow
     }
 }
 
-pub(super) fn enhanced(path: &str, list: *mut c_void, groups: u32) {
+pub(super) fn enabled() -> bool { probe().is_some() }
+
+pub(super) unsafe fn enhanced(path: &str, list: *mut c_void, groups: u32, input: *const c_void) {
     if probe().is_none() {
         return;
     }
@@ -92,6 +96,38 @@ pub(super) fn enhanced(path: &str, list: *mut c_void, groups: u32) {
     let count = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
     if sampled(count) {
         crate::xlog_info!("D3D12.X: R16 depth probe saw {path} Barrier slot 146 (call #{count}, {groups} groups, list {list:p})");
+    }
+    let group_count = groups as usize;
+    if group_count == 0 || group_count > 64 || input.is_null()
+        || !crate::gpu::shader::readable(input as usize, group_count * std::mem::size_of::<D3D12_BARRIER_GROUP>())
+    {
+        return;
+    }
+    let input = input.cast::<D3D12_BARRIER_GROUP>();
+    for index in 0..group_count {
+        let group = input.add(index).read_unaligned();
+        let barrier_count = group.NumBarriers as usize;
+        if group.Type != D3D12_BARRIER_TYPE_TEXTURE || barrier_count == 0 || barrier_count > 1024 {
+            continue;
+        }
+        let barriers = group.Anonymous.pTextureBarriers;
+        if barriers.is_null()
+            || !crate::gpu::shader::readable(barriers as usize, barrier_count * std::mem::size_of::<D3D12_TEXTURE_BARRIER>())
+        {
+            continue;
+        }
+        for index in 0..barrier_count {
+            let barrier = barriers.add(index).read_unaligned();
+            let Some(resource) = barrier.pResource.as_ref() else { continue };
+            let res = resource.as_raw() as usize;
+            if let Some((id, event)) = observe(list as usize, res) {
+                crate::xlog_info!(
+                    "D3D12.X: R16 depth event #{event} {path} enhanced transition on depth #{id} {res:#x}, list {list:p}: layout {} -> {}, access {:#x} -> {:#x}, range {:?}, flags {:#x}",
+                    barrier.LayoutBefore.0, barrier.LayoutAfter.0, barrier.AccessBefore.0,
+                    barrier.AccessAfter.0, barrier.Subresources, barrier.Flags.0
+                );
+            }
+        }
     }
 }
 
