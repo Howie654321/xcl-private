@@ -5703,10 +5703,33 @@ unsafe fn compute_container_exact(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE
             dxil, copy.Flags.0, driver_cache::ChainRoot::IndirectCbv, samplers, copy.NodeMask),
         _ => driver_cache::name_for_root_node(dxil, copy.Flags.0, false, samplers, copy.NodeMask),
     };
+    let use_history = matches!(mode, ComputeBuild::Whole | ComputeBuild::CachedWhole)
+        && dxil.len() >= crate::shaders::history_compute::MIN_DXIL_BYTES;
     if !ppv.is_null() {
         if let Some(pso) = crate::shaders::pipeline_library::load_compute(&library_name, &copy) {
             *ppv = pso.into_raw();
+            adopt(*ppv, Kind::PipelineState);
             return (S_OK, std::time::Duration::ZERO, true);
+        }
+        if use_history {
+            let started = std::time::Instant::now();
+            if let Some(result) = crate::shaders::history_compute::load(&library_name, &copy) {
+                let took = started.elapsed();
+                match result {
+                    Ok(pso) => {
+                        *ppv = pso.into_raw();
+                        adopt(*ppv, Kind::PipelineState);
+                        crate::xlog_info!("Pipeline library: history hit for compute record {record:016x} ({} ms)", took.as_millis());
+                        return (S_OK, took, true);
+                    }
+                    Err(error) => {
+                        let status = cached_creation_status(this, error.code().0);
+                        if pso_device_lost(status) {
+                            return (status, took, false);
+                        }
+                    }
+                }
+            }
         }
     }
     // A program built again gets the driver's own result of its first build: a retail title
@@ -5775,6 +5798,11 @@ unsafe fn compute_container_exact(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE
     } else if reused && from_disk {
         COMPUTE_BLOBS.admit(key, cached.as_ref().unwrap().clone(), COMPUTE_BLOBS_MAX);
         driver_cache::note(true, loaded.take());
+    }
+    if hr >= 0 && use_history && !ppv.is_null() {
+        if let Some(pipeline) = ID3D12PipelineState::from_raw_borrowed(&*ppv) {
+            crate::shaders::history_compute::remember(&library_name, pipeline);
+        }
     }
     (hr, in_driver, reused)
 }

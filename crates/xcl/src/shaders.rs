@@ -15,6 +15,7 @@ use crate::gpu::{dxbc, pack, rdna2, recomp, shader, xbox};
 use crate::hle::d3d12x::gfx_records;
 pub(crate) mod pso_corpus;
 pub(crate) mod pipeline_library;
+pub(crate) mod history_compute;
 mod warm_blobs;
 mod warm_pack;
 mod warm_library;

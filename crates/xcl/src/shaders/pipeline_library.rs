@@ -29,7 +29,10 @@ struct Active {
 static ACTIVE: std::sync::OnceLock<Active> = std::sync::OnceLock::new();
 
 pub(crate) fn activate(device: &ID3D12Device) {
-    let Some(ready) = super::warm_library::take_ready() else { return };
+    let Some(ready) = super::warm_library::take_ready() else {
+        super::history_compute::activate(device);
+        return;
+    };
     let open = |bytes| NativeLibrary::open_shared(device, bytes);
     let graphics = match ready.graphics.map(open).transpose() {
         Ok(library) => library,
@@ -232,8 +235,12 @@ impl NativeLibrary {
         unsafe { self.library.LoadPipeline(&HSTRING::from(name), desc) }
     }
 
+    pub(crate) fn serialized_size(&self) -> usize {
+        unsafe { self.library.GetSerializedSize() }
+    }
+
     pub(crate) fn serialize(&self) -> Result<Vec<u8>> {
-        let mut bytes = vec![0; unsafe { self.library.GetSerializedSize() }];
+        let mut bytes = vec![0; self.serialized_size()];
         unsafe { self.library.Serialize(&mut bytes)? };
         Ok(bytes)
     }
