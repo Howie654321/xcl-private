@@ -40,7 +40,7 @@ fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::O
             "XCL_PREPARE_WORKER_STALL_SECONDS" | "XCL_RUN_SECONDS" | "XCL_PRESS_AT" |
             "XCL_PRESS_AFTER_POLL" | "XCL_CONTROLLER_TEST_FILE" | "XCL_ACTIVITY" | "XCL_SKIP_BINK" | "XCL_FRAME_DUMP" |
             "XCL_FRAME_DUMP_FULL" | "XCL_GPU_CULPRIT" | "XCL_GPU_COMPUTE_TIMES" | "XCL_DSTORAGE_LATE_PAGE_MS" | "XCL_DISPATCH_TILE_AXIS" |
-            "XCL_RESUBMIT_WAIT_MS") {
+            "XCL_RESUBMIT_WAIT_MS" | "XCL_SMALL_TEXTURES") {
             continue;
         }
         settings.push((name, value));
@@ -59,6 +59,7 @@ fn warm_settings_ignore_worker_identity_but_keep_backend_changes() {
     assert_eq!(offline, worker);
     assert_eq!(offline, key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_GPU_COMPUTE_TIMES", "4,190")]));
     assert_eq!(offline, key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_RESUBMIT_WAIT_MS", "1000")]));
+    assert_eq!(offline, key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_SMALL_TEXTURES", "1")]));
     assert_ne!(offline, key(&[("xcl_direct_dxil", "all")]));
 }
 

@@ -35,6 +35,7 @@ mod queue_submit;
 pub mod real;
 mod raytrace_probe;
 mod shader_cache_session;
+mod small_textures;
 pub mod sparse;
 mod standin;
 pub mod title_list;

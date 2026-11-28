@@ -126,6 +126,7 @@ pub fn snapshot() -> Snapshot {
         Part { owner: "sparse pools free", kind: Kind::Video, bytes: b(pools.saturating_sub(mapped)) },
         Part { owner: "sparse pools retired", kind: Kind::Video, bytes: b(retired) },
         Part { owner: "tracked committed sampled textures", kind: Kind::Video, bytes: committed_textures },
+        Part { owner: "small texture heaps", kind: Kind::Video, bytes: super::small_textures::heap_bytes_for(device) },
     ];
     Snapshot { commit: process_commit(), local, non_local, parts }
 }
@@ -195,7 +196,7 @@ mod tests {
         let s = snapshot();
         assert!(s.local.expect("local video memory").budget > 0, "{}", s.line());
         assert!(s.commit.is_some());
-        for owner in ["UMA window", "sparse CPU copy", "target pages", "target pools free", "arenas", "sparse tiles", "sparse pools free", "sparse pools retired", "tracked committed sampled textures"] {
+        for owner in ["UMA window", "sparse CPU copy", "target pages", "target pools free", "arenas", "sparse tiles", "sparse pools free", "sparse pools retired", "tracked committed sampled textures", "small texture heaps"] {
             assert!(s.parts.iter().any(|p| p.owner == owner), "{owner} missing: {}", s.line());
         }
     }

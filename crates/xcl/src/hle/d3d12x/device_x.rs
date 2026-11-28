@@ -1188,9 +1188,10 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
         state
     };
     // render targets, depth buffers, UAV textures: in video memory, aliased by address (`vram`);
-    // sampled textures: on the same shared 64 KiB pages when tiled resources allow, else committed
+    // sampled textures: try shared pages, then a small fallback heap, then a committed resource.
     let flags = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap());
     let mut placed_hr = None;
+    let mut packed = false;
     if !buffer {
         let pc = std::ptr::read_unaligned(d.as_ptr() as *const D3D12_RESOURCE_DESC);
         let console_bytes = crate::hle::xg::Texture::new(&x).ok().map(|t| t.size()).filter(|&s| s != u64::MAX && s != 0);
@@ -1208,6 +1209,10 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
             }
         } else {
             placed_hr = super::vram::place_pages(this, va as usize, &pc, state, clear, console_bytes, riid, ppv);
+            if placed_hr.is_none() {
+                placed_hr = super::small_textures::place(this, pc, state, clear, riid, ppv);
+                packed = placed_hr.is_some();
+            }
         }
     }
     let hr = match placed_hr {
@@ -1219,7 +1224,7 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
     };
     if hr >= 0 && !buffer && !(*ppv).is_null() {
         static M: AtomicU64 = AtomicU64::new(0);
-        match super::title_textures::register(this, *ppv, va as usize, &x, D3D12_RESOURCE_STATES(state as i32)) {
+        match super::title_textures::register(this, *ppv, va as usize, &x, D3D12_RESOURCE_STATES(state as i32), packed) {
             Ok(()) => {
                 real::note_title_address(*ppv as usize, va as usize);
                 return hr;

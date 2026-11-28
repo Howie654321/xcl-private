@@ -312,7 +312,7 @@ impl Table {
     }
 
     fn committed_bytes_for(&self, device: usize) -> (usize, u64) {
-        self.by_res.values().chain(self.shadowed.values()).filter(|e| e.device == device && !e.placed)
+        self.by_res.values().chain(self.shadowed.values()).filter(|e| e.device == device && !e.placed && e.committed_bytes != 0)
             .fold((0usize, 0u64), |(n, bytes), e| (n.saturating_add(1), bytes.saturating_add(e.committed_bytes)))
     }
 
@@ -392,7 +392,7 @@ fn is_small_cpu_filled_target(w: u64, h: u32, samples: u32, flags: u32) -> bool 
 }
 
 /// A texture the title placed at `va` (its console desc `desc`): kept in step with the memory.
-pub(super) unsafe fn register(device: *mut c_void, res: *mut c_void, va: usize, desc: &[u8; 0x38], state: D3D12_RESOURCE_STATES) -> Result<(), String> {
+pub(super) unsafe fn register(device: *mut c_void, res: *mut c_void, va: usize, desc: &[u8; 0x38], state: D3D12_RESOURCE_STATES, packed: bool) -> Result<(), String> {
     // (a new texture object, or the address of an old one again: its first upload is not left out)
     LAST_CONTENT.lock().unwrap().remove(&(res as usize));
     STREAM_RECHECK.lock().unwrap().remove(&(res as usize));
@@ -441,7 +441,7 @@ pub(super) unsafe fn register(device: *mut c_void, res: *mut c_void, va: usize, 
     let placed = super::vram::is_placed_texture(res as usize);
     let e = Entry {
         device: device as usize,
-        committed_bytes: committed_allocation_bytes(device, res, placed),
+        committed_bytes: committed_allocation_bytes(device, res, placed || packed),
         va,
         src,
         in_gpu_view,
@@ -3391,7 +3391,7 @@ mod tests {
             ).unwrap();
             let texture: ID3D12Resource = texture.unwrap();
             let key = texture.as_raw() as usize;
-            register(raw_device, texture.as_raw(), va, &console, D3D12_RESOURCE_STATE_COMMON).unwrap();
+            register(raw_device, texture.as_raw(), va, &console, D3D12_RESOURCE_STATE_COMMON, false).unwrap();
             let _registered = RegisteredTexture(key);
             for value in [0x3D, 0x9A] {
                 std::ptr::write_bytes(src as *mut u8, value, PAGE);
@@ -4153,6 +4153,7 @@ mod tests {
         table.insert(2, entry(7, 0x10_2000, 2 * M, false)); // shadows 1, which remains live
         table.insert(3, entry(7, 0x20_0000, 8 * M, true)); // shared pages, not committed
         table.insert(4, entry(8, 0x30_0000, 11 * M, false));
+        table.insert(5, entry(7, 0x40_0000, 0, false)); // separate small-texture heap
         assert_eq!(table.committed_bytes_for(7), (2, 5 * M));
         assert_eq!(table.committed_bytes_for(8), (1, 11 * M));
         assert!(table.remove(2).0);
