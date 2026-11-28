@@ -265,11 +265,8 @@ pub(super) fn pool_for(queue: &QueueInner) -> Option<Arc<DecompressPool>> {
         return pool.clone();
     }
     DECOMPRESS_POOL.get_or_init(|| {
-        let enabled = match std::env::var("XCL_DSTORAGE_PARALLEL_DECOMPRESS") {
-            Ok(value) => value == "1" || value.eq_ignore_ascii_case("true"),
-            Err(std::env::VarError::NotPresent) => !cfg!(test) && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 12),
-            Err(std::env::VarError::NotUnicode(_)) => false,
-        };
+        let enabled = std::env::var("XCL_DSTORAGE_PARALLEL_DECOMPRESS")
+            .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
         if !enabled {
             return None;
         }

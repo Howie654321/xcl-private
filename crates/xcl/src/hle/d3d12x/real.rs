@@ -3166,12 +3166,14 @@ fn uav_companion_srv(
 }
 
 unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void, counter: *mut c_void, desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, cpu: u64) {
+    let requested_view = desc.as_ref();
+    let rd_opt = ID3D12Resource::from_raw_borrowed(&res).map(|r| r.GetDesc());
     // the view's format as the PC's for the resource (B5G5R5A1 of a target made R8G8B8A8,
     // `device_x::pc_resource_desc`: an invalid call, the device removed)
-    let mut copy = desc.as_ref().copied();
+    let mut copy = requested_view.copied();
     if let Some(c) = copy.as_mut() {
-        if let Some(r) = ID3D12Resource::from_raw_borrowed(&res) {
-            let rf = r.GetDesc().Format.0 as u32;
+        if let Some(rd) = rd_opt.as_ref() {
+            let rf = rd.Format.0 as u32;
             c.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(super::device_x::pc_shader_view_format(rf, c.Format.0 as u32) as i32);
         } else {
             c.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(super::device_x::pc_view_format(c.Format.0 as u32) as i32);
@@ -3183,7 +3185,6 @@ unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void, 
     let desc = copy.as_ref().map_or(desc, |c| c as *const _);
     super::present::note_use(res as usize, super::present::USE_UAV);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const D3D12_UNORDERED_ACCESS_VIEW_DESC, u64) = std::mem::transmute(orig_fn(this, 19));
-    let rd_opt = ID3D12Resource::from_raw_borrowed(&res).map(|r| r.GetDesc());
     if super::present::trace_frame() {
         if rd_opt.is_some_and(|d| d.Width >= 1920 && d.Flags.0 & 1 != 0) {
             let s = super::console_heap::slot(cpu);
@@ -3198,7 +3199,27 @@ unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void, 
     // a resource without ALLOW_UNORDERED_ACCESS (a console depth buffer that also had it: the PC
     // refuses the pair, `device_x::pc_resource_desc`): a null view – a UAV of it is an invalid
     // call, and the device is removed (0x887A0001)
-    let no_uav = rd_opt.is_some_and(|d| d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0);
+    let no_uav = rd_opt.filter(|d| d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0);
+    if let Some(rd) = no_uav {
+        static DEPTH: AtomicU64 = AtomicU64::new(0);
+        static OTHER: AtomicU64 = AtomicU64::new(0);
+        let is_depth = rd.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0;
+        let count = if is_depth { &DEPTH } else { &OTHER };
+        let total = count.fetch_add(1, Ordering::Relaxed) + 1;
+        if total <= 8 || total.is_power_of_two() {
+            let plane = requested_view.and_then(|view| match view.ViewDimension {
+                D3D12_UAV_DIMENSION_TEXTURE2D => Some(view.Anonymous.Texture2D.PlaneSlice),
+                D3D12_UAV_DIMENSION_TEXTURE2DARRAY => Some(view.Anonymous.Texture2DArray.PlaneSlice),
+                _ => None,
+            });
+            crate::xlog_warn!(
+                "D3D12.X: null UAV #{total} (depth={is_depth}, resource={res:p}, fmt={}, flags={:#x}, size={}x{}, slices={}, mips={}, samples={}, requested={:?}, native={:?}, dim={:?}, plane={plane:?})",
+                rd.Format.0, rd.Flags.0, rd.Width, rd.Height, rd.DepthOrArraySize, rd.MipLevels, rd.SampleDesc.Count,
+                requested_view.map(|v| v.Format.0), copy.map(|v| v.Format.0), requested_view.map(|v| v.ViewDimension.0)
+            );
+        }
+    }
+    let no_uav = no_uav.is_some();
     let null_desc = null_uav_desc(desc.as_ref(), rd_opt.as_ref());
     let raw_view = desc.as_ref().copied().zip(rd_opt.as_ref()).and_then(|(mut view, r)| {
         if r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || view.ViewDimension != D3D12_UAV_DIMENSION_BUFFER {
@@ -3223,10 +3244,6 @@ unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void, 
             let counter = if resource.is_null() { std::ptr::null_mut() } else { counter };
             f(this, *resource, counter, view, at)
         } else if no_uav {
-            static N: AtomicU64 = AtomicU64::new(0);
-            if N.fetch_add(1, Ordering::Relaxed) < 4 {
-                crate::xlog_warn!("D3D12.X: a UAV of a resource that cannot have one on the PC (a depth buffer) – a null view");
-            }
             f(this, std::ptr::null_mut(), std::ptr::null_mut(), &null_desc, at)
         } else {
             f(this, res, counter, desc, at)
