@@ -6249,6 +6249,10 @@ struct DriverBlobs<K> {
     keeping: Mutex<Option<(HashSet<K>, HashMap<K, std::sync::Weak<Vec<u8>>>)>>,
 }
 
+// A disk hit already has a durable copy. Limit its RAM promotion separately from fresh
+// captures, which can help other callers before persistence completes.
+const DISK_BLOB_PROMOTION_MAX: usize = 64 << 20;
+
 impl<K: Copy + Eq + std::hash::Hash> DriverBlobs<K> {
     const fn new() -> Self {
         Self { blobs: Mutex::new(None), keeping: Mutex::new(None) }
@@ -6256,6 +6260,10 @@ impl<K: Copy + Eq + std::hash::Hash> DriverBlobs<K> {
 
     fn get(&self, key: K) -> Option<std::sync::Arc<Vec<u8>>> {
         self.blobs.lock().unwrap().as_ref().and_then(|(map, _)| map.get(&key).cloned())
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.blobs.lock().unwrap().as_ref().map_or(0, |(_, bytes)| *bytes)
     }
 
     fn reserve(&self, key: K) -> bool {
@@ -6271,6 +6279,7 @@ impl<K: Copy + Eq + std::hash::Hash> DriverBlobs<K> {
     /// Admit the exact disk generation accepted by the driver without copying it. Holding both
     /// locks excludes a builder reservation between the presence check and insertion.
     fn admit(&self, key: K, blob: std::sync::Arc<Vec<u8>>, limit: usize) -> bool {
+        let limit = limit.min(DISK_BLOB_PROMOTION_MAX);
         let mut blobs = self.blobs.lock().unwrap();
         let mut keeping = self.keeping.lock().unwrap();
         let (active, persisted) = keeping.get_or_insert_with(|| (HashSet::new(), HashMap::new()));
@@ -6349,6 +6358,10 @@ impl<K: Copy + Eq + std::hash::Hash> DriverBlobs<K> {
 /// by (DXIL hash, root signature, flags), up to `COMPUTE_BLOBS_MAX` bytes in all.
 static COMPUTE_BLOBS: DriverBlobs<(u64, usize, i32)> = DriverBlobs::new();
 const COMPUTE_BLOBS_MAX: usize = 512 << 20;
+
+pub(super) fn driver_blob_bytes_in_ram() -> (usize, usize) {
+    (COMPUTE_BLOBS.retained_bytes(), GRAPHICS_BLOBS.retained_bytes())
+}
 /// smaller programs compile in milliseconds: not kept
 const COMPUTE_BLOB_MIN_DXIL: usize = 16 << 10;
 

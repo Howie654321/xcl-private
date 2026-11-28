@@ -113,12 +113,15 @@ pub fn snapshot() -> Snapshot {
     let arenas = super::vram::arena_bytes_for(device);
     let (pools, mapped, retired, sparse_commit) = super::sparse::memory_bytes_for(device);
     let (_, committed_textures) = super::title_textures::committed_bytes_for(device);
+    let (compute_blobs, graphics_blobs) = super::real::driver_blob_bytes_in_ram();
     let (local, non_local) = video_memory(raw);
     let uma = crate::gpu::uma::get().map_or(0, |u| u64::try_from(u.size()).unwrap_or(u64::MAX));
     let b = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
     let parts = vec![
         Part { owner: "UMA window", kind: Kind::Commit, bytes: uma },
         Part { owner: "sparse CPU copy", kind: Kind::Commit, bytes: b(sparse_commit) },
+        Part { owner: "compute driver blobs", kind: Kind::Commit, bytes: b(compute_blobs) },
+        Part { owner: "graphics driver blobs", kind: Kind::Commit, bytes: b(graphics_blobs) },
         Part { owner: "target pages", kind: Kind::Video, bytes: b(pages) },
         Part { owner: "target pools free", kind: Kind::Video, bytes: b(page_pools.saturating_sub(pages)) },
         Part { owner: "arenas", kind: Kind::Video, bytes: b(arenas) },
