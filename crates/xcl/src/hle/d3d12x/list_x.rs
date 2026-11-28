@@ -4398,10 +4398,25 @@ pub(super) unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u3
     super::bind::dispatch_flags(this, x, y, z, flags);
 }
 
-/// command list #146 console compute/UAV barrier (used by `XboxBvhBuilder.dll` between BVH
-/// build passes): emits a global UAV barrier so UMA writes become visible to the next pass
+/// Command list #146 translates known R16 shadow layouts on direct lists and retains the
+/// global UAV ordering used between console BVH passes.
 pub(super) unsafe extern "system" fn uav_barrier_x(this: *mut c_void, n: u32, barriers: *const c_void) {
-    super::depth_probe::enhanced("direct", this, n, barriers);
+    let mut transitions = Vec::new();
+    let translate = super::enhanced_depth::enabled() && tracked_list_type(this) == Some(D3D12_COMMAND_LIST_TYPE_DIRECT);
+    super::depth_probe::enhanced("direct", this, n, barriers, translate.then_some(&mut transitions));
+    if !transitions.is_empty() {
+        let states: Vec<_> = transitions.iter().map(|b| (b.resource, b.subresource, b.after)).collect();
+        note_texture_transitions(this as usize, &states);
+        let native: Vec<_> = transitions.iter().map(|b| b.native()).collect();
+        pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_RESOURCE_BARRIER)>(this, PC_RESOURCE_BARRIER)(this, native.len() as u32, native.as_ptr());
+        if super::depth_probe::enabled() {
+            static BATCHES: AtomicU64 = AtomicU64::new(0);
+            let count = BATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+            if count <= 4 || count.is_power_of_two() {
+                crate::xlog_info!("D3D12.X: translated R16 depth barrier batch #{count} ({} native transitions)", transitions.len());
+            }
+        }
+    }
     let b = D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,

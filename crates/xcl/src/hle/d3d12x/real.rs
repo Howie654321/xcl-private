@@ -2179,6 +2179,7 @@ unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
             resources.lock().unwrap().remove(&(this as usize));
         }
         super::depth_probe::resource_released(this as usize);
+        super::enhanced_depth::forgotten(this as usize);
         super::sparse::forget_buffer(this as usize);
         super::vram::forget_resource_backing_after_release(this as usize);
         super::title_textures::forget(this as usize);
@@ -3602,6 +3603,7 @@ unsafe extern "system" fn dev_create_committed_resource_x(this: *mut c_void, pro
     if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
         if let Some(pc) = pc_full.as_ref() {
             let original = (console_desc as *const [u8; 0x38]).read_unaligned();
+            super::enhanced_depth::created(*ppv as usize, &original, pc);
             super::depth_probe::created(*ppv as usize, None, &original, pc, state as u32, st);
             if super::device_x::srgb_uav_promoted(&original, pc) {
                 note_srgb_uav_resource(*ppv as usize);

@@ -1221,6 +1221,7 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
         if super::vram::gpu_owned(flags) {
             if let Some(hr) = super::vram::place(this, va as usize, &pc, state, clear, console_bytes, riid, ppv) {
                 if hr >= 0 && !(*ppv).is_null() {
+                    super::enhanced_depth::created(*ppv as usize, &x, &d);
                     super::depth_probe::created(*ppv as usize, Some(va as usize), &x, &d, title_state, state);
                     if srgb_uav { real::note_srgb_uav_resource(*ppv as usize); }
                     if super::title_textures::register_gpu_owned(this, *ppv, va as usize, &x, D3D12_RESOURCE_STATES(state as i32)).is_err() {
@@ -1248,6 +1249,7 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
         }
     };
     if hr >= 0 && !buffer && !(*ppv).is_null() {
+        super::enhanced_depth::created(*ppv as usize, &x, &d);
         super::depth_probe::created(*ppv as usize, Some(va as usize), &x, &d, title_state, state);
         if srgb_uav { real::note_srgb_uav_resource(*ppv as usize); }
         static M: AtomicU64 = AtomicU64::new(0);

@@ -543,7 +543,7 @@ unsafe extern "system" fn cl_copy_texture_region(this: *mut c_void, dst: *const 
 unsafe extern "system" fn cl_barrier(this: *mut c_void, n: u32, barriers: *const c_void) {
     if super::depth_probe::enabled() {
         if let Some(pc) = with_list(this as usize, |state| state.pc) {
-            super::depth_probe::enhanced("console-recorded", pc as *mut c_void, n, barriers);
+            super::depth_probe::enhanced("console-recorded", pc as *mut c_void, n, barriers, None);
         }
     }
     push(this as usize, &[BARRIER_MARKER]);

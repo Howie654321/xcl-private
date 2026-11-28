@@ -88,14 +88,20 @@ pub(super) fn clear(path: &str, list: *mut c_void, res: usize, rects: u32, allow
 
 pub(super) fn enabled() -> bool { probe().is_some() }
 
-pub(super) unsafe fn enhanced(path: &str, list: *mut c_void, groups: u32, input: *const c_void) {
-    if probe().is_none() {
+pub(super) unsafe fn enhanced(
+    path: &str, list: *mut c_void, groups: u32, input: *const c_void,
+    mut transitions: Option<&mut Vec<super::enhanced_depth::Transition>>,
+) {
+    let trace = probe().is_some();
+    if !trace && transitions.is_none() {
         return;
     }
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-    let count = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
-    if sampled(count) {
-        crate::xlog_info!("D3D12.X: R16 depth probe saw {path} Barrier slot 146 (call #{count}, {groups} groups, list {list:p})");
+    if trace {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let count = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        if sampled(count) {
+            crate::xlog_info!("D3D12.X: R16 depth probe saw {path} Barrier slot 146 (call #{count}, {groups} groups, list {list:p})");
+        }
     }
     let group_count = groups as usize;
     if group_count == 0 || group_count > 64 || input.is_null()
@@ -120,7 +126,11 @@ pub(super) unsafe fn enhanced(path: &str, list: *mut c_void, groups: u32, input:
             let barrier = barriers.add(index).read_unaligned();
             let Some(resource) = barrier.pResource.as_ref() else { continue };
             let res = resource.as_raw() as usize;
-            if let Some((id, event)) = observe(list as usize, res) {
+            if let Some(out) = transitions.as_deref_mut() {
+                super::enhanced_depth::record(res, &barrier, out);
+            }
+            if trace {
+                let Some((id, event)) = observe(list as usize, res) else { continue };
                 crate::xlog_info!(
                     "D3D12.X: R16 depth event #{event} {path} enhanced transition on depth #{id} {res:#x}, list {list:p}: layout {} -> {}, access {:#x} -> {:#x}, range {:?}, flags {:#x}",
                     barrier.LayoutBefore.0, barrier.LayoutAfter.0, barrier.AccessBefore.0,

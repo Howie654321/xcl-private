@@ -20,6 +20,7 @@ pub mod device_x;
 pub mod dxgi_device;
 mod cpu_writes;
 mod depth_probe;
+mod enhanced_depth;
 pub mod dred;
 mod fence_x;
 pub mod frame;
