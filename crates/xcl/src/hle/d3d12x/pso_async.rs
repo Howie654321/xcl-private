@@ -4073,12 +4073,6 @@ fn submit_as(
 /// Run on the thread of a lazy pipeline's first use, once (it is to hand work to another).
 pub type OnUse = Box<dyn FnOnce() + Send>;
 
-pub(super) fn preload_graphics_variant(standin: usize) {
-    if let Some(pending) = entry(standin).filter(|p| !p.compute && preload_enabled()) {
-        schedule(&pending.build, Priority::Preload, true, Some(usize::MAX));
-    }
-}
-
 /// What the first use of lazy pipeline `standin` tells besides `used::note`: a graphics one's
 /// description for the next run's preparation (`gfx_records::note`). Told before the title has
 /// the stand-in.

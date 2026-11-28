@@ -276,6 +276,7 @@ xcl rpf D:\data\shaders.rpf --extract NAME --out folder
   Set `shader_preparation = "used"` in the title's `xcl.toml` (or `XCL_PREPARE=used`) to
   warm the compute pipelines matched to earlier runs and replay recorded graphics pipelines.
   Missing history or a failed optional replay leaves those pipelines to normal runtime compilation.
+  `XCL_GFX_VARIANT_PRELOAD=1` also records exact graphics siblings for the next startup replay.
   `XCL_PREPARE=1` requests the complete pass, and staged corpora still require full preparation.
   `xcl warm <game folder>` runs the same preparation against the installed title's history
   without starting the game. Add `--all` to build the complete shader pack and its native compute

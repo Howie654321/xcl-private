@@ -60,14 +60,12 @@ pub(crate) fn shared_history_path() -> PathBuf {
 #[derive(Default)]
 struct VariantFamily {
     pixels: HashSet<u64>,
-    queued: usize,
     captured: usize,
 }
 
 #[derive(Default)]
 struct VariantPreload {
     families: HashMap<Vec<u8>, VariantFamily>,
-    queued: usize,
     captured: usize,
 }
 
@@ -98,9 +96,9 @@ fn pixel_variant(payload: &[u8]) -> Option<(Vec<u8>, u64)> {
     Some(([vertex, &payload[AFTER_PIXEL..]].concat(), pixel))
 }
 
-/// Capture exact title-created variants for the next preparation. A smaller subset can also
-/// build ahead in this run. The first-use history still advances only at actual demand.
-pub(super) fn reserve_variant_preload(payload: &[u8]) -> bool {
+/// Capture exact title-created variants for the next preparation. First-use history still
+/// advances only at actual demand, so captured siblings do not compete for runtime build slots.
+pub(super) fn capture_variant_for_preparation(payload: &[u8]) {
     static PRELOAD: OnceLock<Option<Mutex<VariantPreload>>> = OnceLock::new();
     let Some(preload) = PRELOAD.get_or_init(|| {
         if !variant_preload_enabled() || crate::state::boot().is_none() {
@@ -127,29 +125,21 @@ pub(super) fn reserve_variant_preload(payload: &[u8]) -> bool {
         });
         crate::xlog_info!("D3D12.X: graphics variant preload learned {} families and {} captured variants from title history", state.families.len(), state.captured);
         (!state.families.is_empty()).then(|| Mutex::new(state))
-    }) else { return false };
+    }) else { return };
 
-    let Some((key, pixel)) = pixel_variant(payload) else { return false };
+    let Some((key, pixel)) = pixel_variant(payload) else { return };
     let mut preload = preload.lock().unwrap();
-    if preload.captured >= CAPTURED_VARIANTS { return false; }
-    let can_queue = preload.queued < 48;
-    let Some(family) = preload.families.get_mut(&key) else { return false };
-    if family.captured >= VARIANTS_PER_FAMILY || !family.pixels.insert(pixel) { return false; }
+    if preload.captured >= CAPTURED_VARIANTS { return; }
+    let Some(family) = preload.families.get_mut(&key) else { return };
+    if family.captured >= VARIANTS_PER_FAMILY || !family.pixels.insert(pixel) { return; }
     family.captured += 1;
-    let queue_now = can_queue && family.queued < 16;
-    if queue_now { family.queued += 1; }
     preload.captured += 1;
     let captured = preload.captured;
-    if queue_now {
-        preload.queued += 1;
-        crate::xlog_info!("D3D12.X: graphics variant preload selected pixel key {pixel:016x} (#{})", preload.queued);
-    }
     drop(preload);
     note_variant(payload.to_vec());
     if captured == 1 || captured % 32 == 0 {
         crate::xlog_info!("D3D12.X: graphics variant preload captured {captured} additional exact recipes for startup");
     }
-    queue_now
 }
 
 /// `XCL_GFX_RECORDS_MB`: the most the records may take on disk (64 MB: ~300 000 pipelines).
