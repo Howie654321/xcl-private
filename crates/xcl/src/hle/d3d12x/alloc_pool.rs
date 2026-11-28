@@ -627,7 +627,9 @@ impl BeginSubmit {
             let Some(state) = state.as_ref() else { return Ok(()) };
             let mut prior: Vec<(ID3D12Fence, u64)> = Vec::new();
             for entry in &self.entries {
-                if state.list_lifetimes.get(&entry.list) != Some(&entry.lifetime) {
+                // An adopted PC list can be submitted without a tracked Reset. Its placeholder
+                // generation cannot identify repeated native recordings.
+                if entry.recording == 0 || state.list_lifetimes.get(&entry.list) != Some(&entry.lifetime) {
                     continue;
                 }
                 let Some(last) = state.last_submit.get(&entry.list) else { continue };
@@ -1068,7 +1070,7 @@ pub unsafe fn note_resubmits(queue: *mut c_void, lists: &[*mut c_void]) -> usize
     }
     let incomplete: Vec<_> = probes
         .into_iter()
-        .filter(|(_, _, last)| last.fence.GetCompletedValue() < last.value)
+        .filter(|(_, _, last)| super::real::native_fence_completed(&last.fence) < last.value)
         .collect();
     if incomplete.is_empty() {
         return 0;
@@ -1084,21 +1086,24 @@ pub unsafe fn note_resubmits(queue: *mut c_void, lists: &[*mut c_void]) -> usize
             {
                 continue;
             }
-            let same_recording = s.recordings.get(&list).copied().unwrap_or(0) == observed.recording;
+            let recording = match s.recordings.get(&list).copied() {
+                None | Some(0) => "an untracked recording",
+                Some(current) if current == observed.recording => "the same tracked recording",
+                Some(_) => "a different tracked recording",
+            };
             let same_queue = observed.queue == queue as usize;
             found += 1;
             s.resubmits += 1;
             let n = s.resubmits;
             if n <= 8 || n.is_power_of_two() {
-                warnings.push((same_recording, same_queue, n));
+                warnings.push((recording, same_queue, n));
             }
         }
         found
     };
-    for (same_recording, same_queue, n) in warnings {
+    for (recording, same_queue, n) in warnings {
         crate::xlog_warn!(
-            "D3D12.X: a command list is submitted while its previous submit is still on the GPU ({}, {}; #{n} so far) – the PC does not allow it (debug layer id 553)",
-            if same_recording { "the same recording" } else { "a new recording" },
+            "D3D12.X: a command list is submitted while the previous chunk's fence is pending ({recording}, {}; #{n} so far)",
             if same_queue { "the same queue" } else { "another queue" },
         );
     }
