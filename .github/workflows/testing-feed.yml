@@ -49,14 +49,13 @@ jobs:
       - name: Publish queue.json to orphan testing-feed branch
         run: |
           set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
           work=/tmp/feed-branch
           rm -rf "$work"
           mkdir -p "$work"
           cd "$work"
           git init -q
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
 
           if git ls-remote --exit-code --heads origin testing-feed >/dev/null 2>&1; then
