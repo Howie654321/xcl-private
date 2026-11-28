@@ -10347,6 +10347,7 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
     // (`pso_async::title_held`)
     let _in_pc = super::pso_async::pc_call();
     let mut preparation_stall = crate::stall::span(crate::stall::StallKind::SubmitPreparation);
+    super::title_textures::poll_completed_uploads();
     let title_lists = std::slice::from_raw_parts(lists, n as usize);
     // console-shaped lists run as the PC lists they were translated into (split title lists expand
     // into all of their recorded PC segments in exact chronological order)

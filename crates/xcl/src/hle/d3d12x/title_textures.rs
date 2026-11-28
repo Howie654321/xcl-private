@@ -1569,12 +1569,7 @@ unsafe fn title_queue_for(dev: &ID3D12Device, title: Option<&ID3D12CommandQueue>
 
 unsafe fn reclaim(dev: &ID3D12Device, q: &mut QueueUploads, cap: u64, wait_ms: u32) -> Vec<texture::InFlight> {
     let mut retired = Vec::new();
-    let done = q.fence.GetCompletedValue();
-    while q.in_flight.front().is_some_and(|&(v, _)| v <= done) {
-        let (_, f) = q.in_flight.pop_front().unwrap();
-        q.bytes -= f.bytes;
-        retired.push(f);
-    }
+    reclaim_signaled(q, &mut retired);
     while q.bytes > cap {
         let Some(&(v, _)) = q.in_flight.front() else { break };
         if crate::gpu::fence::wait(&q.fence, v, dev, None, wait_ms).is_err() {
@@ -1585,6 +1580,49 @@ unsafe fn reclaim(dev: &ID3D12Device, q: &mut QueueUploads, cap: u64, wait_ms: u
         retired.push(f);
     }
     retired
+}
+
+unsafe fn reclaim_signaled(q: &mut QueueUploads, retired: &mut Vec<texture::InFlight>) {
+    if q.in_flight.is_empty() {
+        return;
+    }
+    let done = super::real::native_fence_completed(&q.fence);
+    while q.in_flight.front().is_some_and(|&(value, _)| value <= done) {
+        let (_, upload) = q.in_flight.pop_front().unwrap();
+        q.bytes -= upload.bytes;
+        retired.push(upload);
+    }
+}
+
+/// Reap uploads from queues that are no longer submitting textures while another title
+/// queue is still active. Never wait on a busy queue, and drop the resources unlocked.
+pub(super) unsafe fn poll_completed_uploads() {
+    use std::time::{Duration, Instant};
+    static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
+    let now = Instant::now();
+    let Ok(mut next) = NEXT.try_lock() else { return };
+    if next.is_some_and(|deadline| now < deadline) {
+        return;
+    }
+    *next = Some(now + Duration::from_millis(250));
+    drop(next);
+    let queues: Vec<_> = ON_QUEUE.lock().unwrap().values().cloned().collect();
+    let mut retired = Vec::new();
+    for queue in queues {
+        if let Ok(mut state) = queue.try_lock() {
+            if let Some(uploads) = state.as_mut() {
+                reclaim_signaled(uploads, &mut retired);
+            }
+        }
+    }
+    if !retired.is_empty() && super::dred::on() {
+        static SWEEPS: AtomicU64 = AtomicU64::new(0);
+        let count = SWEEPS.fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= 4 || count.is_power_of_two() {
+            let bytes: u64 = retired.iter().map(|upload| upload.bytes).sum();
+            crate::xlog_info!("texture uploads: cross-queue sweep #{count} reclaimed {} finished batches ({} KiB of staging)", retired.len(), bytes / 1024);
+        }
+    }
 }
 
 unsafe fn submit_on_title_queue(
