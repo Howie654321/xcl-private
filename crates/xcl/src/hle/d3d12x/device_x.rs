@@ -762,8 +762,14 @@ pub(super) unsafe fn strip_unsupported_uav_for_device(device: *mut c_void, mut d
 /// `pc_resource_desc` further validated against `device`'s `D3D12_FEATURE_FORMAT_SUPPORT` so
 /// `GetResourceAllocationInfo` never sees `ALLOW_UNORDERED_ACCESS` on an unsupported format.
 pub(super) unsafe fn pc_resource_desc_for_device(device: *mut c_void, x: &[u8; 0x38]) -> [u8; 0x38] {
+    static SRGB_UAV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enable_srgb_uav = *SRGB_UAV.get_or_init(|| std::env::var("XCL_SRGB_UAV").as_deref() == Ok("1"));
+    pc_resource_desc_with_srgb_uav(device, x, enable_srgb_uav)
+}
+
+unsafe fn pc_resource_desc_with_srgb_uav(device: *mut c_void, x: &[u8; 0x38], enable_srgb_uav: bool) -> [u8; 0x38] {
     let mut desc = *x;
-    if promote_srgb_uav(&desc) && device_format_supports_uav(device, 28) {
+    if enable_srgb_uav && promote_srgb_uav(&desc) && device_format_supports_uav(device, 28) {
         // A typeless RGBA8 allocation permits both sRGB color views and linear UAVs.
         desc[0x20..0x24].copy_from_slice(&27u32.to_le_bytes());
     }
@@ -1181,6 +1187,7 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
     let x: [u8; 0x38] = (desc as *const [u8; 0x38]).read_unaligned();
     let d = pc_resource_desc_for_device(this, &x);
     let buffer = u32::from_le_bytes(d[0..4].try_into().unwrap()) == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32;
+    let title_state = state;
     note_alias(va as usize, &x);
     // console-only state bits (Unicorn Overlord's 4K display target: 0x100000) are not the
     // PC's: the PC refused the resource (E_INVALIDARG) and the title threw
@@ -1214,6 +1221,7 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
         if super::vram::gpu_owned(flags) {
             if let Some(hr) = super::vram::place(this, va as usize, &pc, state, clear, console_bytes, riid, ppv) {
                 if hr >= 0 && !(*ppv).is_null() {
+                    super::depth_probe::created(*ppv as usize, Some(va as usize), &x, &d, title_state, state);
                     if srgb_uav { real::note_srgb_uav_resource(*ppv as usize); }
                     if super::title_textures::register_gpu_owned(this, *ppv, va as usize, &x, D3D12_RESOURCE_STATES(state as i32)).is_err() {
                         if let Some(bytes) = console_bytes {
@@ -1240,6 +1248,7 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
         }
     };
     if hr >= 0 && !buffer && !(*ppv).is_null() {
+        super::depth_probe::created(*ppv as usize, Some(va as usize), &x, &d, title_state, state);
         if srgb_uav { real::note_srgb_uav_resource(*ppv as usize); }
         static M: AtomicU64 = AtomicU64::new(0);
         match super::title_textures::register(this, *ppv, va as usize, &x, D3D12_RESOURCE_STATES(state as i32), packed) {
@@ -1498,7 +1507,7 @@ mod tests {
         desc[0x20] = 29;
         desc[0x24] = 1;
         desc[0x30] = 5;
-        let translated = |d| unsafe { pc_resource_desc_for_device(std::ptr::null_mut(), d) };
+        let translated = |d| unsafe { pc_resource_desc_with_srgb_uav(std::ptr::null_mut(), d, true) };
         let pc = translated(&desc);
         assert!(srgb_uav_promoted(&desc, &pc));
         assert_eq!((pc[0x20], pc[0x30]), (27, 5));

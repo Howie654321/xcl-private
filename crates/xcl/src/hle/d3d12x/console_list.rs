@@ -540,7 +540,8 @@ unsafe extern "system" fn cl_copy_texture_region(this: *mut c_void, dst: *const 
     w.extend_from_slice(&bx.as_ref().copied().unwrap_or([0; 6]));
     push(this as usize, &w);
 }
-unsafe extern "system" fn cl_barrier(this: *mut c_void, _n: u32, _barriers: *const c_void) {
+unsafe extern "system" fn cl_barrier(this: *mut c_void, n: u32, _barriers: *const c_void) {
+    super::depth_probe::enhanced("console-recorded", this, n);
     push(this as usize, &[BARRIER_MARKER]);
 }
 unsafe extern "system" fn cl_allocate_upload_memory(this: *mut c_void, size: usize, align: usize) -> *mut u8 {
@@ -821,6 +822,9 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
                     // borrowed (ManuallyDrop fields, nothing released)
                     let mut b: Vec<u64> = vec![0; 4 * n];
                     std::ptr::copy_nonoverlapping(words.as_ptr() as *const u8, b.as_mut_ptr() as *mut u8, 32 * n);
+                    for barrier in std::slice::from_raw_parts(b.as_ptr().cast::<[u32; 8]>(), n) {
+                        super::depth_probe::legacy("console replay", st.pc as *mut c_void, barrier);
+                    }
                     if super::title_textures::any() {
                         // each barrier: type | flags, resource, subresource | before, after
                         let t: Vec<(usize, u32, D3D12_RESOURCE_STATES)> =
@@ -847,6 +851,7 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
                 let res = q(2) as *mut c_void;
                 let (gpu, cpu) = (super::console_heap::slot(q(0)), super::console_heap::slot(q(1)));
                 let allowed = gpu.as_ref().zip(cpu.as_ref()).is_some_and(|(g, c)| super::list_x::console_uav_clear_allowed(g, c));
+                super::depth_probe::clear("console replay", st.pc as *mut c_void, res as usize, 0, allowed);
                 super::list_x::note_placed_buffer_uav_clear(res as usize, allowed);
                 match (gpu, cpu, ID3D12Resource::from_raw_borrowed(&res)) {
                     (Some(g), Some(c), Some(r)) if allowed => {

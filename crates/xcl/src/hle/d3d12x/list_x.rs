@@ -1434,6 +1434,7 @@ impl<'a> SubmissionChunk<'a> {
         for trace in self.traces.iter().flatten() {
             mark_trace(trace, ListEvent::Executed);
         }
+        super::depth_probe::submitted(queue, self.lists);
         submit_segment_effects(queue, self.effects, self.needs_cpu_completion)
     }
 }
@@ -1738,6 +1739,7 @@ pub(super) unsafe fn on_create_with_backing(list: *mut c_void, alloc: usize, bac
 /// Clean up all tracked state when a command list is released for good.
 pub(super) fn on_release(list: usize) {
     trace_list(list, ListEvent::Released);
+    super::depth_probe::reset(list);
     super::compute_times::new_recording(list);
     super::alloc_pool::forget_list(list);
     release_copy_scratch(list);
@@ -3468,6 +3470,7 @@ unsafe fn copy_scratch(list: *mut c_void, n: u64) -> Option<(usize, u64)> {
 }
 
 fn reset_recording_resources(list: *mut c_void) {
+    super::depth_probe::reset(list as usize);
     super::compute_times::new_recording(list as usize);
     real::dispatch_chain::list_reset(list as usize);
     if let Some(scratch) = COPY_SCRATCH.lock().unwrap().active.get_mut(&(list as usize)) {
@@ -4397,7 +4400,8 @@ pub(super) unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u3
 
 /// command list #146 console compute/UAV barrier (used by `XboxBvhBuilder.dll` between BVH
 /// build passes): emits a global UAV barrier so UMA writes become visible to the next pass
-pub(super) unsafe extern "system" fn uav_barrier_x(this: *mut c_void, _n: u32, _barriers: *const c_void) {
+pub(super) unsafe extern "system" fn uav_barrier_x(this: *mut c_void, n: u32, _barriers: *const c_void) {
+    super::depth_probe::enhanced("direct", this, n);
     let b = D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -5679,6 +5683,7 @@ pub(super) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u3
             if b[5] == b[6] {
                 continue;
             }
+            super::depth_probe::legacy("direct", this, &b);
             // UAV writes before (or after) the transition: the same holds for the window buffers
             uav_transition |= (b[5] | b[6]) & UNORDERED_ACCESS != 0;
         }
@@ -5946,6 +5951,7 @@ pub(super) fn note_placed_buffer_uav_clear(res: usize, allowed: bool) {
 unsafe fn clear_uav(this: *mut c_void, slot: usize, gpu: u64, cpu: u64, res: usize, values: *const c_void, n: u32, rects: *const windows::Win32::Foundation::RECT) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailCopy);
     let handles = uav_clear_handles(super::console_heap::slot(gpu), super::console_heap::slot(cpu));
+    super::depth_probe::clear("direct", this, res, n, handles != UavClearHandles::Unusable);
     note_placed_buffer_uav_clear(res, handles != UavClearHandles::Unusable);
     let (gpu, cpu) = match handles {
         UavClearHandles::Console { gpu, cpu } => (gpu, cpu),
