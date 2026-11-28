@@ -9310,6 +9310,9 @@ mod used_tests {
         let t = told.clone();
         on_first_use(standin, Box::new(move || { t.fetch_add(1, Ordering::SeqCst); }));
         assert_eq!(told.load(Ordering::SeqCst), 0, "not at its making");
+        need_by_submit(standin);
+        assert_eq!(told.load(Ordering::SeqCst), 1, "record the recipe before a deferred submit waits");
+        assert!(used::noted(key));
         assert_eq!(resolve_wait(standin), 0x4331);
         assert_eq!(told.load(Ordering::SeqCst), 1);
         assert_eq!(resolve(standin), 0x4331);
@@ -11018,6 +11021,9 @@ pub fn need_by_submit(pso: usize) {
 }
 
 fn need_pending_by_submit(p: &Arc<Pending>) {
+    // A recorded draw or dispatch already needs this pipeline. Keep its recipe for the
+    // next launch even if the deferred list never replays before the title is closed.
+    p.note_use();
     if p.build.by_submit.load(Ordering::Acquire) {
         return;
     }

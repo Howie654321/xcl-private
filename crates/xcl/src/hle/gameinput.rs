@@ -13,6 +13,7 @@
 //! Methods not listed log their slot once and fail.
 //!
 //! `XCL_PRESS_A_AT=s1,s2…`: press A for 200 ms at those seconds after start (tests).
+//! `XCL_PRESS_AFTER_POLL=seconds:BUTTON,…` counts from the game's first controller poll.
 
 #![allow(non_snake_case)]
 
@@ -255,14 +256,25 @@ fn parse_presses(script: &str, a_only: &str) -> Vec<(f64, u32)> {
 }
 
 fn scripted() -> u32 {
-    static AT: OnceLock<Vec<(f64, u32)>> = OnceLock::new();
-    let at = AT.get_or_init(|| {
-        let var = |n: &str| std::env::var(n).unwrap_or_default();
-        parse_presses(&var("XCL_PRESS_AT"), &var("XCL_PRESS_A_AT"))
-    });
-    // seconds since the host started, as the log's times (not since the title first polled)
+    // Relative presses remain aligned with title input when launch preparation takes
+    // a different amount of time on the next run.
+    static AT: OnceLock<(f64, Vec<(f64, u32)>)> = OnceLock::new();
+    static REPORTED: AtomicU32 = AtomicU32::new(0);
     let t = crate::log::uptime();
-    at.iter().filter(|&&(s, _)| t >= s && t < s + 0.2).fold(0, |b, &(_, g)| b | g)
+    let (first_poll, at) = AT.get_or_init(|| {
+        let var = |n: &str| std::env::var(n).unwrap_or_default();
+        let mut at = parse_presses(&var("XCL_PRESS_AT"), &var("XCL_PRESS_A_AT"));
+        at.extend(parse_presses(&var("XCL_PRESS_AFTER_POLL"), "").into_iter().map(|(s, buttons)| (t + s, buttons)));
+        (t, at)
+    });
+    let buttons = at.iter().filter(|&&(s, _)| t >= s && t < s + 0.2).fold(0, |b, &(_, g)| b | g);
+    if buttons != 0 {
+        let new = buttons & !REPORTED.fetch_or(buttons, Ordering::Relaxed);
+        if new != 0 {
+            crate::xlog_info!("GameInput: scripted buttons {new:#x} at {:.3} s after first poll", t - first_poll);
+        }
+    }
+    buttons
 }
 
 #[link(name = "user32")]
@@ -285,7 +297,7 @@ unsafe fn keyboard() -> u32 {
 }
 
 /// Merge host keyboard/mouse input (only when `keyboard_mouse` is enabled) and scripted
-/// test presses (`XCL_PRESS_AT` / `XCL_PRESS_A_AT`) into `s`.
+/// test presses (`XCL_PRESS_AT`, `XCL_PRESS_A_AT`, `XCL_PRESS_AFTER_POLL`) into `s`.
 fn merge_host_inputs(
     s: &mut GamepadState,
     keyboard_mouse: bool,
