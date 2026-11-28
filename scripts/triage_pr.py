@@ -642,7 +642,6 @@ def call_anthropic_triage(
     payload = {
         "model": model,
         "max_tokens": 350,
-        "temperature": 0,
         "system": LLM_SYSTEM_PROMPT,
         "messages": [{"role": "user", "content": user_msg}],
     }
