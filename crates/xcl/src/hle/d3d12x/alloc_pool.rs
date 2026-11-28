@@ -658,7 +658,6 @@ impl BeginSubmit {
                 ));
             }
         }
-        Ok(())
         if waited {
             static WAITS: AtomicU64 = AtomicU64::new(0);
             let n = WAITS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -666,6 +665,7 @@ impl BeginSubmit {
                 crate::xlog_info!("D3D12.X: waited {:.2} ms for previous executions on the same queue before reusing a command recording (#{n})", started.elapsed().as_secs_f64() * 1e3);
             }
         }
+        Ok(())
     }
 
     /// Arm immediately before calling native ExecuteCommandLists. From this point onward, any
