@@ -789,6 +789,33 @@ struct Page {
     idle_since: Option<std::time::Instant>,
 }
 
+/// An address using a tile keyed by its title physical page. Keep the address's lease
+/// while a resource or deferred unmap uses it, and briefly after an ordinary release.
+struct PhysicalAlias {
+    key: usize,
+    users: u32,
+    idle_since: Option<std::time::Instant>,
+}
+
+const PHYSICAL_PAGE_KEY: usize = 1 << 63;
+
+fn tile_key_for_address(
+    pages: &std::collections::HashMap<usize, Page>,
+    aliases: &std::collections::HashMap<usize, PhysicalAlias>,
+    address: usize,
+    physical: Option<usize>,
+) -> usize {
+    // Sampled and GPU-owned views at one address must continue to use the same tile.
+    // Only a new address may join a physical page's existing tile.
+    if let Some(alias) = aliases.get(&address).filter(|alias| pages.contains_key(&alias.key)) {
+        return alias.key;
+    }
+    if pages.contains_key(&address) {
+        return address;
+    }
+    physical.map_or(address, |page| PHYSICAL_PAGE_KEY | page)
+}
+
 /// A page of `Pages::pages` (its title address) or of `Pages::extra_pages` (its key there).
 #[derive(Clone, Copy)]
 enum PageKey {
@@ -827,6 +854,8 @@ struct Target {
     console_bytes: Option<u64>,
     total: u32,
     mapped: bool,
+    gpu_owned: bool,
+    /// The original addresses, which retain their physical-key leases through deferred unmaps.
     used: Vec<usize>,
     used_extra: Vec<(usize, usize)>,
     /// its levels get their pages one by one (`map_levels`); None: all of it has pages
@@ -1442,8 +1471,10 @@ struct Pages {
     last_reclaim: std::time::Instant,
     pools: PoolHeaps,
     pool: TilePool,
-    /// title page address → its video memory
+    /// title page address or tagged physical page number → its video memory
     pages: std::collections::HashMap<usize, Page>,
+    physical_aliases: std::collections::HashMap<usize, PhysicalAlias>,
+    idle_aliases: std::collections::VecDeque<(usize, std::time::Instant)>,
     /// extra / sub-64 KiB tiles keyed by `(va, tile_index)` so repeated placements at the same
     /// address share them without aliasing unrelated addresses
     extra_pages: std::collections::HashMap<(usize, usize), Page>,
@@ -1597,6 +1628,8 @@ impl Pages {
             pools: PoolHeaps::new(),
             pool: TilePool::new(),
             pages: std::collections::HashMap::new(),
+            physical_aliases: std::collections::HashMap::new(),
+            idle_aliases: std::collections::VecDeque::new(),
             extra_pages: std::collections::HashMap::new(),
             idle: std::collections::VecDeque::new(),
             targets: std::collections::HashMap::new(),
@@ -1613,7 +1646,45 @@ impl Pages {
 
     /// Pages no resource used for `IDLE` go back to the pools.
     fn sweep(&mut self, now: std::time::Instant) {
+        while self.idle_aliases.front().is_some_and(|&(_, since)| now.duration_since(since) >= IDLE) {
+            let (address, since) = self.idle_aliases.pop_front().unwrap();
+            if self.physical_aliases.get(&address).is_some_and(|alias| alias.idle_since == Some(since)) {
+                self.physical_aliases.remove(&address);
+            }
+        }
         sweep_idle(&mut self.idle, &mut self.pages, &mut self.extra_pages, &mut self.pool.cooling, now);
+    }
+
+    fn retain_alias_address(&mut self, address: usize, key: usize) {
+        if address == key {
+            if let Some(old) = self.physical_aliases.remove(&address) {
+                debug_assert_eq!(old.users, 0);
+            }
+            return;
+        }
+        let alias = self.physical_aliases.entry(address).or_insert(PhysicalAlias { key, users: 0, idle_since: None });
+        if alias.key != key {
+            debug_assert_eq!(alias.users, 0);
+            alias.key = key;
+        }
+        alias.users += 1;
+        alias.idle_since = None;
+    }
+
+    fn release_alias_address(&mut self, address: usize, now: std::time::Instant, immediate_cool: bool) -> usize {
+        let Some(alias) = self.physical_aliases.get_mut(&address) else { return address };
+        let key = alias.key;
+        debug_assert!(alias.users > 0);
+        alias.users -= 1;
+        if alias.users == 0 {
+            if immediate_cool {
+                self.physical_aliases.remove(&address);
+            } else {
+                alias.idle_since = Some(now);
+                self.idle_aliases.push_back((address, now));
+            }
+        }
+        key
     }
 
     /// Sweep expired idle pages, drain cooled tiles, and reclaim any completely empty 64 MiB
@@ -1795,17 +1866,18 @@ impl Pages {
     }
 
     fn release_tiles(&mut self, used: Vec<usize>, used_extra: Vec<(usize, usize)>, now: std::time::Instant, immediate_cool: bool) {
-        for a in used {
-            if let Some(p) = self.pages.get_mut(&a) {
+        for address in used {
+            let key = self.release_alias_address(address, now, immediate_cool);
+            if let Some(p) = self.pages.get_mut(&key) {
                 p.users = p.users.saturating_sub(1);
                 if p.users == 0 {
                     if immediate_cool {
-                        if let Some(p) = self.pages.remove(&a) {
+                        if let Some(p) = self.pages.remove(&key) {
                             self.pool.push_cooling(p.tile, now);
                         }
                     } else {
                         p.idle_since = Some(now);
-                        self.idle.push_back((PageKey::Own(a), now));
+                        self.idle.push_back((PageKey::Own(key), now));
                     }
                 }
             }
@@ -1828,15 +1900,15 @@ impl Pages {
     }
 
     /// Acquire/share all `total` tiles for `res` at `va` and map them on the `Pages` queue.
-    unsafe fn bind(&mut self, dev: &ID3D12Device, res: &ID3D12Resource, va: usize, console_bytes: Option<u64>, total: u32) -> Option<(Vec<usize>, Vec<(usize, usize)>)> {
-        self.bind_range(dev, res, va, console_bytes, total, 0, 0..total as usize, false)
+    unsafe fn bind(&mut self, dev: &ID3D12Device, res: &ID3D12Resource, va: usize, console_bytes: Option<u64>, total: u32, physical: &[Option<usize>]) -> Option<(Vec<usize>, Vec<(usize, usize)>)> {
+        self.bind_range(dev, res, va, console_bytes, total, 0, 0..total as usize, false, physical)
     }
 
     /// `bind` for the tiles `range` of the resource's `total`, which start at subresource `sub`.
     #[allow(clippy::too_many_arguments)]
     unsafe fn bind_range(
         &mut self, dev: &ID3D12Device, res: &ID3D12Resource, va: usize,
-        console_bytes: Option<u64>, total: u32, sub: u32, range: std::ops::Range<usize>, evictable: bool,
+        console_bytes: Option<u64>, total: u32, sub: u32, range: std::ops::Range<usize>, evictable: bool, physical: &[Option<usize>],
     ) -> Option<(Vec<usize>, Vec<(usize, usize)>)> {
         let (first, own) = (total > 0).then(|| owned_pages(va, console_bytes, total as usize)).flatten()?;
         let now = std::time::Instant::now();
@@ -1846,7 +1918,8 @@ impl Pages {
         let mut preferred: Option<u32> = None;
         for i in range.clone() {
             let existing = if i < own {
-                self.pages.get(&(first + i * PAGE)).map(|p| p.tile.0)
+                let key = tile_key_for_address(&self.pages, &self.physical_aliases, first + i * PAGE, physical.get(i).copied().flatten());
+                self.pages.get(&key).map(|p| p.tile.0)
             } else {
                 self.extra_pages.get(&(va, i)).map(|p| p.tile.0)
             };
@@ -1870,8 +1943,10 @@ impl Pages {
         let mut used_extra = Vec::new();
         for i in range {
             let tile = if i < own {
-                let a = first + i * PAGE;
-                let t = match self.pages.get_mut(&a) {
+                let address = first + i * PAGE;
+                let key = tile_key_for_address(&self.pages, &self.physical_aliases, address, physical.get(i).copied().flatten());
+                let cross_address_reuse = key != address && !self.physical_aliases.contains_key(&address) && self.pages.contains_key(&key);
+                let t = match self.pages.get_mut(&key) {
                     Some(p) => {
                         p.users += 1;
                         p.idle_since = None;
@@ -1879,11 +1954,19 @@ impl Pages {
                     }
                     None => {
                         let t = fresh_iter.next().unwrap();
-                        self.pages.insert(a, Page { tile: t, users: 1, idle_since: None });
+                        self.pages.insert(key, Page { tile: t, users: 1, idle_since: None });
                         t
                     }
                 };
-                used.push(a);
+                self.retain_alias_address(address, key);
+                if cross_address_reuse {
+                    static REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let count = REUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if count.is_power_of_two() {
+                        crate::xlog_info!("D3D12.X: GPU targets shared {count} physical tiles across title addresses so far");
+                    }
+                }
+                used.push(address);
                 t
             } else {
                 let k = (va, i);
@@ -2007,6 +2090,18 @@ fn canonical_va(va: usize) -> usize {
     if mapped { va } else { src }
 }
 
+fn physical_pages_under(va: usize, console_bytes: Option<u64>, total: u32, gpu_owned: bool) -> Vec<Option<usize>> {
+    if !gpu_owned || console_bytes.is_none() {
+        return Vec::new();
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| !std::env::var("XCL_GPU_TARGET_PHYSICAL_ALIAS").is_ok_and(|v| v.trim() == "0")) {
+        return Vec::new();
+    }
+    owned_pages(va, console_bytes, total as usize)
+        .map_or_else(Vec::new, |(first, count)| crate::hle::kernelx::mapped_physical_pages(first, count))
+}
+
 /// A texture at `va` as a reserved resource on the title's shared 64 KiB pages
 /// (`console_bytes`: its size on the console; tiles past the owned page boundaries are shared by
 /// `(va, tile_index)` so repeated placements at the same address do not leak). None: it cannot be.
@@ -2068,6 +2163,7 @@ unsafe fn place_on_pages(
         None
     };
     let texels = (!require_aligned && super::memory_report::enabled()).then(|| TexelMeta::from_desc(desc, levels.is_none()));
+    let physical = physical_pages_under(va, console_bytes, total, require_aligned);
     let bound = {
         let mut g = PAGES.lock().unwrap();
         if let Some(Some(pages)) = g.get_mut(&dev_key) {
@@ -2076,11 +2172,11 @@ unsafe fn place_on_pages(
                 LEVEL_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 LEVEL_STATS[1].fetch_add(total as u64, std::sync::atomic::Ordering::Relaxed);
                 record_texel_insert(&texels);
-                pages.targets.insert(raw as usize, Target { va, console_bytes, total, mapped: true, used: Vec::new(), used_extra: Vec::new(), levels, texels });
+                pages.targets.insert(raw as usize, Target { va, console_bytes, total, mapped: true, gpu_owned: require_aligned, used: Vec::new(), used_extra: Vec::new(), levels, texels });
                 true
-            } else if let Some((used, used_extra)) = pages.bind(dev, res, va, console_bytes, total) {
+            } else if let Some((used, used_extra)) = pages.bind(dev, res, va, console_bytes, total, &physical) {
                 record_texel_insert(&texels);
-                pages.targets.insert(raw as usize, Target { va, console_bytes, total, mapped: true, used, used_extra, levels: None, texels });
+                pages.targets.insert(raw as usize, Target { va, console_bytes, total, mapped: true, gpu_owned: require_aligned, used, used_extra, levels: None, texels });
                 true
             } else {
                 false
@@ -2154,8 +2250,18 @@ pub(super) unsafe fn remap_if_unmapped(res: &ID3D12Resource) -> bool {
     }
     let Some(dev) = dev else { return false };
     let key = res.as_raw() as usize;
+    let dev_key = dev.as_raw() as usize;
+    let (va, console_bytes, total, gpu_owned) = {
+        let g = PAGES.lock().unwrap();
+        let Some(t) = g.get(&dev_key).and_then(Option::as_ref).and_then(|p| p.targets.get(&key)) else { return false };
+        if t.mapped {
+            return true;
+        }
+        (t.va, t.console_bytes, t.total, t.gpu_owned)
+    };
+    let physical = physical_pages_under(va, console_bytes, total, gpu_owned);
     let mut g = PAGES.lock().unwrap();
-    let Some(Some(pages)) = g.get_mut(&(dev.as_raw() as usize)) else { return false };
+    let Some(Some(pages)) = g.get_mut(&dev_key) else { return false };
     let Some((va, console_bytes, total, mapped)) = pages.targets.get(&key).map(|t| (t.va, t.console_bytes, t.total, t.mapped)) else {
         return false;
     };
@@ -2187,7 +2293,7 @@ pub(super) unsafe fn remap_if_unmapped(res: &ID3D12Resource) -> bool {
         t.mapped = true;
         return true;
     }
-    let Some((used, used_extra)) = pages.bind(&dev, res, va, console_bytes, total) else {
+    let Some((used, used_extra)) = pages.bind(&dev, res, va, console_bytes, total, &physical) else {
         return false;
     };
     if let Some(t) = pages.targets.get_mut(&key) {
@@ -2535,7 +2641,10 @@ fn target_tiles(pages: &Pages, target: &Target) -> Option<(Vec<Tile>, Vec<Tile>)
     let (used, extra) = target_page_keys(target);
     let used = used
         .iter()
-        .map(|key| pages.pages.get(key).map(|page| page.tile))
+        .map(|address| {
+            let key = pages.physical_aliases.get(address).map_or(*address, |alias| alias.key);
+            pages.pages.get(&key).map(|page| page.tile)
+        })
         .collect::<Option<Vec<_>>>()?;
     let extra = extra
         .iter()
@@ -2647,7 +2756,7 @@ pub(super) unsafe fn map_levels(res: &ID3D12Resource, levels: Option<&[u32]>) ->
         let Some(dev) = ID3D12Device::from_raw_borrowed(&d) else { return Vec::new() };
         let mut fresh = Vec::new();
         for (k, sub, first, n, levels) in todo {
-            let Some((used, used_extra)) = pages.bind_range(dev, res, va, console_bytes, total, sub, first as usize..(first + n) as usize, false) else { continue };
+            let Some((used, used_extra)) = pages.bind_range(dev, res, va, console_bytes, total, sub, first as usize..(first + n) as usize, false, &[]) else { continue };
             let Some(t) = pages.targets.get_mut(&key) else { return fresh };
             if let Some(l) = t.levels.as_mut() {
                 l.groups[k].3 = true;
@@ -3649,6 +3758,7 @@ mod tests {
             console_bytes: None,
             total: 2,
             mapped: true,
+            gpu_owned: false,
             used: Vec::new(),
             used_extra: Vec::new(),
             levels: Some(levels),
@@ -3656,6 +3766,80 @@ mod tests {
         };
 
         assert_eq!(target_page_keys(&target), (vec![0x1000], vec![(0x2000, 1)]));
+    }
+
+    #[test]
+    fn physical_target_sharing_respects_existing_sampled_and_gpu_views() {
+        let (gpu_first, sampled_first, new_address) = (PAGE, 2 * PAGE, 3 * PAGE);
+        let physical = 0x80;
+        let shared = PHYSICAL_PAGE_KEY | physical;
+        let mut pages = HashMap::new();
+        let mut aliases = HashMap::new();
+        assert_eq!(tile_key_for_address(&pages, &aliases, gpu_first, Some(physical)), shared);
+
+        let page = |tile| Page { tile, users: 1, idle_since: None };
+        pages.insert(shared, page((0, 1)));
+        aliases.insert(gpu_first, PhysicalAlias { key: shared, users: 1, idle_since: None });
+        pages.insert(sampled_first, page((0, 2)));
+        assert_eq!(tile_key_for_address(&pages, &aliases, new_address, Some(physical)), shared);
+        assert_eq!(tile_key_for_address(&pages, &aliases, new_address, None), new_address);
+        assert_eq!(tile_key_for_address(&pages, &aliases, gpu_first, None), shared);
+        assert_eq!(tile_key_for_address(&pages, &aliases, sampled_first, Some(physical)), sampled_first);
+        assert_ne!(tile_key_for_address(&pages, &aliases, new_address, Some(physical + 16)), shared);
+
+        pages.remove(&shared);
+        assert_eq!(tile_key_for_address(&pages, &aliases, gpu_first, None), gpu_first);
+    }
+
+    #[test]
+    fn distinct_virtual_targets_share_one_native_tile_and_release_it_after_the_last_view() {
+        let _guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        unsafe {
+            let Ok(dev) = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0) else {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            };
+            let Some(mut pages) = Pages::new(&dev) else {
+                return crate::gpu::recomp::runner::skip_test("no tiled resources");
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 128, Height: 128, DepthOrArraySize: 1, MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+                ..Default::default()
+            };
+            let make = || {
+                let mut resource: Option<ID3D12Resource> = None;
+                dev.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut resource).ok()?;
+                resource
+            };
+            let (Some(a), Some(sample), Some(b), Some(other)) = (make(), make(), make(), make()) else {
+                return crate::gpu::recomp::runner::skip_test("no reserved texture");
+            };
+            let mut total = 0;
+            dev.GetResourceTiling(&a, Some(&mut total), None, None, None, 0, std::ptr::null_mut());
+            assert_eq!(total, 1, "test texture must use one native tile");
+            let same_page = &[Some(0x80)];
+            let a_uses = pages.bind(&dev, &a, PAGE, Some(PAGE as u64), total, same_page).unwrap();
+            let sample_uses = pages.bind(&dev, &sample, PAGE, Some(PAGE as u64), total, &[]).unwrap();
+            let b_uses = pages.bind(&dev, &b, 2 * PAGE, Some(PAGE as u64), total, same_page).unwrap();
+            let other_uses = pages.bind(&dev, &other, 3 * PAGE, Some(PAGE as u64), total, &[Some(0x90)]).unwrap();
+            let shared = PHYSICAL_PAGE_KEY | 0x80;
+            assert_eq!(pages.pages.len(), 2);
+            assert_eq!(pages.pages[&shared].users, 3);
+            assert_eq!(pages.physical_aliases[&PAGE].key, pages.physical_aliases[&(2 * PAGE)].key);
+            for (resource, (used, extras)) in [(&a, a_uses), (&b, b_uses), (&sample, sample_uses), (&other, other_uses)] {
+                pages.unmap(resource, total);
+                pages.release_tiles(used, extras, std::time::Instant::now(), true);
+                if std::ptr::eq(resource, &b) {
+                    assert_eq!(pages.pages[&shared].users, 1, "the sampled view still owns the tile");
+                }
+            }
+            crate::gpu::texture::wait(&dev, &pages.queue).unwrap();
+            assert!(pages.pages.is_empty() && pages.physical_aliases.is_empty());
+        }
     }
 
     #[test]

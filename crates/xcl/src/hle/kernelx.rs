@@ -963,6 +963,18 @@ pub fn physical_page_at(va: usize) -> bool {
     AWAY.lock().unwrap().as_ref().is_some_and(|a| a.at.contains_key(&(va & !(PHYS_PAGE - 1))))
 }
 
+/// The live physical page numbers mapped away from home under this aligned range.
+/// A snapshot is taken before the caller locks the video-memory page allocator.
+pub(super) fn mapped_physical_pages(va: usize, count: usize) -> Vec<Option<usize>> {
+    let away = AWAY.lock().unwrap();
+    let Some(away) = away.as_ref() else { return Vec::new() };
+    (0..count).map(|i| {
+        i.checked_mul(PHYS_PAGE)
+            .and_then(|offset| va.checked_add(offset))
+            .and_then(|address| away.at.get(&address).copied())
+    }).collect()
+}
+
 /// Counts the calls that map or unmap physical pages in a GPU view (`mirrors`): what
 /// `physical_page_at` says there may have changed.
 static GPU_VIEW_MAP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
