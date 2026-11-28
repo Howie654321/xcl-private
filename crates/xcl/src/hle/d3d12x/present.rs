@@ -1686,12 +1686,18 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
 /// `XCL_FRAME_DUMP=1`: every 120th shown frame is written to the logs folder (`XCL_FRAME_DUMP=n`,
 /// n > 1: every n-th; a title loading at a few frames a second shows few)
 /// (`frame_<n>.bmp`, a quarter of each side; `XCL_FRAME_DUMP_FULL=1`: full size) – what the title presented, before the window.
+fn parse_frame_dump_every(val: Option<&str>) -> u64 {
+    let Some(v) = val else { return 0; };
+    let trimmed = v.trim();
+    if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("false") || trimmed.eq_ignore_ascii_case("off") {
+        return 0;
+    }
+    trimmed.parse::<u64>().ok().filter(|&n| n > 1).unwrap_or(120)
+}
+
 fn frame_dump_due() -> bool {
     static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let every = *EVERY.get_or_init(|| match std::env::var("XCL_FRAME_DUMP") {
-        Ok(v) => v.parse().ok().filter(|&n| n > 1).unwrap_or(120),
-        Err(_) => 0,
-    });
+    let every = *EVERY.get_or_init(|| parse_frame_dump_every(std::env::var("XCL_FRAME_DUMP").ok().as_deref()));
     every > 0 && PRESENTS.load(Ordering::Relaxed) % every == 20.min(every - 1)
 }
 
@@ -1977,6 +1983,18 @@ impl Drop for Presenter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_frame_dump_every_disables_zero_false_off_and_empty() {
+        assert_eq!(parse_frame_dump_every(None), 0);
+        assert_eq!(parse_frame_dump_every(Some("")), 0);
+        assert_eq!(parse_frame_dump_every(Some("0")), 0);
+        assert_eq!(parse_frame_dump_every(Some(" 0 ")), 0);
+        assert_eq!(parse_frame_dump_every(Some("false")), 0);
+        assert_eq!(parse_frame_dump_every(Some("OFF")), 0);
+        assert_eq!(parse_frame_dump_every(Some("1")), 120);
+        assert_eq!(parse_frame_dump_every(Some("4")), 4);
+    }
 
     #[test]
     fn owned_queue_registry_deduplicates_without_making_a_temporary_owner() {
