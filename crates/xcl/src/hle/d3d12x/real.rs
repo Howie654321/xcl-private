@@ -5269,8 +5269,14 @@ unsafe fn translated_compute_pso_once(this: *mut c_void, f: PsoFn, desc: *const 
     let warm = compiled.dispatch_chain.as_ref().and_then(|_| {
         let rs = abi_rs_for(this, &compiled.samplers)?;
         let result = compute_container(this, f, d, rs, &dxil, &compiled.samplers, record, riid, ppv, ComputeBuild::CachedWhole);
-        (result.0 >= 0).then_some((rs, result))
+        Some((rs, result))
     });
+    if let Some((_, (hr, _, _))) = warm {
+        if hr < 0 && !stale_cached_pso_refusal(hr) {
+            return Some(Ok(hr));
+        }
+    }
+    let warm = warm.filter(|(_, (hr, _, _))| *hr >= 0);
     if let Some(plan) = compiled.dispatch_chain.filter(|_| warm.is_none()) {
         if let Some(rs) = dispatch_chain::build(this, f, d, riid, ppv, record, &dxil, &compiled.samplers, plan) {
             LAST_COMPUTE_RS.with(|c| c.set(rs));
@@ -5310,7 +5316,7 @@ unsafe fn translated_compute_pso_once(this: *mut c_void, f: PsoFn, desc: *const 
             );
         }
         note_translation_error(format!("the driver rejected the compute PSO with the translated CS ({hr:#x})"));
-        return Some(Err(()));
+        return Some(if pso_device_lost(hr) { Ok(hr) } else { Err(()) });
     }
     TRANSLATED_PSO.fetch_add(1, Ordering::Relaxed);
     note_pso_rs(*ppv, rs);
@@ -5447,9 +5453,12 @@ unsafe fn compute_container(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE_PIPEL
             );
             return prepared;
         }
+        if !stale_cached_pso_refusal(prepared.0) {
+            return prepared;
+        }
         // An existing node-1 blob can still be reused with the descriptor that created it.
         let legacy = compute_container_exact(this, f, d, rs, dxil, samplers, record, riid, ppv, ComputeBuild::CachedWhole);
-        if legacy.0 >= 0 || mode == ComputeBuild::CachedWhole {
+        if legacy.0 >= 0 || !stale_cached_pso_refusal(legacy.0) || mode == ComputeBuild::CachedWhole {
             return legacy;
         }
         return compute_container_exact(this, f, &single_node, rs, dxil, samplers, record, riid, ppv, mode);
@@ -5512,6 +5521,13 @@ unsafe fn compute_container_exact(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE
     );
     let mut persist_took = in_driver;
     if hr < 0 && cached.is_some() {
+        hr = cached_creation_status(this, hr);
+        if !stale_cached_pso_refusal(hr) {
+            if pso_device_lost(hr) {
+                crate::xlog_info!("D3D12.X: preserved the cached compute PSO for record {record:016x} after device loss ({hr:#x})");
+            }
+            return (hr, in_driver, false);
+        }
         // a blob the driver does not take (another root signature at the same address…): compiled
         if let Some(expected) = rejected_generation.as_ref() {
             forget_compute_blob_if(key, expected);
@@ -6872,6 +6888,26 @@ mod graphics_blob_tests {
     }
 
     #[test]
+    fn descriptor_graphics_preserves_cached_blobs_after_device_loss_or_pressure() {
+        for hr in [0x887a_0005u32 as i32, 0x887a_0006u32 as i32, 0x887a_0007u32 as i32, E_OUTOFMEMORY, crate::util::E_FAIL] {
+            let mut copy = D3D12_GRAPHICS_PIPELINE_STATE_DESC::default();
+            let mut calls = 0;
+            let result = create_graphics_pso_cached(
+                &mut copy, Some(&[1; 64]), false,
+                || panic!("a device failure or resource allocation error does not reject the blob"),
+                |_, cached, create| {
+                    assert!(cached);
+                    (create(), std::time::Duration::ZERO)
+                },
+                |_| { calls += 1; hr },
+            );
+            assert_eq!(result.hr, hr);
+            assert_eq!(calls, 1);
+            assert!(!result.reused && !result.cache_eligible);
+        }
+    }
+
+    #[test]
     fn valid_cached_graphics_blob_reuses_without_retry() {
         let gs = [3u8; 16];
         let blob = [0xCDu8; 32];
@@ -6988,6 +7024,9 @@ fn create_graphics_pso_cached(
         let (hr, in_driver) = run("graphics", true, &mut || create(copy));
         if hr >= 0 {
             return GraphicsPsoBuild { hr, built_in_driver: in_driver, reused: true, cache_eligible: false };
+        }
+        if !stale_cached_pso_refusal(hr) {
+            return GraphicsPsoBuild { hr, built_in_driver: in_driver, reused: false, cache_eligible: false };
         }
         on_stale_cache();
         copy.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
@@ -7126,7 +7165,10 @@ unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, desc: *const
                 driver_cache::note(false, loaded.take());
             }
         },
-        |label, has_cached, f| driver_compile_identified(label, bytes, gate_compute_driver_compile(has_cached), Some(ps_hash), has_cached, f),
+        |label, has_cached, f| {
+            let (hr, took) = driver_compile_identified(label, bytes, gate_compute_driver_compile(has_cached), Some(ps_hash), has_cached, f);
+            (if has_cached { cached_creation_status(this, hr) } else { hr }, took)
+        },
         |c| if depth_bounds {
             let stream = depth_bounds_stream(c);
             let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: stream.0.len(), pPipelineStateSubobjectStream: stream.0.as_ptr() as _ };
@@ -7167,7 +7209,7 @@ unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, desc: *const
             !copy.HS.pShaderBytecode.is_null(),
             !copy.GS.pShaderBytecode.is_null()
         ));
-        return None;
+        return pso_device_lost(hr).then_some(hr);
     }
     let n = TRANSLATED_PSO.fetch_add(1, Ordering::Relaxed);
     note_pso_rs(*ppv, rs);
@@ -8307,6 +8349,10 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
     };
     let mut greused = mesh_from_library || gcached.is_some();
     if !mesh_from_library && (hr < 0 || mesh_pso.is_none()) && gcached.is_some() {
+        hr = cached_creation_status(this, hr);
+        if !stale_cached_pso_refusal(hr) {
+            return if hr < 0 { hr } else { E_INVALIDARG };
+        }
         drop(mesh_pso.take());
         if let (Some(key), Some(expected)) = (gkey, rejected_generation.as_ref()) {
             forget_graphics_blob_if(key, expected);
@@ -8320,7 +8366,7 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
     }
     let Some(mesh_pso) = mesh_pso.filter(|_| hr >= 0) else {
         note_translation_error(format!("the driver rejected the mesh pipeline from the console {kind} ({hr:#x})"));
-        return E_INVALIDARG;
+        return if hr < 0 { hr } else { E_INVALIDARG };
     };
     if let Some(key) = gkey {
         if greused {
@@ -8375,6 +8421,11 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
     }) };
     let mut cpersist_took = cin_driver;
     if hc < 0 && ccached.is_some() {
+        hc = cached_creation_status(this, hc);
+        if !stale_cached_pso_refusal(hc) {
+            super::pso_async::release(compute as usize);
+            return hc;
+        }
         if let Some(expected) = rejected_cgeneration.as_ref() {
             forget_compute_blob_if(ckey, expected);
         }
@@ -8410,7 +8461,8 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
     drop(slot);
     if hc < 0 || compute.is_null() {
         note_translation_error(format!("the driver rejected the compute pass of the console {kind} ({hc:#x})"));
-        return E_INVALIDARG;
+        super::pso_async::release(compute as usize);
+        return if hc < 0 { hc } else { E_INVALIDARG };
     }
     let library = crate::shaders::pipeline_library::store(
         match gkey {
@@ -9280,8 +9332,24 @@ struct GraphicsStreamBuild {
 
 /// HRESULTs documented for a cached pipeline made by another adapter or driver, plus the
 /// invalid-argument result D3D12Core returns for an otherwise unreadable cached blob.
-fn stale_cached_pso_refusal(hr: HRESULT) -> bool {
+pub(crate) fn stale_cached_pso_refusal(hr: HRESULT) -> bool {
     matches!(hr as u32, 0x8007_0057 | 0x887e_0001 | 0x887e_0002)
+}
+
+pub(crate) fn pso_device_lost(hr: HRESULT) -> bool {
+    matches!(hr as u32, 0x887a_0005 | 0x887a_0006 | 0x887a_0007 | 0x887a_0020)
+}
+
+/// Distinguish a blob the driver refuses from one it never validated after a device loss.
+pub(crate) unsafe fn cached_creation_status(this: *mut c_void, hr: HRESULT) -> HRESULT {
+    if stale_cached_pso_refusal(hr) {
+        if let Some(device) = ID3D12Device::from_raw_borrowed(&this) {
+            if let Err(error) = device.GetDeviceRemovedReason() {
+                return error.code().0;
+            }
+        }
+    }
+    hr
 }
 
 fn create_graphics_stream_cached(
@@ -9381,8 +9449,9 @@ unsafe fn translated_graphics_stream_once(this: *mut c_void, desc: *const c_void
     }
     let submit = |label: &str, has_cached: bool, out: &StreamOut| {
         let d = [out.0.len(), out.0.as_ptr() as usize];
-        driver_compile_identified(label, out.shader_bytes(), gate_compute_driver_compile(has_cached), Some(ps_hash), has_cached,
-            || finish_pso(this, fs, d.as_ptr() as *const c_void, riid, ppv))
+        let (hr, took) = driver_compile_identified(label, out.shader_bytes(), gate_compute_driver_compile(has_cached), Some(ps_hash), has_cached,
+            || finish_pso(this, fs, d.as_ptr() as *const c_void, riid, ppv));
+        (if has_cached { cached_creation_status(this, hr) } else { hr }, took)
     };
     let rejected_generation = cached.clone();
     let build = create_graphics_stream_cached(

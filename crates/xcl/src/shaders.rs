@@ -2336,14 +2336,34 @@ impl Pipelines {
             loaded = path.as_deref().and_then(driver_cache::load);
             cached = loaded.as_ref().map(driver_cache::LoadedBlob::shared);
         }
-        let from_cache = cached.as_ref().and_then(|bytes| {
+        let from_cache = if let Some(bytes) = cached.as_ref() {
+            use crate::hle::d3d12x::real::{cached_creation_status, pso_device_lost, stale_cached_pso_refusal};
+            use windows::core::Interface;
+
             desc.CachedPSO = D3D12_CACHED_PIPELINE_STATE { pCachedBlob: bytes.as_ptr().cast(), CachedBlobSizeInBytes: bytes.len() };
             // a driver that cannot use the blob may compile from the DXIL itself and still
             // return Ok: only the pipeline carrying a blob of the size we handed over is a hit
-            unsafe { self.dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) }
-                .ok()
-                .filter(|pso| unsafe { pso.GetCachedBlob() }.is_ok_and(|b| unsafe { b.GetBufferSize() } == bytes.len()))
-        });
+            match unsafe { self.dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) } {
+                Ok(pso) => match unsafe { pso.GetCachedBlob() } {
+                    Ok(blob) => (unsafe { blob.GetBufferSize() } == bytes.len()).then_some(pso),
+                    Err(error) if pso_device_lost(error.code().0) => {
+                        drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+                        return Err(format!("Device lost while checking a cached compute pipeline: {error}"));
+                    }
+                    Err(_) => None,
+                },
+                Err(error) => {
+                    let hr = unsafe { cached_creation_status(self.dev.as_raw(), error.code().0) };
+                    if !stale_cached_pso_refusal(hr) {
+                        drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+                        return Err(format!("Could not validate a cached compute pipeline ({hr:#x})"));
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // A stale blob is not a usable cache hit. Do not let its presence bypass the offline
         // size cap and start the expensive uncached driver compile.
         if cached.is_some() && from_cache.is_none() {
