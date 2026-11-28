@@ -41,6 +41,7 @@ static RTVS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 static LISTS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 static CANDIDATE: Mutex<Option<(usize, usize)>> = Mutex::new(None); // (queue, resource) – resource AddRef'd
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+static FRAME_DUMP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static LAST_FRAME_DUMP: Mutex<Option<FrameDumpSample>> = Mutex::new(None);
 static BOUNDARIES: AtomicU64 = AtomicU64::new(0);
 static LAST_BOUNDARY_MS: AtomicU64 = AtomicU64::new(0);
@@ -1598,12 +1599,20 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
 /// n > 1: every n-th; a title loading at a few frames a second shows few)
 /// (`frame_<n>.bmp`, a quarter of each side; `XCL_FRAME_DUMP_FULL=1`: full size) – what the title presented, before the window.
 fn frame_dump_due() -> bool {
+    if FRAME_DUMP_REQUESTED.load(Ordering::Relaxed) && FRAME_DUMP_REQUESTED.swap(false, Ordering::Relaxed) {
+        return true;
+    }
     static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let every = *EVERY.get_or_init(|| match std::env::var("XCL_FRAME_DUMP") {
         Ok(v) => v.parse().ok().filter(|&n| n > 1).unwrap_or(120),
         Err(_) => 0,
     });
     every > 0 && PRESENTS.load(Ordering::Relaxed) % every == 20.min(every - 1)
+}
+
+/// Capture one source frame on the next presentation, via the normal readback path.
+pub(crate) fn request_frame_dump() {
+    FRAME_DUMP_REQUESTED.store(true, Ordering::Relaxed);
 }
 
 /// Frames shown so far.

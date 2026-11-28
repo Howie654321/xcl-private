@@ -1,5 +1,6 @@
 //! Opt-in controller input for a benchmark launched with XCL_CONTROLLER_TEST_FILE.
 //! Use a fresh file path for each run. Each command is `sequence action duration_ms`.
+//! `CAPTURE_FRAME` requests one source-frame readback and sends no controller input.
 
 use super::{button_named, GamepadState};
 use std::io::Read;
@@ -40,6 +41,7 @@ fn parse_command(text: &str) -> Option<(u64, String, Duration, GamepadState)> {
         "WALK_RIGHT" => input.left_x = 0.8,
         "LOOK_LEFT" => input.right_x = -0.65,
         "LOOK_RIGHT" => input.right_x = 0.65,
+        "CAPTURE_FRAME" => {}
         _ => input.buttons = button_named(&action)?,
     }
     Some((sequence, action, Duration::from_millis(millis), input))
@@ -73,9 +75,14 @@ pub(super) fn apply(pad: &mut GamepadState) {
                 test.read_failure = None;
                 if let Some((sequence, action, hold, input)) = command.filter(|(sequence, ..)| *sequence > test.sequence) {
                     test.sequence = sequence;
-                    test.until = now + hold;
-                    test.input = input;
-                    crate::xlog_info!("GameInput: test controller #{sequence} {action} for {} ms", hold.as_millis());
+                    if action == "CAPTURE_FRAME" {
+                        crate::hle::d3d12x::present::request_frame_dump();
+                        crate::xlog_info!("GameInput: test command #{sequence} requested a source-frame capture");
+                    } else {
+                        test.until = now + hold;
+                        test.input = input;
+                        crate::xlog_info!("GameInput: test controller #{sequence} {action} for {} ms", hold.as_millis());
+                    }
                 }
             }
             Err(error) => {
