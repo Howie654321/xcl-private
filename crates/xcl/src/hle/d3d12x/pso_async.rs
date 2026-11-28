@@ -3958,7 +3958,8 @@ pub fn lazy() -> bool {
 }
 
 /// `submit`, sent to the workers only on its first `resolve` (`lazy`) – or now, at a low
-/// priority, when an earlier run used a pipeline of these shaders (`key`, 0 = none; `used`).
+/// priority, for compute shaders used earlier (`key`, 0 = none; `used`). Graphics callers
+/// supply their recorded descriptor separately via `preload_known_graphics`.
 pub fn submit_lazy(standin: usize, compute: bool, job: Job, key: u64) {
     submit_lazy_keyed(standin, compute, job, key, None);
 }
@@ -4065,8 +4066,38 @@ fn submit_as(
     });
     if send {
         schedule(&build, Priority::BoundSoon, false, None);
-    } else if let Some(rank) = used::rank(key).filter(|_| preload_enabled()) {
-        schedule(&build, Priority::Preload, true, Some(rank));
+    } else if compute && preload_enabled() {
+        if let Some(rank) = used::rank(key) {
+            schedule(&build, Priority::Preload, true, Some(rank));
+        }
+    }
+}
+
+/// Preload the same graphics state that was bound in a previous run. Several title PSOs can
+/// share a shader-set key while changing depth, blend, targets or input layout.
+pub(super) fn preload_known_graphics(standin: usize, payload: &[u8]) {
+    if !preload_enabled() {
+        return;
+    }
+    static EARLIER: OnceLock<HashMap<Vec<u8>, usize>> = OnceLock::new();
+    let earlier = EARLIER.get_or_init(|| {
+        let history = super::gfx_records::read(&super::gfx_records::path());
+        let mut ranks = HashMap::with_capacity(history.len());
+        for (rank, recipe) in history.into_iter().enumerate() {
+            ranks.entry(recipe).or_insert(rank);
+        }
+        crate::xlog_info!("D3D12.X: runtime graphics preload uses {} exact first-use recipes", ranks.len());
+        ranks
+    });
+    schedule_graphics_from_history(standin, payload, earlier);
+}
+
+fn schedule_graphics_from_history(standin: usize, payload: &[u8], earlier: &HashMap<Vec<u8>, usize>) {
+    if let Some(&rank) = earlier.get(payload) {
+        if let Some(pending) = entry(standin) {
+            debug_assert!(!pending.compute);
+            schedule(&pending.build, Priority::Preload, true, Some(rank));
+        }
     }
 }
 
@@ -9277,15 +9308,15 @@ mod used_tests {
         assert_eq!(ranks.get(&0x30), Some(&2));
     }
 
-    /// A lazy pipeline of shaders an earlier run used is built without a bind; another one is
+    /// A lazy compute pipeline an earlier run used is built without a bind; another one is
     /// built only at its first use, and that use is kept for the next run.
     #[test]
     fn a_pipeline_an_earlier_run_used_is_built_ahead_of_its_first_use() {
         let (known, unknown) = (0x7E57_7001usize, 0x7E57_7002usize);
         let (known_key, unknown_key) = (0x5EED_0001u64, 0x5EED_0002u64);
         used::earlier_run_used(known_key);
-        submit_lazy(known, false, Box::new(|| 0x4321), known_key);
-        submit_lazy(unknown, false, Box::new(|| 0x4322), unknown_key);
+        submit_lazy(known, true, Box::new(|| 0x4321), known_key);
+        submit_lazy(unknown, true, Box::new(|| 0x4322), unknown_key);
         let start = std::time::Instant::now();
         while is_pending(known) && start.elapsed() < std::time::Duration::from_secs(10) {
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -9298,6 +9329,26 @@ mod used_tests {
         assert!(used::noted(unknown_key) && used::noted(known_key), "a first use is kept for the next run");
         released(known);
         released(unknown);
+    }
+
+    #[test]
+    fn graphics_preload_uses_the_full_recipe_instead_of_the_shader_set() {
+        let (known, sibling) = (0x7E57_7003usize, 0x7E57_7004usize);
+        let key = 0x5EED_0003;
+        used::earlier_run_used(key);
+        let known_recipe = b"same shaders, first graphics state";
+        let sibling_recipe = b"same shaders, other graphics state";
+        let history = HashMap::from([(known_recipe.to_vec(), 0)]);
+        submit_lazy(known, false, Box::new(|| 0x4323), key);
+        submit_lazy(sibling, false, Box::new(|| 0x4324), key);
+        schedule_graphics_from_history(known, known_recipe, &history);
+        schedule_graphics_from_history(sibling, sibling_recipe, &history);
+        assert!(entry(known).unwrap().build.sent.load(Ordering::Acquire));
+        assert!(!entry(sibling).unwrap().build.sent.load(Ordering::Acquire));
+        assert_eq!(resolve_wait(known), 0x4323);
+        assert_eq!(resolve_wait(sibling), 0x4324);
+        released(known);
+        released(sibling);
     }
 
     /// What a pipeline's first use tells (a graphics one's description: `gfx_records`) is told

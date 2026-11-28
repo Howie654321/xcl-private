@@ -7663,14 +7663,13 @@ unsafe fn go_background(
             super::pso_async::submit_keyed(*ppv as usize, compute, job, build_key);
         }
     }
-    if lazy {
-        if let Some(entry) = described {
-            super::gfx_records::capture_variant_for_preparation(&entry);
-            super::pso_async::on_first_use(*ppv as usize, Box::new(move || super::gfx_records::note(entry)));
-        }
-    }
     if driver != 0 {
         super::pso_async::shared(*ppv as usize, driver);
+    }
+    if let Some(entry) = described {
+        super::pso_async::preload_known_graphics(*ppv as usize, &entry);
+        super::gfx_records::capture_variant_for_preparation(&entry);
+        super::pso_async::on_first_use(*ppv as usize, Box::new(move || super::gfx_records::note(entry)));
     }
     if image_only {
         super::pso_async::image_only(*ppv as usize);
