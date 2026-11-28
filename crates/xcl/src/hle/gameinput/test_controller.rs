@@ -16,12 +16,16 @@ struct Controller {
     next_read: Instant,
     until: Instant,
     input: GamepadState,
+    read_failure: Option<std::io::ErrorKind>,
 }
 
-fn read_command(path: &Path) -> Option<(u64, String, Duration, GamepadState)> {
+fn read_command(path: &Path) -> std::io::Result<Option<(u64, String, Duration, GamepadState)>> {
     let mut text = String::new();
-    std::fs::File::open(path).ok()?.take((MAX_COMMAND_BYTES + 1) as u64)
-        .read_to_string(&mut text).ok()?;
+    std::fs::File::open(path)?.take((MAX_COMMAND_BYTES + 1) as u64).read_to_string(&mut text)?;
+    Ok(parse_command(&text))
+}
+
+fn parse_command(text: &str) -> Option<(u64, String, Duration, GamepadState)> {
     if text.len() > MAX_COMMAND_BYTES { return None; }
     let mut fields = text.split_ascii_whitespace();
     let sequence = fields.next()?.parse().ok()?;
@@ -41,26 +45,45 @@ fn read_command(path: &Path) -> Option<(u64, String, Duration, GamepadState)> {
     Some((sequence, action, Duration::from_millis(millis), input))
 }
 
-pub(super) fn apply(pad: &mut GamepadState) {
+fn controller() -> Option<&'static Mutex<Controller>> {
     static TEST: OnceLock<Option<Mutex<Controller>>> = OnceLock::new();
-    let Some(test) = TEST.get_or_init(|| {
-        let path = std::env::var_os("XCL_CONTROLLER_TEST_FILE").filter(|path| !path.is_empty())?.into();
+    TEST.get_or_init(|| {
+        let path = PathBuf::from(std::env::var_os("XCL_CONTROLLER_TEST_FILE").filter(|path| !path.is_empty())?);
+        crate::xlog_info!("GameInput: test controller is monitoring {}", path.display());
         let now = Instant::now();
         Some(Mutex::new(Controller {
             path, sequence: 0, next_read: now, until: now, input: GamepadState::default(),
+            read_failure: None,
         }))
-    }) else { return };
+    }).as_ref()
+}
 
+pub(crate) fn initialize() {
+    let _ = controller();
+}
+
+pub(super) fn apply(pad: &mut GamepadState) {
+    let Some(test) = controller() else { return };
     let mut test = test.lock().unwrap();
     let now = Instant::now();
     if now >= test.next_read {
         test.next_read = now + POLL_INTERVAL;
-        if let Some((sequence, action, hold, input)) = read_command(&test.path) {
-            if sequence > test.sequence {
-                test.sequence = sequence;
-                test.until = now + hold;
-                test.input = input;
-                crate::xlog_info!("GameInput: test controller #{sequence} {action} for {} ms", hold.as_millis());
+        match read_command(&test.path) {
+            Ok(command) => {
+                test.read_failure = None;
+                if let Some((sequence, action, hold, input)) = command.filter(|(sequence, ..)| *sequence > test.sequence) {
+                    test.sequence = sequence;
+                    test.until = now + hold;
+                    test.input = input;
+                    crate::xlog_info!("GameInput: test controller #{sequence} {action} for {} ms", hold.as_millis());
+                }
+            }
+            Err(error) => {
+                let kind = error.kind();
+                if kind != std::io::ErrorKind::NotFound && test.read_failure != Some(kind) {
+                    crate::xlog_warn!("GameInput: cannot read test controller command: {error}");
+                }
+                test.read_failure = Some(kind);
             }
         }
     }

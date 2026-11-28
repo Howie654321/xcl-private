@@ -30,6 +30,7 @@ use windows_sys::core::GUID;
 use crate::util::{E_NOINTERFACE, E_NOTIMPL, E_POINTER, HRESULT, S_OK};
 
 mod test_controller;
+pub(crate) use test_controller::initialize as initialize_test_controller;
 
 const GAMEINPUT_E_DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as i32;
 const GAMEINPUT_E_READING_NOT_FOUND: HRESULT = 0x838A_0003_u32 as i32;
