@@ -256,6 +256,22 @@ pub fn console_to_dxil_in(blob: &[u8], stage: Stage, sampler_base: u32, split_wa
     cached_shader(shader_cache(), key, blob, from_disk).map(|shader| shader.as_ref().clone())
 }
 
+/// The translated-cache file produced by a standalone graphics stage, for preparation receipts.
+pub(crate) fn standalone_cache_artifact(
+    blob: &[u8], stage: Stage, sampler_base: u32, split_wave64: bool, windows: u32, compiled: &Compiled,
+) -> Option<(PathBuf, u64)> {
+    let ident = translated::identity();
+    if ident == 0 || !matches!(stage, Stage::Vertex | Stage::Pixel)
+        || compiled.dispatch_chain.is_some() || !cache_allowed(stage, |name| std::env::var_os(name).is_some())
+    {
+        return None;
+    }
+    let path = translated::file(
+        std::path::Path::new(""), ident, blob, stage, sampler_base, windows_for_stage(windows, stage), split_wave64,
+    );
+    Some((path, translated::standalone_entry_len(compiled)))
+}
+
 /// Translations on disk: a console program's (DXIL, static samplers) by its bytes, so a run
 /// does not translate again what an earlier run of the same XCL build translated. The DXIL
 /// cache is keyed by the generated HLSL, so it needs the translation first: a retail game's
@@ -273,6 +289,11 @@ mod translated {
     const MAGIC: &[u8; 8] = b"XCLTRAN3";
     const ERR_MAGIC: &[u8; 8] = b"XCLTERR1";
     const MAX_CACHED_ERR_BYTES: usize = 64 * 1024;
+
+    pub(super) fn standalone_entry_len(program: &Compiled) -> u64 {
+        // The magic, three u64 header fields, and four u32 fields surround the payload.
+        MAGIC.len() as u64 + 3 * 8 + 4 * 4 + 17 * program.samplers.len() as u64 + program.dxil.len() as u64
+    }
 
     pub(super) fn identity_for(source: &str, toolchain: &str) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
