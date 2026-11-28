@@ -5710,13 +5710,7 @@ unsafe fn compute_container_exact(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE
     let key = compute_blob_key_for(dxil, rs as usize, copy.Flags.0, copy.NodeMask);
     let mut cached = compute_blob(key);
     // … and one built in an earlier run gets the blob kept on disk then (`driver_cache`)
-    let disk = match mode {
-        ComputeBuild::DirectChain => driver_cache::path_for_chain_root_node(
-            dxil, copy.Flags.0, driver_cache::ChainRoot::DirectConstants, samplers, copy.NodeMask),
-        ComputeBuild::IndirectChain => driver_cache::path_for_chain_root_node(
-            dxil, copy.Flags.0, driver_cache::ChainRoot::IndirectCbv, samplers, copy.NodeMask),
-        _ => driver_cache::path_for_root_node(dxil, copy.Flags.0, false, samplers, copy.NodeMask),
-    };
+    let disk = driver_cache::path_for_name(&library_name);
     let from_disk = cached.is_none();
     let mut loaded = None;
     if from_disk {
@@ -5932,12 +5926,9 @@ pub(crate) mod driver_cache {
         enabled().then(|| crate::gpu::recomp::dxc::cache_dir().join("driver").join(name_for(dxil, flags, chained)))
     }
 
-    pub fn path_for_root(dxil: &[u8], flags: i32, chained: bool, samplers: &[StaticSampler]) -> Option<PathBuf> {
-        enabled().then(|| crate::gpu::recomp::dxc::cache_dir().join("driver").join(name_for_root(dxil, flags, chained, samplers)))
-    }
-
-    pub fn path_for_root_node(dxil: &[u8], flags: i32, chained: bool, samplers: &[StaticSampler], node_mask: u32) -> Option<PathBuf> {
-        enabled().then(|| crate::gpu::recomp::dxc::cache_dir().join("driver").join(name_for_root_node(dxil, flags, chained, samplers, node_mask)))
+    /// The file and pipeline library use the same exact name.
+    pub fn path_for_name(name: &str) -> Option<PathBuf> {
+        enabled().then(|| crate::gpu::recomp::dxc::cache_dir().join("driver").join(name))
     }
 
     pub fn path_for_chain_root_node(
@@ -8624,13 +8615,11 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
     // Reuse the compiled driver blob of the compute pass across all `(MS/GS, PS)` pipelines that
     // share `tp.cs` (in memory and on disk), matching `translated_compute_pso_once`.
     let ckey = compute_blob_key_for(&tp.cs, rs as usize, 0, node_mask);
-    let library_compute = crate::shaders::pipeline_library::load_compute(
-        &driver_cache::name_for_root_node(&tp.cs, 0, false, &tp.samplers, node_mask),
-        &cdesc,
-    );
+    let library_name = driver_cache::name_for_root_node(&tp.cs, 0, false, &tp.samplers, node_mask);
+    let library_compute = crate::shaders::pipeline_library::load_compute(&library_name, &cdesc);
     let compute_from_library = library_compute.is_some();
     let mut ccached = if compute_from_library { None } else { compute_blob(ckey) };
-    let cdisk = driver_cache::path_for_root_node(&tp.cs, 0, false, &tp.samplers, node_mask);
+    let cdisk = driver_cache::path_for_name(&library_name);
     let cfrom_disk = !compute_from_library && ccached.is_none();
     let mut cloaded = None;
     if cfrom_disk {

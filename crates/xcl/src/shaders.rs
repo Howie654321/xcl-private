@@ -2245,25 +2245,9 @@ impl Pipelines {
         let path = path_override.or_else(|| {
             #[cfg(test)]
             if let Some(dir) = self.cache_dir.as_deref() {
-                return Some(dir.join(match root {
-                    PipelineRoot::Whole => driver_cache::name_for_root(dxil, desc.Flags.0, false, samplers),
-                    PipelineRoot::DirectChain => driver_cache::name_for_chain_root_node(
-                        dxil, desc.Flags.0, driver_cache::ChainRoot::DirectConstants, samplers, desc.NodeMask,
-                    ),
-                    PipelineRoot::IndirectChain => driver_cache::name_for_chain_root_node(
-                        dxil, desc.Flags.0, driver_cache::ChainRoot::IndirectCbv, samplers, desc.NodeMask,
-                    ),
-                }));
+                return Some(dir.join(&library_name));
             }
-            match root {
-                PipelineRoot::Whole => driver_cache::path_for_root(dxil, desc.Flags.0, false, samplers),
-                PipelineRoot::DirectChain => driver_cache::path_for_chain_root_node(
-                    dxil, desc.Flags.0, driver_cache::ChainRoot::DirectConstants, samplers, desc.NodeMask,
-                ),
-                PipelineRoot::IndirectChain => driver_cache::path_for_chain_root_node(
-                    dxil, desc.Flags.0, driver_cache::ChainRoot::IndirectCbv, samplers, desc.NodeMask,
-                ),
-            }
+            driver_cache::path_for_name(&library_name)
         });
         let mut loaded = path.as_deref().and_then(driver_cache::load);
         let mut cached = loaded.as_ref().map(driver_cache::LoadedBlob::shared);
