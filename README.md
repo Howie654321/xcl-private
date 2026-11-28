@@ -387,6 +387,8 @@ xcl rpf D:\data\shaders.rpf --extract NAME --out folder
   those on which the GPU completed at least one operation. For each, it names the translated
   pipeline bound at the last operation DRED saw complete and those bound after it, by their
   console shaders' hashes (`cs`, `vs` / `ps`, `ms` / `ps`, `vs` / `gs` / `ps`).
+- XCL waits up to 2,000 ms for the last tracked execution of the same native command recording
+  on the same queue before submitting it again. `XCL_RESUBMIT_WAIT_MS` sets the limit (0 disables the wait).
 - `XCL_TEXTURE_LEVEL_PAGES=1` gives sampled title textures backing as their mip levels stream in.
   Zero-filled mip uploads in a batch share one staging span and still clear any mapped tiles.
 - `XCL_DSTORAGE_PARALLEL_DECOMPRESS=1` enables parallel CPU decompression for file-backed zlib

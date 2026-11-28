@@ -615,11 +615,78 @@ pub(super) fn begin_submit(lists: &[*mut c_void]) -> Option<BeginSubmit> {
 }
 
 impl BeginSubmit {
+    /// The queue's submission turn and our list pins keep these exact recordings stable
+    /// while we wait. Poll the fences after releasing the allocator state lock.
+    unsafe fn wait_for_same_queue_recordings(&self, queue: usize) {
+        let limit = resubmit_wait_limit();
+        if limit.is_zero() || self.entries.is_empty() {
+            return;
+        }
+        let prior = {
+            let state = lock_for_submit();
+            let Some(state) = state.as_ref() else { return };
+            let mut prior: Vec<(ID3D12Fence, u64)> = Vec::new();
+            for entry in &self.entries {
+                if state.list_lifetimes.get(&entry.list) != Some(&entry.lifetime) {
+                    continue;
+                }
+                let Some(last) = state.last_submit.get(&entry.list) else { continue };
+                if last.queue != queue || last.recording != entry.recording {
+                    continue;
+                }
+                if let Some((_, value)) = prior.iter_mut().find(|(fence, _)| fence.as_raw() == last.fence.as_raw()) {
+                    *value = (*value).max(last.value);
+                } else {
+                    prior.push((last.fence.clone(), last.value));
+                }
+            }
+            prior
+        };
+        let started = std::time::Instant::now();
+        let mut waited = false;
+        for (fence, value) in prior {
+            let completed = fence.GetCompletedValue();
+            if completed >= value && completed != u64::MAX {
+                continue;
+            }
+            waited = true;
+            let _stall = crate::stall::span(crate::stall::StallKind::GpuWait);
+            if !poll_previous_fence(completed, value, started, limit, || fence.GetCompletedValue()) {
+                super::real::stop_if_device_removed();
+                let reason = format!("previous execution of the same command recording did not retire within {} ms on queue {queue:#x}", limit.as_millis());
+                crate::xlog_error!("D3D12.X: {reason}");
+                crate::report::write_final(Some(reason));
+                super::real::end_title(0x8000_4005);
+            }
+        }
+        if waited {
+            static WAITS: AtomicU64 = AtomicU64::new(0);
+            let n = WAITS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                crate::xlog_info!("D3D12.X: waited {:.2} ms for previous executions on the same queue before reusing a command recording (#{n})", started.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+    }
+
     /// Arm immediately before calling native ExecuteCommandLists. From this point onward, any
     /// unwind, drop, or completion-mark failure must retain the reservation permanently.
     pub(super) fn execution_possible(mut self) -> PendingSubmit {
         PendingSubmit { entries: std::mem::take(&mut self.entries) }
     }
+}
+
+fn resubmit_wait_limit() -> std::time::Duration {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| std::env::var("XCL_RESUBMIT_WAIT_MS").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(2000));
+    std::time::Duration::from_millis(ms)
+}
+
+fn poll_previous_fence(mut completed: u64, target: u64, started: std::time::Instant, limit: std::time::Duration, mut poll: impl FnMut() -> u64) -> bool {
+    while completed < target && started.elapsed() < limit {
+        std::thread::sleep(std::time::Duration::from_micros(200));
+        completed = poll();
+    }
+    completed != u64::MAX && completed >= target
 }
 
 impl Drop for BeginSubmit {
@@ -809,7 +876,11 @@ impl SubmissionGate {
     ) -> bool {
         reserve_and_execute_with(
             &mut self.failed,
-            || begin_submit(lists),
+            || {
+                let begin = begin_submit(lists)?;
+                begin.wait_for_same_queue_recordings(queue as usize);
+                Some(begin)
+            },
             prepare,
             BeginSubmit::execution_possible,
             execute,
@@ -834,6 +905,7 @@ impl SubmissionGate {
             self.failed = true;
             return ReceiptedSubmission::NotExecuted;
         };
+        begin.wait_for_same_queue_recordings(queue as usize);
         prepare();
         let pending = begin.execution_possible();
         execute();
@@ -2591,5 +2663,15 @@ mod tests {
             assert_eq!(after_done, 0, "a finished previous submit is not a resubmit");
             assert_eq!(after_forget, 0, "a forgotten list has no previous submit");
         }
+    }
+
+    #[test]
+    fn a_previous_fence_must_reach_its_target_without_device_removal() {
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        assert!(poll_previous_fence(0, 4, start, Duration::from_secs(1), || 4));
+        assert!(!poll_previous_fence(0, 4, start, Duration::ZERO, || unreachable!()));
+        assert!(!poll_previous_fence(u64::MAX, 4, start, Duration::from_secs(1), || unreachable!()));
     }
 }
