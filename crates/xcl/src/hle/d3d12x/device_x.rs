@@ -762,7 +762,22 @@ pub(super) unsafe fn strip_unsupported_uav_for_device(device: *mut c_void, mut d
 /// `pc_resource_desc` further validated against `device`'s `D3D12_FEATURE_FORMAT_SUPPORT` so
 /// `GetResourceAllocationInfo` never sees `ALLOW_UNORDERED_ACCESS` on an unsupported format.
 pub(super) unsafe fn pc_resource_desc_for_device(device: *mut c_void, x: &[u8; 0x38]) -> [u8; 0x38] {
-    strip_unsupported_uav_for_device(device, pc_resource_desc(x))
+    let mut desc = *x;
+    if promote_srgb_uav(&desc) && device_format_supports_uav(device, 28) {
+        // A typeless RGBA8 allocation permits both sRGB color views and linear UAVs.
+        desc[0x20..0x24].copy_from_slice(&27u32.to_le_bytes());
+    }
+    strip_unsupported_uav_for_device(device, pc_resource_desc(&desc))
+}
+
+fn promote_srgb_uav(desc: &[u8; 0x38]) -> bool {
+    let field = |at: usize| u32::from_le_bytes(desc[at..at + 4].try_into().unwrap());
+    field(0) == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32
+        && field(0x20) == 29 && field(0x24) == 1 && field(0x30) & 6 == 4
+}
+
+pub(super) fn srgb_uav_promoted(console: &[u8; 0x38], pc: &[u8; 0x38]) -> bool {
+    promote_srgb_uav(console) && pc[0x20..0x24] == 27u32.to_le_bytes()
 }
 
 /// the console resource desc (0x38 bytes, D3D12_RESOURCE_DESC) as a PC one: its tile layouts
@@ -1173,6 +1188,7 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
     let mut clear_buf = [0u8; 24];
     let pc_format = u32::from_le_bytes(d[0x20..0x24].try_into().unwrap());
     let clear = pc_clear_for_desc(clear, pc_format, &mut clear_buf);
+    let srgb_uav = srgb_uav_promoted(&x, &d);
     if buffer {
         if let Some(hr) = real::place_at_title_address(this, va as usize, &d, state, clear, riid, ppv) {
             return hr;
@@ -1198,6 +1214,7 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
         if super::vram::gpu_owned(flags) {
             if let Some(hr) = super::vram::place(this, va as usize, &pc, state, clear, console_bytes, riid, ppv) {
                 if hr >= 0 && !(*ppv).is_null() {
+                    if srgb_uav { real::note_srgb_uav_resource(*ppv as usize); }
                     if super::title_textures::register_gpu_owned(this, *ppv, va as usize, &x, D3D12_RESOURCE_STATES(state as i32)).is_err() {
                         if let Some(bytes) = console_bytes {
                             super::title_textures::retire_overlapping(va as usize, bytes as usize);
@@ -1223,6 +1240,7 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
         }
     };
     if hr >= 0 && !buffer && !(*ppv).is_null() {
+        if srgb_uav { real::note_srgb_uav_resource(*ppv as usize); }
         static M: AtomicU64 = AtomicU64::new(0);
         match super::title_textures::register(this, *ppv, va as usize, &x, D3D12_RESOURCE_STATES(state as i32), packed) {
             Ok(()) => {
@@ -1471,6 +1489,31 @@ mod tests {
         assert_eq!(pc_shader_view_format(26, 67), 26);
         assert_eq!(pc_shader_view_format(67, 67), 67, "a sampled-only R9G9B9E5 texture that stayed one");
         assert_eq!((pc_target_format(86), pc_target_format(67), pc_target_format(118), pc_view_format(117)), (28, 26, 45, 10));
+    }
+
+    #[test]
+    fn rgba8_srgb_uav_uses_typeless_storage_and_keeps_the_color_format() {
+        let mut desc = [0u8; 0x38];
+        desc[0] = D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u8;
+        desc[0x20] = 29;
+        desc[0x24] = 1;
+        desc[0x30] = 5;
+        let translated = |d| unsafe { pc_resource_desc_for_device(std::ptr::null_mut(), d) };
+        let pc = translated(&desc);
+        assert!(srgb_uav_promoted(&desc, &pc));
+        assert_eq!((pc[0x20], pc[0x30]), (27, 5));
+        assert_eq!(pc_clear_format(27, 29), 29);
+        assert_eq!(pc_shader_view_format(27, 29), 29);
+        assert_eq!(pc_shader_view_format(27, pc_uav_linear_format(29)), 28);
+        desc[0x24] = 2;
+        let msaa = translated(&desc);
+        assert!(!srgb_uav_promoted(&desc, &msaa));
+        assert_eq!((msaa[0x20], msaa[0x30]), (29, 1));
+        desc[0x24] = 1;
+        desc[0x30] = 1;
+        let rtv_only = translated(&desc);
+        assert!(!srgb_uav_promoted(&desc, &rtv_only));
+        assert_eq!((rtv_only[0x20], rtv_only[0x30]), (29, 1));
     }
 
     #[test]
