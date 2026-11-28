@@ -7634,7 +7634,11 @@ unsafe fn go_background(
     }
     if lazy {
         if let Some(entry) = described {
+            let preload = super::gfx_records::reserve_variant_preload(&entry);
             super::pso_async::on_first_use(*ppv as usize, Box::new(move || super::gfx_records::note(entry)));
+            if preload {
+                super::pso_async::preload_graphics_variant(*ppv as usize);
+            }
         }
     }
     if driver != 0 {

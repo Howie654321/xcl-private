@@ -30,7 +30,7 @@
 //! `pso_async::on_first_use`), each once, written by a thread of its own, the file at most
 //! `XCL_GFX_RECORDS_MB` (64).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
@@ -54,6 +54,65 @@ pub(crate) fn path() -> PathBuf {
 
 pub(crate) fn shared_history_path() -> PathBuf {
     crate::gpu::recomp::dxc::cache_dir().join("used-graphics-pipelines.bin")
+}
+
+#[derive(Default)]
+struct VariantFamily {
+    pixels: HashSet<u64>,
+    queued: usize,
+}
+
+#[derive(Default)]
+struct VariantPreload {
+    families: HashMap<Vec<u8>, VariantFamily>,
+    queued: usize,
+}
+
+// A normal graphics entry starts with its tag, shader-set hash and five stage hashes.
+// Keep the vertex hash, the other non-pixel stages and the complete fixed state/layout.
+fn pixel_variant(payload: &[u8]) -> Option<(Vec<u8>, u64)> {
+    const VERTEX: usize = 1 + 8;
+    const PIXEL: usize = VERTEX + 8;
+    const AFTER_PIXEL: usize = PIXEL + 8;
+    if payload.first() != Some(&PIPELINE) || payload.len() <= VERTEX + 5 * 8 {
+        return None;
+    }
+    let vertex = &payload[VERTEX..PIXEL];
+    let pixel = u64::from_le_bytes(payload[PIXEL..AFTER_PIXEL].try_into().ok()?);
+    if pixel == 0 || vertex.iter().all(|&byte| byte == 0) { return None; }
+    Some(([vertex, &payload[AFTER_PIXEL..]].concat(), pixel))
+}
+
+/// Build only a bounded number of new, exact title-created variants of families this title used.
+/// A speculative build still enters the persisted replay journal only at real demand.
+pub(super) fn reserve_variant_preload(payload: &[u8]) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    static PRELOAD: OnceLock<Option<Mutex<VariantPreload>>> = OnceLock::new();
+    let Some(preload) = PRELOAD.get_or_init(|| {
+        if std::env::var("XCL_GFX_VARIANT_PRELOAD").as_deref() != Ok("1") || crate::state::boot().is_none() {
+            return None;
+        }
+        let mut state = VariantPreload::default();
+        let _ = visit_payloads_with_tail(&path(), true, |payload| {
+            if let Some((family, pixel)) = pixel_variant(payload) {
+                state.families.entry(family).or_default().pixels.insert(pixel);
+            }
+            Ok(())
+        });
+        state.families.retain(|_, family| family.pixels.len() >= 3);
+        crate::xlog_info!("D3D12.X: graphics variant preload learned {} families from title history", state.families.len());
+        (!state.families.is_empty()).then(|| Mutex::new(state))
+    }) else { return false };
+
+    let Some((key, pixel)) = pixel_variant(payload) else { return false };
+    let mut preload = preload.lock().unwrap();
+    if preload.queued >= 48 { return false; }
+    let Some(family) = preload.families.get_mut(&key) else { return false };
+    if family.queued >= 16 || !family.pixels.insert(pixel) { return false; }
+    family.queued += 1;
+    preload.queued += 1;
+    crate::xlog_info!("D3D12.X: graphics variant preload selected pixel key {pixel:016x} (#{})", preload.queued);
+    true
 }
 
 /// `XCL_GFX_RECORDS_MB`: the most the records may take on disk (64 MB: ~300 000 pipelines).
@@ -668,6 +727,19 @@ pub(crate) fn note(payload: Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pixel_variant_family_keeps_vertex_shader_and_fixed_state() {
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC::default();
+        let family = |key, vertex, pixel, desc| unsafe {
+            pixel_variant(&encode(key, [vertex, pixel, 0, 0, 0], desc)).unwrap().0
+        };
+        let first = family(1, 10, 11, &desc);
+        assert_eq!(first, family(2, 10, 12, &desc));
+        assert_ne!(first, family(3, 20, 12, &desc));
+        desc.SampleMask = !0;
+        assert_ne!(first, family(2, 10, 12, &desc));
+    }
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
     struct Directory(PathBuf);
