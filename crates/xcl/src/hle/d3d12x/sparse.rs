@@ -2109,6 +2109,17 @@ impl PreparedDirtyBatch {
         append_hash_updates(at, bytes, &mut self.updates);
     }
 
+    /// Stage and hash the same snapshot without reading the mapped upload heap back on the CPU.
+    unsafe fn stage(&mut self, at: usize, staging: *mut u8, bytes: usize, scratch: &mut [u8; PAGE]) {
+        for offset in (0..bytes).step_by(PAGE) {
+            let len = (bytes - offset).min(PAGE);
+            let snapshot = &mut scratch[..len];
+            std::ptr::copy_nonoverlapping((at + offset) as *const u8, snapshot.as_mut_ptr(), len);
+            std::ptr::copy_nonoverlapping(snapshot.as_ptr(), staging.add(offset), len);
+            self.append_hashes(at + offset, snapshot);
+        }
+    }
+
     fn clear_after_submit(&mut self) {
         self.updates.clear();
     }
@@ -3280,6 +3291,7 @@ impl State {
         };
         let mut batch: Option<PreparedDirtyBatch> = None;
         let mut recycled_batch: Option<PreparedDirtyBatch> = None;
+        let mut scratch = [0u8; PAGE];
         let mut last_wi: Option<usize> = None;
         for &(a, n) in runs {
             let mut done = 0usize;
@@ -3356,10 +3368,11 @@ impl State {
                         idx
                     }
                 };
-                std::ptr::copy_nonoverlapping(cur as *const u8, p.add(copy.staging_offset), copy.bytes);
-                batch.as_mut().unwrap().append_hashes(
+                batch.as_mut().unwrap().stage(
                     cur,
-                    std::slice::from_raw_parts(p.add(copy.staging_offset), copy.bytes),
+                    p.add(copy.staging_offset),
+                    copy.bytes,
+                    &mut scratch,
                 );
                 let staging_res = &self.staging.as_ref().unwrap().0;
                 self.slots[slot_idx].list.CopyBufferRegion(
@@ -6130,6 +6143,30 @@ mod tests {
         assert!(mapped[&base].sent[1].is_none(), "an unacknowledged suffix was published");
         publish_hash_updates(&mut mapped, &suffix);
         assert_eq!(mapped[&base].sent[1].as_ref().unwrap()[2], chunk_hash(&[2; CHUNK]));
+    }
+
+    #[test]
+    fn dirty_upload_hashes_the_bytes_staged_across_scratch_pages() {
+        #[repr(align(64))]
+        struct Aligned([u8; PAGE + 3 * CHUNK]);
+
+        let mut source = Aligned([0; PAGE + 3 * CHUNK]);
+        for (index, chunk) in source.0.chunks_exact_mut(CHUNK).enumerate() {
+            chunk.fill(index as u8);
+        }
+        let at = source.0.as_ptr() as usize;
+        let len = source.0.len();
+        let mut staged = [0xa5; PAGE + 5 * CHUNK];
+        let mut scratch = [0; PAGE];
+        let mut batch = PreparedDirtyBatch::new(0, CHUNK as u64);
+        unsafe { batch.stage(at, staged.as_mut_ptr().add(CHUNK), len, &mut scratch) };
+
+        assert_eq!(&staged[CHUNK..CHUNK + len], &source.0);
+        assert_eq!(&staged[..CHUNK], &[0xa5; CHUNK]);
+        assert_eq!(&staged[CHUNK + len..], &[0xa5; CHUNK]);
+        let mut expected = Vec::new();
+        append_hash_updates(at, &staged[CHUNK..CHUNK + len], &mut expected);
+        assert_eq!(batch.updates, expected);
     }
 
     #[test]
