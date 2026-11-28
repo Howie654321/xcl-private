@@ -34,6 +34,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 
 const MAGIC: &[u8; 8] = b"XCLGFXP\0";
@@ -60,12 +61,26 @@ pub(crate) fn shared_history_path() -> PathBuf {
 struct VariantFamily {
     pixels: HashSet<u64>,
     queued: usize,
+    captured: usize,
 }
 
 #[derive(Default)]
 struct VariantPreload {
     families: HashMap<Vec<u8>, VariantFamily>,
     queued: usize,
+    captured: usize,
+}
+
+const VARIANTS_PER_FAMILY: usize = 128;
+const CAPTURED_VARIANTS: usize = 384;
+
+pub(crate) fn variant_history_path(history: &Path) -> PathBuf {
+    history.with_file_name("graphics-variant-preload.bin")
+}
+
+pub(crate) fn variant_preload_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("XCL_GFX_VARIANT_PRELOAD").as_deref() == Ok("1"))
 }
 
 // A normal graphics entry starts with its tag, shader-set hash and five stage hashes.
@@ -83,13 +98,12 @@ fn pixel_variant(payload: &[u8]) -> Option<(Vec<u8>, u64)> {
     Some(([vertex, &payload[AFTER_PIXEL..]].concat(), pixel))
 }
 
-/// Build only a bounded number of new, exact title-created variants of families this title used.
-/// A speculative build still enters the persisted replay journal only at real demand.
+/// Capture exact title-created variants for the next preparation. A smaller subset can also
+/// build ahead in this run. The first-use history still advances only at actual demand.
 pub(super) fn reserve_variant_preload(payload: &[u8]) -> bool {
-    use std::sync::{Mutex, OnceLock};
     static PRELOAD: OnceLock<Option<Mutex<VariantPreload>>> = OnceLock::new();
     let Some(preload) = PRELOAD.get_or_init(|| {
-        if std::env::var("XCL_GFX_VARIANT_PRELOAD").as_deref() != Ok("1") || crate::state::boot().is_none() {
+        if !variant_preload_enabled() || crate::state::boot().is_none() {
             return None;
         }
         let mut state = VariantPreload::default();
@@ -100,19 +114,42 @@ pub(super) fn reserve_variant_preload(payload: &[u8]) -> bool {
             Ok(())
         });
         state.families.retain(|_, family| family.pixels.len() >= 3);
-        crate::xlog_info!("D3D12.X: graphics variant preload learned {} families from title history", state.families.len());
+        let _ = visit_payloads_with_tail(&variant_history_path(&path()), true, |payload| {
+            if let Some((key, pixel)) = pixel_variant(payload) {
+                if let Some(family) = state.families.get_mut(&key) {
+                    if family.pixels.insert(pixel) {
+                        family.captured += 1;
+                        state.captured += 1;
+                    }
+                }
+            }
+            Ok(())
+        });
+        crate::xlog_info!("D3D12.X: graphics variant preload learned {} families and {} captured variants from title history", state.families.len(), state.captured);
         (!state.families.is_empty()).then(|| Mutex::new(state))
     }) else { return false };
 
     let Some((key, pixel)) = pixel_variant(payload) else { return false };
     let mut preload = preload.lock().unwrap();
-    if preload.queued >= 48 { return false; }
+    if preload.captured >= CAPTURED_VARIANTS { return false; }
+    let can_queue = preload.queued < 48;
     let Some(family) = preload.families.get_mut(&key) else { return false };
-    if family.queued >= 16 || !family.pixels.insert(pixel) { return false; }
-    family.queued += 1;
-    preload.queued += 1;
-    crate::xlog_info!("D3D12.X: graphics variant preload selected pixel key {pixel:016x} (#{})", preload.queued);
-    true
+    if family.captured >= VARIANTS_PER_FAMILY || !family.pixels.insert(pixel) { return false; }
+    family.captured += 1;
+    let queue_now = can_queue && family.queued < 16;
+    if queue_now { family.queued += 1; }
+    preload.captured += 1;
+    let captured = preload.captured;
+    if queue_now {
+        preload.queued += 1;
+        crate::xlog_info!("D3D12.X: graphics variant preload selected pixel key {pixel:016x} (#{})", preload.queued);
+    }
+    drop(preload);
+    note_variant(payload.to_vec());
+    if captured == 1 || captured % 32 == 0 {
+        crate::xlog_info!("D3D12.X: graphics variant preload captured {captured} additional exact recipes for startup");
+    }
+    queue_now
 }
 
 /// `XCL_GFX_RECORDS_MB`: the most the records may take on disk (64 MB: ~300 000 pipelines).
@@ -685,16 +722,26 @@ impl Writer {
 /// A graphics pipeline's first use in this run: its entry (`encode`) goes to the file on a thread
 /// of its own, not the title's.
 pub(crate) fn note(payload: Vec<u8>) {
-    use std::sync::{mpsc, Mutex, OnceLock};
+    static TX: RecordSender = OnceLock::new();
+    enqueue_record(&TX, path, cap_bytes(), "first-use", payload);
+}
+
+fn note_variant(payload: Vec<u8>) {
+    static TX: RecordSender = OnceLock::new();
+    enqueue_record(&TX, || variant_history_path(&path()), 4 << 20, "variant-preload", payload);
+}
+
+type RecordSender = OnceLock<Mutex<mpsc::Sender<Vec<u8>>>>;
+
+fn enqueue_record(tx: &'static RecordSender, path: impl FnOnce() -> PathBuf, cap: u64, reason: &'static str, payload: Vec<u8>) {
     // (a test does not write the user's file)
     if cfg!(test) {
         return;
     }
-    static TX: OnceLock<Mutex<mpsc::Sender<Vec<u8>>>> = OnceLock::new();
-    let tx = TX.get_or_init(|| {
+    let tx = tx.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let path = path();
         let _ = std::thread::Builder::new().name("xcl-gfx-records".into()).spawn(move || {
-            let (path, cap) = (path(), cap_bytes());
             let mut w = match Writer::open(&path, cap) {
                 Ok(w) => w,
                 Err(e) => {
@@ -702,11 +749,11 @@ pub(crate) fn note(payload: Vec<u8>) {
                     return;
                 }
             };
-            crate::xlog_info!("D3D12.X: graphics pipelines are recorded at their first use for the next run's preparation ({} from earlier runs)", w.count());
+            crate::xlog_info!("D3D12.X: recording {reason} graphics pipelines for startup ({} from earlier runs)", w.count());
             for payload in rx.iter() {
                 match w.add(&payload) {
                     Ok(Added::Full) => {
-                        crate::xlog_warn!("D3D12.X: the graphics pipeline records are at their cap of {} MB (XCL_GFX_RECORDS_MB): pipelines first used from here on are not prepared before the next run", cap >> 20);
+                        crate::xlog_warn!("D3D12.X: {reason} graphics records reached their {} MiB limit", cap >> 20);
                         // (the rest are dropped unread)
                         for _ in rx.iter() {}
                         return;

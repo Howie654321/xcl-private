@@ -2913,7 +2913,17 @@ fn in_workers(workers: usize, records: usize, progress: &LaunchPreparation, comm
 fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress: &LaunchPreparation, staged_graphics: Option<&Path>) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let path = progress.graphics_history.clone().unwrap_or_else(gfx_records::path);
-    let local = if path.try_exists().map_err(|e| e.to_string())? { gfx_records::read_history_payloads(&path)? } else { Vec::new() };
+    let legacy = gfx_records::shared_history_path();
+    let mut local = if path.try_exists().map_err(|e| e.to_string())? { gfx_records::read_history_payloads(&path)? } else { Vec::new() };
+    if staged_graphics.is_none() && path != legacy && gfx_records::variant_preload_enabled() {
+        let known: HashSet<_> = local.iter().map(Vec::as_slice).collect();
+        let variants: Vec<_> = gfx_records::read(&gfx_records::variant_history_path(&path))
+            .into_iter().filter(|recipe| !known.contains(recipe.as_slice())).collect();
+        crate::xlog_info!("Shader preparation: {} additional captured graphics variants to replay before the title", variants.len());
+        local.extend(variants);
+        // A variant moving into first-use history must keep its place in the replay.
+        local.sort_unstable();
+    }
     let mut records = Vec::new();
     let mut embedded = std::collections::HashMap::new();
     for payload in local {
@@ -2928,7 +2938,6 @@ fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress:
         }
     }
     let mut local_count = records.len();
-    let legacy = gfx_records::shared_history_path();
     if !inputs.is_empty() && legacy != path {
         let scoped: HashSet<_> = records.iter().map(|(bytes, _)| bytes.as_slice()).collect();
         let candidates: Vec<_> = gfx_records::read(&legacy).into_iter().filter(|bytes| !scoped.contains(bytes.as_slice()))
