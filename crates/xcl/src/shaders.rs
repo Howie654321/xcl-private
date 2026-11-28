@@ -36,7 +36,8 @@ fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::O
             "XCL_PRECOMPILE_PARENT" | "XCL_PREPARATION_PARENT" | "XCL_PREPARATION_MENU" |
             "XCL_PRECOMPILE_SLICE" | "XCL_PRECOMPILE_COMPUTE_RECORDS" |
             "XCL_DXC_THREADS" | "XCL_PIPELINE_THREADS" | "XCL_PREPARE_WORKERS" | "XCL_PIPELINE_LIBRARY_OUT" | "XCL_PREPARE" |
-            "XCL_PREPARE_GRAPHICS" | "XCL_GFX_VARIANT_PRELOAD" | "XCL_PREPARE_ALL_LIVE" | "XCL_PREPARE_WORKER_STALL_SECONDS" | "XCL_RUN_SECONDS" | "XCL_PRESS_AT" |
+            "XCL_PREPARE_GRAPHICS" | "XCL_GFX_VARIANT_PRELOAD" | "XCL_PREPARE_ALL_LIVE" | "XCL_PREPARE_COMPUTE_MIN_KIB" |
+            "XCL_PREPARE_WORKER_STALL_SECONDS" | "XCL_RUN_SECONDS" | "XCL_PRESS_AT" |
             "XCL_PRESS_AFTER_POLL" | "XCL_CONTROLLER_TEST_FILE" | "XCL_ACTIVITY" | "XCL_SKIP_BINK" | "XCL_FRAME_DUMP" |
             "XCL_FRAME_DUMP_FULL" | "XCL_GPU_CULPRIT" | "XCL_DSTORAGE_LATE_PAGE_MS" | "XCL_DISPATCH_TILE_AXIS") {
             continue;
@@ -53,7 +54,7 @@ fn warm_settings_ignore_worker_identity_but_keep_backend_changes() {
     let key = |entries: &[(&str, &str)]| warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())));
     let offline = key(&[("XCL_DIRECT_DXIL", "1")]);
     let worker = key(&[("XCL_PRECOMPILE_PARENT", "812"), ("XCL_PRECOMPILE_COMPUTE_RECORDS", "worker.bin"),
-        ("XCL_DXC_THREADS", "2"), ("xcl_direct_dxil", "1")]);
+        ("XCL_DXC_THREADS", "2"), ("XCL_PREPARE_COMPUTE_MIN_KIB", "56"), ("xcl_direct_dxil", "1")]);
     assert_eq!(offline, worker);
     assert_ne!(offline, key(&[("xcl_direct_dxil", "all")]));
 }
@@ -2664,6 +2665,7 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
     if windows > 1 && recomp::pso::heap_windows() { windows |= recomp::HEAP_WINDOWS; }
     let workers = prepare_workers();
     let history = progress.history_only && corpus.is_none();
+    let extra_compute = history.then(compute_preload_source_floor).flatten();
     let used = history.then(|| {
         let mut used = crate::hle::d3d12x::pso_async::earlier_used_keys();
         let indirect = crate::hle::d3d12x::real::earlier_indirect_split_records();
@@ -2677,8 +2679,11 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
     if let Some(used) = &used {
         crate::xlog_info!("Shader preparation: looking up {} recorded pipeline keys; unrecorded shaders compile as needed", used.len());
     }
+    if let Some(bytes) = extra_compute {
+        crate::xlog_info!("Shader preparation: also warming compute shaders of at least {} KiB in the title's shader inputs", bytes / 1024);
+    }
     for input in &inputs {
-        if used.as_ref().is_some_and(HashSet::is_empty) { break; }
+        if extra_compute.is_none() && used.as_ref().is_some_and(HashSet::is_empty) { break; }
         let coverage = corpus.filter(|c| c.compute_directory().is_some())
             .map(|corpus| ComputeCoverage { corpus, selected: AtomicUsize::new(0) });
         if progress.cancel.load(Ordering::Relaxed) { return Err("Shader preparation cancelled".into()); }
@@ -2713,6 +2718,14 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
         }
         result => result,
     }
+}
+
+/// Optional source-size filter for native compute preparation in `used` launch mode.
+/// Recorded shaders still prepare regardless of size. The selected pack indices travel to
+/// workers through the existing compute work list.
+fn compute_preload_source_floor() -> Option<usize> {
+    std::env::var("XCL_PREPARE_COMPUTE_MIN_KIB").ok()?.trim().parse::<usize>().ok()
+        .filter(|&kib| kib != 0)?.checked_mul(1024)
 }
 
 /// Only records verified byte-for-byte against the discovered corpus may leave their native
@@ -3319,6 +3332,8 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
     } else {
         Default::default()
     };
+    let extra_compute = (only == Some("cs") && startup.is_some_and(|p| p.history_only))
+        .then(compute_preload_source_floor).flatten();
     if let Some(selected) = selected {
         println!("selection: {} record hashes or pipeline keys requested", selected.len());
     }
@@ -3387,10 +3402,13 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                 if let Some(selected) = selected {
                     let keys = selected_keys(&blob, selected);
                     if keys.is_empty() {
-                        record_done();
-                        continue;
+                        if extra_compute.is_none_or(|minimum| blob.len() < minimum) {
+                            record_done();
+                            continue;
+                        }
+                    } else {
+                        matched.lock().unwrap().extend(keys);
                     }
-                    matched.lock().unwrap().extend(keys);
                 }
                 let Some(sh) = xbox::parse(&blob) else {
                     if work.is_some() || startup.is_some() && !matches!(shader::classify(&blob).0, shader::Kind::Dxil | shader::Kind::Dxbc) {
