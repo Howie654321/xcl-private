@@ -39,7 +39,7 @@ fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::O
             "XCL_PREPARE_GRAPHICS" | "XCL_GFX_VARIANT_PRELOAD" | "XCL_PREPARE_ALL_LIVE" | "XCL_PREPARE_COMPUTE_MIN_KIB" |
             "XCL_PREPARE_WORKER_STALL_SECONDS" | "XCL_RUN_SECONDS" | "XCL_PRESS_AT" |
             "XCL_PRESS_AFTER_POLL" | "XCL_CONTROLLER_TEST_FILE" | "XCL_ACTIVITY" | "XCL_SKIP_BINK" | "XCL_FRAME_DUMP" |
-            "XCL_FRAME_DUMP_FULL" | "XCL_GPU_CULPRIT" | "XCL_DSTORAGE_LATE_PAGE_MS" | "XCL_DISPATCH_TILE_AXIS") {
+            "XCL_FRAME_DUMP_FULL" | "XCL_GPU_CULPRIT" | "XCL_GPU_COMPUTE_TIMES" | "XCL_DSTORAGE_LATE_PAGE_MS" | "XCL_DISPATCH_TILE_AXIS") {
             continue;
         }
         settings.push((name, value));
@@ -56,6 +56,7 @@ fn warm_settings_ignore_worker_identity_but_keep_backend_changes() {
     let worker = key(&[("XCL_PRECOMPILE_PARENT", "812"), ("XCL_PRECOMPILE_COMPUTE_RECORDS", "worker.bin"),
         ("XCL_DXC_THREADS", "2"), ("XCL_PREPARE_COMPUTE_MIN_KIB", "56"), ("xcl_direct_dxil", "1")]);
     assert_eq!(offline, worker);
+    assert_eq!(offline, key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_GPU_COMPUTE_TIMES", "4,190")]));
     assert_ne!(offline, key(&[("xcl_direct_dxil", "all")]));
 }
 

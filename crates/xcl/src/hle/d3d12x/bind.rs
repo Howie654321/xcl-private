@@ -745,6 +745,7 @@ unsafe fn execute_indirect_snapshot(
         });
         match chained {
             Ok(true) => {
+                super::compute_times::recorded(this, pso, true, [max, 0, 0]);
                 super::raytrace_probe::recorded(pso, "split ExecuteIndirect");
                 count(DISPATCHES);
                 return;
@@ -796,6 +797,9 @@ unsafe fn execute_indirect_snapshot(
             count(if gfx { DRAWS } else { DISPATCHES });
             fresh_indirect_arguments(this, || {
                 pc(this, sig, max, args, args_off, count_buf, count_off);
+                if compute && dispatches && max != 0 {
+                    super::compute_times::recorded(this, pso, true, [max, 0, 0]);
+                }
                 if compute && max > 0 {
                     super::raytrace_probe::recorded(pso, "ExecuteIndirect");
                 }
@@ -1541,6 +1545,7 @@ pub(super) unsafe fn dispatch_flags(this: *mut c_void, x: u32, y: u32, z: u32, f
     match done {
         Ok(()) => {
             if !groups.contains(&0) {
+                super::compute_times::recorded(this, pso, false, groups);
                 super::raytrace_probe::recorded(pso, "Dispatch");
             }
             count(DISPATCHES);

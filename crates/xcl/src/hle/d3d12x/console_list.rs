@@ -931,6 +931,9 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
                         }
                         super::real::bind_pipeline_exact(list.as_raw(), (*p).pc, real);
                         super::real::dispatch_chain::dispatch(&list, (*p).pc, real, st.allocator, [x, y, z])?;
+                        if x != 0 && y != 0 && z != 0 {
+                            super::compute_times::recorded(list.as_raw(), real, false, [x, y, z]);
+                        }
                         recording_uses_shared_view |= track_shared_view && shared_view_bound;
                         out.dispatches += 1;
                     }

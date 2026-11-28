@@ -1455,13 +1455,40 @@ pub(super) unsafe fn submit_title_chunk<'a>(
         return false;
     }
     let track_gpu_completion = super::real::gpu_timing_on();
-    if !protect_shared_view && !protect_native_generations {
-        let submitted = gate.submit(queue, lists, prepare, execute);
-        if submitted && track_gpu_completion {
-            match super::alloc_pool::try_timing_receipt(queue) {
-                Some(receipt) => super::real::note_gpu_completion_receipt(receipt, lists.len(), queue as usize),
+    // Both gate callbacks borrow this cell. Creating marker lists belongs in preparation;
+    // the execution callback only issues native ExecuteCommandLists calls in the queue turn.
+    let measurement = std::cell::Cell::new(None);
+    let prepare = || {
+        prepare();
+        measurement.set(super::compute_times::prepare_submit(queue, lists));
+    };
+    let execute = || {
+        let mut markers = measurement.take();
+        if let Some(markers) = &mut markers {
+            markers.begin(queue);
+        }
+        execute();
+        if let Some(markers) = &markers {
+            markers.end(queue);
+        }
+        measurement.set(markers);
+    };
+    let publish_timing = |measurement: Option<super::compute_times::Submission>, receipt: Option<super::alloc_pool::SubmissionReceipt>| {
+        if track_gpu_completion {
+            match &receipt {
+                Some(receipt) => super::real::note_gpu_completion_receipt(receipt.clone(), lists.len(), queue as usize),
                 None => super::real::note_gpu_completion_receipt_failure(),
             }
+        }
+        if let Some(measurement) = measurement {
+            measurement.complete(queue, receipt);
+        }
+    };
+    if !protect_shared_view && !protect_native_generations {
+        let submitted = gate.submit(queue, lists, prepare, execute);
+        let measurement = measurement.into_inner();
+        if submitted && (track_gpu_completion || measurement.is_some()) {
+            publish_timing(measurement, super::alloc_pool::try_timing_receipt(queue));
         }
         return submitted;
     }
@@ -1477,13 +1504,14 @@ pub(super) unsafe fn submit_title_chunk<'a>(
         },
         execute,
     );
-    if track_gpu_completion {
+    let measurement = measurement.into_inner();
+    if track_gpu_completion || measurement.is_some() {
         match &submitted {
             super::alloc_pool::ReceiptedSubmission::Executed(receipt) => {
-                super::real::note_gpu_completion_receipt(receipt.clone(), lists.len(), queue as usize);
+                publish_timing(measurement, Some(receipt.clone()));
             }
             super::alloc_pool::ReceiptedSubmission::ExecutedUntracked => {
-                super::real::note_gpu_completion_receipt_failure();
+                publish_timing(measurement, None);
             }
             super::alloc_pool::ReceiptedSubmission::NotExecuted => {}
         }
@@ -1674,6 +1702,7 @@ pub(super) unsafe fn on_create_with_backing(list: *mut c_void, alloc: usize, bac
     }
     let key = list as usize;
     // (of a list that was here before and whose release was not seen: the GPU may still use it)
+    super::compute_times::new_recording(key);
     release_copy_scratch(key);
     super::real::dispatch_chain::list_reset(key);
     let old = {
@@ -1709,6 +1738,7 @@ pub(super) unsafe fn on_create_with_backing(list: *mut c_void, alloc: usize, bac
 /// Clean up all tracked state when a command list is released for good.
 pub(super) fn on_release(list: usize) {
     trace_list(list, ListEvent::Released);
+    super::compute_times::new_recording(list);
     super::alloc_pool::forget_list(list);
     release_copy_scratch(list);
     super::real::dispatch_chain::list_reset(list);
@@ -3437,7 +3467,8 @@ unsafe fn copy_scratch(list: *mut c_void, n: u64) -> Option<(usize, u64)> {
     COPY_SCRATCH.lock().unwrap().acquire(list, bytes)
 }
 
-fn reset_copy_scratch(list: *mut c_void) {
+fn reset_recording_resources(list: *mut c_void) {
+    super::compute_times::new_recording(list as usize);
     real::dispatch_chain::list_reset(list as usize);
     if let Some(scratch) = COPY_SCRATCH.lock().unwrap().active.get_mut(&(list as usize)) {
         scratch.recorded = false;
@@ -3898,7 +3929,7 @@ pub(super) unsafe fn record_deferred(wrapper: *mut c_void) {
             super::bind::dispatch_dropped();
             continue;
         }
-        reset_copy_scratch(seg);
+        reset_recording_resources(seg);
         if !heaps.is_empty() {
             pc::<unsafe extern "system" fn(*mut c_void, u32, *const usize)>(seg, 28)(seg, heaps.len() as u32, heaps.as_ptr());
         }
@@ -3930,6 +3961,7 @@ pub(super) unsafe fn record_deferred(wrapper: *mut c_void) {
             super::title_list::drop_segment(wrapper, seg);
             continue;
         }
+        super::compute_times::isolated(seg as usize);
         last = Some(seg);
     }
 }
@@ -4232,7 +4264,7 @@ unsafe fn reset_reserved_segment(list: *mut c_void, alloc: usize, ty: D3D12_COMM
     });
     real::preserve_vtable(list, ext);
     if hr >= 0 {
-        reset_copy_scratch(list);
+        reset_recording_resources(list);
         true
     } else {
         false
@@ -4452,7 +4484,7 @@ pub(super) unsafe fn before_close(list: *mut c_void) {
 
 /// Clear active predication state when `ID3D12GraphicsCommandList::Reset` resets a recording.
 pub(super) fn on_pc_reset(list: *mut c_void) {
-    reset_copy_scratch(list);
+    reset_recording_resources(list);
     if list.is_null() {
         return;
     }
@@ -4818,7 +4850,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     }
     record_native_generation(target as usize, init_generation);
     trace_list(target as usize, ListEvent::Reset);
-    reset_copy_scratch(target);
+    reset_recording_resources(target);
     let bindings = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(target as usize))).map(|s| s.bindings.clone());
     if let Some(b) = bindings {
         restore_bindings(target, &b, ty);
@@ -5525,7 +5557,7 @@ pub(super) unsafe fn reset_pc(this: *mut c_void, alloc: usize, pso: usize) -> i3
     }
     trace_list(this as usize, ListEvent::Reset);
 
-    reset_copy_scratch(this);
+    reset_recording_resources(this);
     reset_own_alloc(this);
     let (is_bundle, old_generations) = {
         let mut g = LISTS.lock().unwrap();

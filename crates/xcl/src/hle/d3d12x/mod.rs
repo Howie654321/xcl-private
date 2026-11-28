@@ -13,6 +13,7 @@ mod alloc_pool;
 pub use alloc_pool::AllocatorSubmitStats;
 mod build_queue;
 pub mod bind;
+mod compute_times;
 pub mod console_heap;
 pub mod console_list;
 pub mod device_x;
