@@ -1589,7 +1589,23 @@ fn view_shape_desc(
     mips: u32,
 ) -> Option<(u32, crate::gpu::desc::ImageType, u32, u32, u32, u32, u32, u32)> {
     use crate::gpu::desc::ImageType as T;
-    let f = if format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN { r.Format } else { format };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R8_UINT, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_X24_TYPELESS_G8_UINT, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+    };
+    let f = if format == DXGI_FORMAT_UNKNOWN { r.Format } else { format };
+    // The translated image load chooses its typed access from this descriptor. The
+    // Windows stencil SRVs carry an unsigned 8-bit plane even though their DXGI formats
+    // have no direct GFX10 match. Leave the native SRV and its plane selection intact.
+    let f = if matches!(f, DXGI_FORMAT_X24_TYPELESS_G8_UINT | DXGI_FORMAT_X32_TYPELESS_G8X24_UINT) {
+        static STENCIL_VIEWS: AtomicU64 = AtomicU64::new(0);
+        let count = STENCIL_VIEWS.fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_power_of_two() {
+            crate::xlog_info!("D3D12.X: {count} stencil SRVs described as 8_UINT (latest format {})", f.0);
+        }
+        DXGI_FORMAT_R8_UINT
+    } else {
+        f
+    };
     let fmt = crate::gpu::desc::gfx10_format(f).unwrap_or(0);
     let (w, h, d) = (r.Width as u32, r.Height, r.DepthOrArraySize as u32);
     let ty = view_dim_to_image_type(dim)?;
@@ -9076,6 +9092,23 @@ mod pso_blend_and_tsharp_tests {
         };
         let img_arr = crate::gpu::desc::image(&srv_tsharp_from_desc(11, &msaa_arr, Some(&msaa_arr_srv)).unwrap()).unwrap();
         assert_eq!((img_arr.ty, img_arr.depth, img_arr.base_level, img_arr.last_level), (crate::gpu::desc::ImageType::D2MsaaArray, 4, 0, 2));
+    }
+
+    #[test]
+    fn texture_descriptor_uses_integer_loads_for_both_stencil_views() {
+        let rd = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1,
+            ..Default::default()
+        };
+        let class = |view| {
+            let (format, ..) = view_shape_desc(&rd, view, D3D12_SRV_DIMENSION_TEXTURE2D.0, 1, 0, 1).unwrap();
+            (crate::gpu::recomp::emit::buf_format_info(format as usize) >> 3) & 7
+        };
+        assert_eq!(class(DXGI_FORMAT_X24_TYPELESS_G8_UINT), 4);
+        assert_eq!(class(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT), 4);
+        assert_ne!(class(DXGI_FORMAT_R24_UNORM_X8_TYPELESS), 4);
+        assert_ne!(class(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS), 4);
     }
 }
 
