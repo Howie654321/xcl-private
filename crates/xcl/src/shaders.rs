@@ -2809,7 +2809,7 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
         let only = history.then_some("cs");
         // a pack: its stages here, its compute pipelines in worker processes (the driver builds
         // about two pipelines at a time for one process, whatever the processors)
-        let result = if workers > 1 && matches!(input, Input::Pack { .. }) {
+        let result = if (workers > 1 || history) && matches!(input, Input::Pack { .. }) {
             let indices = Mutex::new(Vec::new());
             precompile(input, usize::MAX, windows, None, only, false, used.as_ref(), None, None,
                 std::time::Instant::now(), Some(progress), coverage.as_ref(), Some(ComputeRecords::Collect(&indices)))
@@ -2817,7 +2817,7 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
                     if progress.cancel.load(Ordering::Relaxed) { return Err("Shader preparation cancelled".into()); }
                     let mut indices = indices.into_inner().unwrap();
                     indices.sort_unstable();
-                    pipelines_in_workers(&pack, windows, workers, &indices, progress)
+                    pipelines_in_workers(&pack, windows, workers, &indices, progress, history)
                 })
         } else {
             precompile(input, usize::MAX, windows, None, only, true, used.as_ref(), None, None,
@@ -2830,7 +2830,7 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
     }
     if progress.cancel.load(Ordering::Relaxed) { return Err("Shader preparation cancelled".into()); }
     if std::env::var("XCL_PREPARE_GRAPHICS").is_ok_and(|v| v.trim() == "0") { return Ok(()); }
-    match graphics_in_workers(&inputs, windows, workers, progress, corpus.and_then(|c| c.graphics_path())) {
+    match graphics_in_workers(&inputs, windows, workers, progress, corpus.and_then(|c| c.graphics_path()), history) {
         Err(error) if history && !progress.cancel.load(Ordering::Relaxed) => {
             crate::xlog_warn!("Shader preparation: recorded graphics pipelines will finish on demand: {error}");
             Ok(())
@@ -2932,7 +2932,7 @@ fn progress_count(line: &str) -> Option<usize> {
 }
 
 /// Workers visit only the compute records the parent identified while translating the pack.
-fn pipelines_in_workers(pack: &Path, windows: u32, workers: usize, indices: &[usize], progress: &LaunchPreparation) -> Result<(), String> {
+fn pipelines_in_workers(pack: &Path, windows: u32, workers: usize, indices: &[usize], progress: &LaunchPreparation, history: bool) -> Result<(), String> {
     use std::io::Write;
     if indices.is_empty() { return Ok(()); }
     let workers = workers.min(indices.len());
@@ -2946,7 +2946,7 @@ fn pipelines_in_workers(pack: &Path, windows: u32, workers: usize, indices: &[us
     drop(file);
     let t0 = std::time::Instant::now();
     crate::xlog_info!("Shader preparation: {} compute records in {workers} worker processes", indices.len());
-    let summaries = in_workers(workers, indices.len(), progress, |i| {
+    let summaries = in_workers(workers, indices.len(), progress, history, |i| {
         let mut c = pipeline_worker_command(&me, pack, windows, &format!("{i}/{workers}"), progress.series_s());
         c.env(COMPUTE_RECORDS, &list.0);
         if std::env::var_os("XCL_ADAPTER").is_none() && !progress.adapter.is_empty() { c.env("XCL_ADAPTER", &progress.adapter); }
@@ -2983,12 +2983,13 @@ fn worker_command(me: &Path) -> std::process::Command {
 }
 
 /// Switch the preparation window to worker progress while the subprocesses are active.
-fn in_workers(workers: usize, records: usize, progress: &LaunchPreparation, command: impl FnMut(usize) -> std::process::Command) -> Result<Vec<String>, String> {
+fn in_workers(workers: usize, records: usize, progress: &LaunchPreparation, history: bool, command: impl FnMut(usize) -> std::process::Command) -> Result<Vec<String>, String> {
     let (done_before, total_before) = (progress.done.load(Ordering::Relaxed), progress.total.load(Ordering::Relaxed));
     progress.done.store(0, Ordering::Relaxed);
     progress.total.store(records, Ordering::Relaxed);
     progress.workers.store(workers, Ordering::Relaxed);
-    let result = workers::run(workers, records, progress, workers::stall_timeout(), command);
+    let budget = history.then(workers::history_budget).flatten();
+    let result = workers::run(workers, records, progress, workers::stall_timeout(), budget, command);
     progress.workers.store(0, Ordering::Relaxed);
     progress.total.store(total_before, Ordering::Relaxed);
     progress.done.store(done_before, Ordering::Relaxed);
@@ -3080,7 +3081,7 @@ fn prepare_history_graphics(
     Ok(())
 }
 
-fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress: &LaunchPreparation, staged_graphics: Option<&Path>) -> Result<(), String> {
+fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress: &LaunchPreparation, staged_graphics: Option<&Path>, history: bool) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let path = progress.graphics_history.clone().unwrap_or_else(gfx_records::path);
     let legacy = progress.shared_history("used-graphics-pipelines", "bin");
@@ -3160,7 +3161,7 @@ fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress:
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     crate::xlog_info!("Shader preparation: the {} graphics pipelines earlier runs used, in {workers} worker processes", buildable.len());
     progress.graphics.store(true, Ordering::Relaxed);
-    let result = in_workers(workers, buildable.len(), progress, |i| {
+    let result = in_workers(workers, buildable.len(), progress, history, |i| {
         let mut c = worker_command(&me);
         c.arg("shaders").arg(&jobs[i].0).args(["--graphics-records", "--windows"]).arg((windows & !recomp::HEAP_WINDOWS).to_string());
         c.env("XCL_DEVICE_TYPE", if progress.series_s() { "lockhart" } else { "anaconda" });

@@ -285,6 +285,9 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   related exact graphics recipes. On adapters that support native pipeline libraries, large
   whole compute PSOs are retained for later launches. `XCL_HISTORY_COMPUTE_LIBRARY=0` disables
   that library and leaves shader preparation and individual driver blobs available.
+  Each optional native pipeline worker pass in `used` mode has a 45-second budget.
+  Set `XCL_PREPARE_USED_NATIVE_SECONDS=0` to allow the worker passes to run to completion.
+  Full or staged-corpus preparation retains its completion requirements.
   Under Series S (`lockhart`) the usage manifests and graphics history use `-lockhart` file names.
   `XCL_PREPARE_HISTORY_PRESENT=N` instead prepares at most 500 compute and exact graphics/mesh
   pipelines used through present `N` in the previous `XCL_PSO_MANIFEST=1` recording. Graphics

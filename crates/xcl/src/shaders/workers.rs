@@ -15,6 +15,13 @@ pub(super) fn stall_timeout() -> Duration {
     Duration::from_secs(seconds.unwrap_or(DEFAULT_STALL_SECONDS))
 }
 
+pub(super) fn history_budget() -> Option<Duration> {
+    let seconds = std::env::var("XCL_PREPARE_USED_NATIVE_SECONDS").ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(45);
+    (seconds != 0).then(|| Duration::from_secs(seconds))
+}
+
 #[derive(Default)]
 struct Output {
     completed: AtomicUsize,
@@ -58,8 +65,9 @@ fn read_output(stderr: impl std::io::Read, output: &Output) {
 
 fn supervise(
     running: &mut [Worker], outputs: &[Output],
-    records: usize, progress: &LaunchPreparation, timeout: Duration,
+    records: usize, progress: &LaunchPreparation, timeout: Duration, budget: Option<Duration>,
 ) -> Result<(), (Option<usize>, String)> {
+    let started = Instant::now();
     loop {
         if progress.cancel.load(Relaxed) {
             return Err((None, "Shader preparation cancelled".into()));
@@ -102,12 +110,15 @@ fn supervise(
         if !any_running {
             return Ok(());
         }
+        if let Some(budget) = budget.filter(|budget| started.elapsed() >= *budget) {
+            return Err((None, format!("Optional native preparation reached its {:.0} s budget after {completed} of {records} records", budget.as_secs_f64())));
+        }
         std::thread::sleep(POLL_INTERVAL);
     }
 }
 
 pub(super) fn run(
-    workers: usize, records: usize, progress: &LaunchPreparation, timeout: Duration,
+    workers: usize, records: usize, progress: &LaunchPreparation, timeout: Duration, budget: Option<Duration>,
     mut command: impl FnMut(usize) -> Command,
 ) -> Result<Vec<String>, String> {
     let mut running: Vec<Worker> = Vec::with_capacity(workers);
@@ -136,7 +147,7 @@ pub(super) fn run(
                 scope.spawn(move || read_output(stderr, output));
             }
         }
-        let result = supervise(&mut running, &outputs, records, progress, timeout);
+        let result = supervise(&mut running, &outputs, records, progress, timeout, budget);
         if result.is_err() {
             running.iter_mut().for_each(Worker::stop);
         }
@@ -198,7 +209,7 @@ mod tests {
     #[test]
     fn worker_failure_stops_the_other_worker_and_includes_its_diagnostic() {
         let start = Instant::now();
-        let error = run(2, 2, &LaunchPreparation::default(), Duration::from_secs(30), |i| {
+        let error = run(2, 2, &LaunchPreparation::default(), Duration::from_secs(30), None, |i| {
             command(if i == 0 { "quiet" } else { "failed" })
         }).unwrap_err();
         assert!(error.contains("worker 1 exited"), "{error}");
@@ -209,11 +220,21 @@ mod tests {
     #[test]
     fn quiet_worker_is_stopped_after_the_progress_deadline() {
         let start = Instant::now();
-        let error = run(1, 2, &LaunchPreparation::default(), Duration::from_secs(1), |_| {
+        let error = run(1, 2, &LaunchPreparation::default(), Duration::from_secs(1), None, |_| {
             command("quiet")
         }).unwrap_err();
         assert!(error.contains("worker 0 made no progress"), "{error}");
         assert!(start.elapsed() < Duration::from_secs(10), "waited for the quiet worker");
+    }
+
+    #[test]
+    fn history_budget_returns_with_the_last_completed_count() {
+        let progress = LaunchPreparation::default();
+        let error = run(1, 2, &progress, Duration::from_secs(30), Some(Duration::from_secs(2)), |_| {
+            command("quiet")
+        }).unwrap_err();
+        assert!(error.contains("after 1 of 2 records"), "{error}");
+        assert_eq!(progress.done.load(Relaxed), 1);
     }
 
     #[test]
@@ -222,7 +243,7 @@ mod tests {
         read_output(&b"  2/2 (0 s)\n  1/2 (0 s)\n"[..], &output);
         assert_eq!(output.completed.load(Relaxed), 2);
         let progress = LaunchPreparation::default();
-        let summaries = run(1, 2, &progress, Duration::from_secs(5), |_| command("complete")).unwrap();
+        let summaries = run(1, 2, &progress, Duration::from_secs(5), None, |_| command("complete")).unwrap();
         assert_eq!(summaries.len(), 1);
         assert_eq!(progress.done.load(Relaxed), 2);
     }
