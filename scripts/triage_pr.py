@@ -641,7 +641,7 @@ def call_anthropic_triage(
     )
     payload = {
         "model": model,
-        "max_tokens": 1024,
+        "max_tokens": 2048,
         "system": LLM_SYSTEM_PROMPT,
         "messages": [{"role": "user", "content": user_msg}],
     }
@@ -832,7 +832,7 @@ def cmd_build_feed(
         if cached and cached.get("model") == model:
             llm_res = cached
             new_cache[cache_key] = cached
-        elif api_key and llm_calls < max_llm_calls and consecutive_llm_errors < 2:
+        elif api_key and llm_calls < max_llm_calls and consecutive_llm_errors < 4:
             diff_text = gh.rest_diff(f"repos/{repo}/pulls/{num}")
             parsed = call_anthropic_triage(
                 api_key=api_key,
