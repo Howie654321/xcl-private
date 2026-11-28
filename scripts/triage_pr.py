@@ -526,7 +526,7 @@ def fetch_details_batch(gh: GitHubClient, owner: str, name: str, numbers: list[i
         for n in chunk:
             parts.append(
                 f"pr_{n}: pullRequest(number: {n}) {{ "
-                f"body files(first: 60) {{ nodes {{ path }} }} "
+                f"mergeable body files(first: 60) {{ nodes {{ path }} }} "
                 f"comments(last: 30) {{ nodes {{ author {{ login }} body }} }} }}"
             )
         query = f'query {{ repository(owner: "{owner}", name: "{name}") {{ ' + " ".join(parts) + " } }"
@@ -562,7 +562,9 @@ def cmd_build_feed(gh: GitHubClient, repo: str, out_path: str, max_pages: int, s
         labels = {l["name"] for l in pr["labels"]["nodes"]}
         if "duplicate" in labels or "off-goal" in labels:
             continue
-        if pr["mergeable"] != "MERGEABLE":
+        # Right after a push to main, GitHub transiently returns mergeable="UNKNOWN"
+        # while recomputing; only drop confirmed CONFLICTING here and re-check in Stage B.
+        if pr["mergeable"] == "CONFLICTING":
             continue
         commits = pr["commits"]["nodes"]
         contexts = []
@@ -592,7 +594,7 @@ def cmd_build_feed(gh: GitHubClient, repo: str, out_path: str, max_pages: int, s
     for pr in candidates:
         num = pr["number"]
         det = details.get(num)
-        if not det:
+        if not det or det.get("mergeable") == "CONFLICTING":
             continue
         files = [f["path"] for f in (det.get("files") or {}).get("nodes", [])]
         comments = [
