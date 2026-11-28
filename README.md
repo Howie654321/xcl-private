@@ -273,6 +273,16 @@ xcl rpf D:\data\shaders.rpf --extract NAME --out folder
   With presentation disabled, preparation runs without a window. A staged corpus still gates
   launch when the null renderer is selected. For an unstaged title set `XCL_PREPARE=0`
   to skip startup preparation, or `XCL_PREPARE_GRAPHICS=0` to skip optional graphics history.
+  Pipeline workers share a read-only mapping of the shader pack. A worker that exits with an
+  error or stops reporting completed records ends the preparation pass and reports the problem.
+  Compute workers visit only compute records identified by the first pass, and log driver
+  compiles, cache hits, and write failures. A reusable whole compute pipeline lets ordinary
+  startup leave its alternate dispatch chain for runtime. A staged corpus still builds all
+  variants. Warm packs reuse verified standalone vertex and pixel translations and raw stages.
+  The progress deadline defaults to 900 seconds per worker and can be set in seconds with
+  `XCL_PREPARE_WORKER_STALL_SECONDS`.
+  Compute shader cache entries follow the current direct DXIL routing policy and translator.
+  A policy change rechecks previously translated compute shaders and can reuse DXC's HLSL cache.
   Native recipes validated on this adapter and driver reuse their verified blobs across
   rebuilds. Compute verification also survives changes to the preparation worker count.
   Changes to translation, pipeline layout, settings or cache files trigger validation.
