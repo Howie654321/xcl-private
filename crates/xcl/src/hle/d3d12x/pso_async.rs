@@ -9602,7 +9602,7 @@ mod used_tests {
             let key = 0x5EED_A200u64 + k as u64;
             used::earlier_run_used(key);
             let (tx, g) = (p_tx.clone(), p_gate.clone());
-            submit_lazy(standin, false, Box::new(move || {
+            submit_lazy(standin, true, Box::new(move || {
                 let _ = tx.send(());
                 let mut open = g.0.lock().unwrap();
                 while !*open {
@@ -9620,7 +9620,7 @@ mod used_tests {
         used::earlier_run_used(key_p);
         let (ran_p, dropped_p) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (ran_job, flag_p) = (ran_p.clone(), DropFlag(dropped_p.clone()));
-        submit_lazy(target_p, false, Box::new(move || {
+        submit_lazy(target_p, true, Box::new(move || {
             let _keep = &flag_p;
             ran_job.store(true, Ordering::Release);
             0xA2FF
