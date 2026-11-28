@@ -122,7 +122,15 @@ impl Lw {
             };
             let ai = self.c(at);
             let p = self.s.gs_ptr(g, ai);
+            let index = self.s.flattened_thread_id_in_group();
+            let first_thread = self.cmpc(Pred::Eq, index, 0);
+            let init = self.block(Some(1));
+            let ready = self.block(Some(2));
+            self.cond_br(first_thread, init, ready);
+            self.s.m.set_block(init);
             self.s.m.store(p, zero, 4);
+            self.br(ready);
+            self.s.m.set_block(ready);
             self.s.barrier(barrier::GROUP_SYNC);
             let hw = self.s.wave_lane_index();
             let t = self.s.m.i1c(true);

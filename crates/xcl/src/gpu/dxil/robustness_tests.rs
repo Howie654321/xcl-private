@@ -15,6 +15,67 @@ fn prog(list: &[(&str, &str, &[(&str, u64)], Option<u32>)]) -> Vec<u8> {
     v
 }
 
+#[test]
+fn compute_scratch_allocates_before_the_dispatch_limit_branch() {
+    use crate::gpu::recomp::runner;
+
+    let code = prog(&[
+        ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 8), ("SRC0", 130), ("VSRC1", 0)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 9), ("SRC0", 128)], None),
+        ("SCRATCH_STORE_DWORD", "ENC_FLAT_SCRATCH", &[("ADDR", 8), ("DATA", 0), ("SADDR", 127)], None),
+        ("SCRATCH_LOAD_DWORD", "ENC_FLAT_SCRATCH", &[("VDST", 3), ("ADDR", 8), ("SADDR", 127)], None),
+        ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 8), ("DATA", 3), ("SADDR", 125)], None),
+    ]);
+    let cs = CsInterface { threads: [32, 1, 1], tid_components: 1, ..Default::default() };
+    let options = KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+    let shader = kernel::translate_compute(&code, options, &cs).expect("direct compute with scratch");
+    if !crate::gpu::recomp::lower::tests::gpu_waves() {
+        runner::skip_test("no GPU with 32-lane waves");
+        return;
+    }
+    let initial = [u32::MAX; 32];
+    for limit in [0, 17] {
+        let mut io = [0; 128];
+        io[crate::gpu::recomp::IO_THREAD_LIMIT[0]] = limit;
+        let result = runner::dispatch(&shader.dxil, [1, 1, 1], &io, &initial).unwrap();
+        let mut expected = initial;
+        let active = if limit == 0 { initial.len() } else { limit as usize };
+        for (lane, word) in expected[..active].iter_mut().enumerate() {
+            *word = lane as u32;
+        }
+        assert_eq!(&result[..initial.len()], &expected, "DispatchX thread limit {limit}");
+    }
+}
+
+#[test]
+fn direct_compute_multidimensional_threads_match_console_order() {
+    use crate::gpu::recomp::lower::tests::{encode_line, gpu_waves, ids_cs, ids_program, run_compute_waves, ID_SHAPES};
+    use crate::gpu::recomp::runner;
+
+    if !gpu_waves() {
+        runner::skip_test("no GPU with 32-lane waves");
+        return;
+    }
+    let native_wave64 = runner::wave64_supported() == Ok(true);
+    for (wave64, split) in [(false, false), (true, true), (true, false)] {
+        if wave64 && !split && !native_wave64 {
+            runner::skip_test("no native wave64");
+            continue;
+        }
+        for threads in ID_SHAPES {
+            let lines = ids_program(threads, wave64);
+            let code: Vec<u8> = lines.iter().flat_map(encode_line).collect();
+            let cs = ids_cs(threads);
+            let options = KernelOptions { wave64, split, mem_windows: 1, sampler_base: 0 };
+            let shader = kernel::translate_compute(&code, options, &cs).unwrap();
+            let mem = [0u32; 256];
+            let gpu = runner::dispatch(&shader.dxil, [2, 1, 1], &[100, 0], &mem).unwrap();
+            let cpu = run_compute_waves(&lines, &cs, wave64, 2, &[100, 0], &mem);
+            assert_eq!(&gpu[..128], &cpu[..128], "{threads:?}, wave64={wave64}, split={split}");
+        }
+    }
+}
+
 fn el(name: &str, index: u32, sv: u32, ct: u32, reg: u32, mask: u8) -> S {
     S { name: name.into(), index, system_value: sv, component_type: ct, register: reg, mask, rw_mask: mask, stream: 0 }
 }

@@ -246,7 +246,8 @@ next to `xcl.exe`, directly next to `xcl.exe`, in `%LOCALAPPDATA%\XCL\D3D12\`, o
   missing-lane reads can still differ. With `XCL_DIRECT_DXIL=1` and `XCL_PER_LANE=1`, compute groups
   made up of complete native waves can use the per-lane form for branches on whole-wave masks;
   split-wave64 programs that access LDS stay on the HLSL path to preserve instruction order
-  between their two hardware wave32 halves.
+  between their two hardware wave32 halves. Direct DXIL compute supports 2-D and 3-D thread groups,
+  with the same console thread numbering as the HLSL path.
   Test results on other GPUs: [#42](https://github.com/ivall/xcl/issues/42).
 
 ```powershell
