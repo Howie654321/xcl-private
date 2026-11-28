@@ -47,19 +47,9 @@ jobs:
         with:
           sparse-checkout: scripts/triage_pr.py
 
-      - name: Build queue.json
+      - name: Fetch existing testing-feed branch (for LLM cache & diffing)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          SYNC_LABELS: ${{ github.event.inputs.sync_labels == 'true' }}
-        run: |
-          extra=()
-          if [ "$SYNC_LABELS" = "true" ]; then
-            extra=(--sync-labels)
-          fi
-          python3 scripts/triage_pr.py build-feed --repo "$REPO" --out /tmp/queue.json "${extra[@]}"
-
-      - name: Publish queue.json to orphan testing-feed branch
         run: |
           set -euo pipefail
           work=/tmp/feed-branch
@@ -70,7 +60,6 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-
           if git ls-remote --exit-code --heads origin testing-feed >/dev/null 2>&1; then
             git fetch -q --depth=1 origin testing-feed
             git checkout -q -B testing-feed FETCH_HEAD
@@ -78,27 +67,61 @@ jobs:
             git checkout -q --orphan testing-feed
           fi
 
-          # Compare ignoring generated_at so we only push when queue content actually changed.
+      - name: Build queue.json (with optional cached Claude Haiku 5.5 triage)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_MODEL: claude-haiku-5-5
+          MAX_LLM_CALLS_PER_RUN: "20"
+          REPO: ${{ github.repository }}
+          SYNC_LABELS: ${{ github.event.inputs.sync_labels == 'true' }}
+        run: |
+          extra=()
+          if [ "$SYNC_LABELS" = "true" ]; then
+            extra=(--sync-labels)
+          fi
+          python3 scripts/triage_pr.py build-feed \
+            --repo "$REPO" \
+            --out /tmp/queue.json \
+            --llm-cache /tmp/feed-branch/llm-cache.json \
+            --llm-cache-out /tmp/llm-cache.json \
+            "${extra[@]}"
+
+      - name: Publish queue.json to orphan testing-feed branch
+        run: |
+          set -euo pipefail
+          cd /tmp/feed-branch
+
+          # Compare ignoring generated_at and per-run call count so we only push on real changes.
           changed=true
           if [ -f queue.json ]; then
             if python3 -c '
           import json, sys
-          a = json.load(open("queue.json"))
-          b = json.load(open("/tmp/queue.json"))
-          a.pop("generated_at", None)
-          b.pop("generated_at", None)
-          sys.exit(0 if a == b else 1)
+          def norm(p):
+              d = json.load(open(p))
+              d.pop("generated_at", None)
+              if isinstance(d.get("counts"), dict):
+                  d["counts"].pop("llm_calls_this_run", None)
+              return d
+          q_same = norm("queue.json") == norm("/tmp/queue.json")
+          c_same = True
+          try:
+              c_same = json.load(open("llm-cache.json")) == json.load(open("/tmp/llm-cache.json"))
+          except Exception:
+              c_same = False
+          sys.exit(0 if (q_same and c_same) else 1)
           '; then
               changed=false
             fi
           fi
 
           if [ "$changed" = "false" ]; then
-            echo "queue.json unchanged; skipping push."
+            echo "queue.json and llm-cache.json unchanged; skipping push."
             exit 0
           fi
 
           cp /tmp/queue.json queue.json
+          cp /tmp/llm-cache.json llm-cache.json
           cat > README.md <<'EOF'
           # XCL Live Testing Queue (`testing-feed`)
 
@@ -109,10 +132,11 @@ jobs:
 
           - `items`: open, non-draft, mergeable, CI-green, PR-check-green PRs on `main` still needing testing/merge-checks.
           - `ready_to_merge`: gate-passing PRs with 2+ independent `safe to merge` checks on their current head.
+          - `llm-cache.json`: per-commit (`<pr>:<head_sha>`) cache when optional `ANTHROPIC_API_KEY` triage is enabled.
           - PRs disappear from `items` automatically when merged, closed, conflicted, draft, or ready to merge.
           EOF
 
-          git add queue.json README.md
+          git add queue.json llm-cache.json README.md
           git commit -q -m "Update testing-feed queue.json"
           git push -q origin testing-feed
         env:

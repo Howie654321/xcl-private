@@ -131,5 +131,32 @@ class TestMergeCheckParsing(unittest.TestCase):
         self.assertNotIn("needs:nvidia-test", labels)
 
 
+class TestLlmTriageValidation(unittest.TestCase):
+    def test_parses_fenced_json_and_normalizes(self):
+        raw = """```json
+        {
+          "gpu_targets": ["AMD", "invalid", "nvidia"],
+          "test_tier": 9,
+          "testing_hint": "  Verify sparse tile bounds   and smoke run.  ",
+          "red_flags": ["Touches sparse allocator without edge test", "a", "b", "c"]
+        }
+        ```"""
+        out = tp.validate_llm_triage(raw)
+        self.assertIsNotNone(out)
+        self.assertEqual(out["gpu_targets"], ["nvidia", "amd"])
+        self.assertEqual(out["test_tier"], 3)
+        self.assertEqual(out["testing_hint"], "Verify sparse tile bounds and smoke run.")
+        self.assertEqual(len(out["red_flags"]), 3)
+
+    def test_rejects_malformed_or_boolean_tier(self):
+        self.assertIsNone(tp.validate_llm_triage("not json at all"))
+        self.assertIsNone(
+            tp.validate_llm_triage('{"gpu_targets": [], "test_tier": true, "testing_hint": "ok"}')
+        )
+        self.assertIsNone(
+            tp.validate_llm_triage('{"gpu_targets": [], "test_tier": 1, "testing_hint": ""}')
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
