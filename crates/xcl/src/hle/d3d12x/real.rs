@@ -1684,6 +1684,23 @@ fn resource_dim_to_view(r: &D3D12_RESOURCE_DESC) -> i32 {
 
 static NON_UMA_BUFFER_VIEWS: AtomicU64 = AtomicU64::new(0);
 
+/// Size of a raw D3D12 view in 32-bit elements. An empty range needs a null descriptor.
+/// This addresses the same driver-facing bounds issue as VIctory NVIDIA's aec85ef.
+fn raw_view_elements(bytes: u64, first: u64, requested: u32) -> Option<u32> {
+    let count = (bytes / 4).saturating_sub(first).min(u64::from(requested)) as u32;
+    (count != 0).then_some(count)
+}
+
+#[cfg(test)]
+#[test]
+fn raw_view_elements_keep_only_whole_dwords_inside_the_buffer() {
+    assert_eq!(raw_view_elements(65, 4, 8), Some(8));
+    assert_eq!(raw_view_elements(65, 14, u32::MAX), Some(2));
+    assert_eq!(raw_view_elements(65, 16, 1), None);
+    assert_eq!(raw_view_elements(65, u64::MAX, 1), None);
+    assert_eq!(raw_view_elements(65, 0, 0), None);
+}
+
 /// V# of a buffer view (raw: 4-byte elements, num_records in bytes; structured / typed:
 /// stride = element size, num_records in elements); empty when the buffer is not in UMA.
 fn buffer_view(res: usize, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, first: u64, n: u32, stride: u32, raw: bool) -> [u32; 4] {
@@ -1700,8 +1717,9 @@ fn buffer_view(res: usize, format: windows::Win32::Graphics::Dxgi::Common::DXGI_
         let e = crate::gpu::desc::format_bytes(fmt);
         (e, e)
     };
-    let base = at as u64 + first * elem as u64;
-    let room = (bytes as u64).saturating_sub(first * elem as u64);
+    let Some(offset) = first.checked_mul(u64::from(elem)).filter(|&off| off < bytes as u64) else { return [0; 4] };
+    let base = at as u64 + offset;
+    let room = bytes as u64 - offset;
     let records = if stride == 0 { (n as u64 * 4).min(room) } else { (n as u64).min(room / stride as u64) };
     crate::gpu::desc::buffer_words(base, stride, records as u32, fmt)
 }
@@ -2738,11 +2756,34 @@ unsafe extern "system" fn dev_create_srv_x(this: *mut c_void, res: *mut c_void, 
     }
     // a depth buffer's view in the formats the PC has for it (a D24S8 format itself, R16_UNORM of
     // a D16S8 buffer …: an invalid call, the device removed)
-    if let Some(v) = ID3D12Resource::from_raw_borrowed(&res).and_then(|r| pc_srv(&r.GetDesc(), copy.as_ref())) {
+    let rd = ID3D12Resource::from_raw_borrowed(&res).map(|r| r.GetDesc());
+    if let Some(v) = rd.as_ref().and_then(|r| pc_srv(r, copy.as_ref())) {
         copy = Some(v);
     }
     let desc = copy.as_ref().map_or(desc, |c| c as *const _);
-    let Some(slot) = super::console_heap::slot(cpu) else { return f(this, res, desc, cpu) };
+    let raw_view = desc.as_ref().copied().zip(rd.as_ref()).and_then(|(mut view, r)| {
+        if r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || view.ViewDimension != D3D12_SRV_DIMENSION_BUFFER {
+            return None;
+        }
+        let mut b = view.Anonymous.Buffer;
+        if b.Flags != D3D12_BUFFER_SRV_FLAG_RAW { return None; }
+        let count = raw_view_elements(r.Width, b.FirstElement, b.NumElements);
+        let resource = if let Some(count) = count {
+            b.NumElements = count;
+            res
+        } else {
+            b.FirstElement = 0;
+            b.NumElements = 1;
+            std::ptr::null_mut()
+        };
+        view.Anonymous.Buffer = b;
+        Some((resource, view))
+    });
+    let pc_srv = |desc, at| match &raw_view {
+        Some((resource, view)) => f(this, *resource, view, at),
+        None => f(this, res, desc, at),
+    };
+    let Some(slot) = super::console_heap::slot(cpu) else { return pc_srv(desc, cpu) };
     let _tracked_write_lock = super::vram::lock_tracked_srv_write();
     super::vram::clear_tracked_srv(&slot);
     // Raytracing acceleration structure SRV (pResource == NULL, Location == console GPU VA):
@@ -2780,7 +2821,7 @@ unsafe extern "system" fn dev_create_srv_x(this: *mut c_void, res: *mut c_void, 
         };
         f(this, std::ptr::null_mut(), &null_buf, slot.pc_srv);
     } else {
-        f(this, res, desc, slot.pc_srv);
+        pc_srv(desc, slot.pc_srv);
     }
     super::console_heap::publish(&slot, false);
     super::console_heap::note_resource(&slot, res as usize);
@@ -3155,8 +3196,29 @@ unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void, 
     // call, and the device is removed (0x887A0001)
     let no_uav = rd_opt.is_some_and(|d| d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0);
     let null_desc = null_uav_desc(desc.as_ref(), rd_opt.as_ref());
+    let raw_view = desc.as_ref().copied().zip(rd_opt.as_ref()).and_then(|(mut view, r)| {
+        if r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || view.ViewDimension != D3D12_UAV_DIMENSION_BUFFER {
+            return None;
+        }
+        let mut b = view.Anonymous.Buffer;
+        if b.Flags != D3D12_BUFFER_UAV_FLAG_RAW { return None; }
+        let count = raw_view_elements(r.Width, b.FirstElement, b.NumElements);
+        let resource = if let Some(count) = count.filter(|_| !no_uav) {
+            b.NumElements = count;
+            res
+        } else {
+            b.FirstElement = 0;
+            b.NumElements = 1;
+            std::ptr::null_mut()
+        };
+        view.Anonymous.Buffer = b;
+        Some((resource, view))
+    });
     let pc_uav = |at: u64| {
-        if no_uav {
+        if let Some((resource, view)) = &raw_view {
+            let counter = if resource.is_null() { std::ptr::null_mut() } else { counter };
+            f(this, *resource, counter, view, at)
+        } else if no_uav {
             static N: AtomicU64 = AtomicU64::new(0);
             if N.fetch_add(1, Ordering::Relaxed) < 4 {
                 crate::xlog_warn!("D3D12.X: a UAV of a resource that cannot have one on the PC (a depth buffer) – a null view");
