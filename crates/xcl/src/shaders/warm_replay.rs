@@ -84,11 +84,12 @@ pub(super) struct Index {
 }
 
 impl Index {
-    pub(super) fn open(dir: &Path, known: &Inventory, key: u64, windows: u32) -> Option<Self> {
-        let path = dir.join(format!("warm-recipes-v2-{key:016x}-{windows:02x}.bin"));
+    pub(super) fn open(dir: &Path, known: &Inventory, native: u64, windows: u32) -> Self {
+        // Exact recipe hashes identify entries. The worker batch may change on each launch.
+        let path = dir.join(format!("warm-recipes-v3-{native:016x}-{windows:02x}.bin"));
         let mut entries: Recipes = read_receipt(&path).unwrap_or_default();
         entries.retain(|_, files| !files.is_empty() && files.iter().all(|f| known.get(&f.name) == Some(&f.stamp)));
-        Some(Self { path, entries, new: Default::default() })
+        Self { path, entries, new: Default::default() }
     }
     pub(super) fn can_defer(&self, hash: u64) -> bool { self.entries.contains_key(&hash) }
     pub(super) fn add(&self, hash: u64, files: Vec<File>, mesh: bool) {
@@ -100,14 +101,27 @@ impl Index {
         };
         if complete { self.new.lock().unwrap().insert(hash, files); }
     }
-    pub(super) fn save(mut self) {
+    pub(super) fn save(self) {
         let new = self.new.into_inner().unwrap();
         if new.is_empty() { return; }
-        self.entries.extend(new);
-        if !write_receipt(&self.path, &self.entries) {
-            crate::xlog_warn!("PSO preparation: could not save the verified recipe index");
+        if let Err(error) = save_recipes(&self.path, new) {
+            crate::xlog_warn!("PSO preparation: could not save the verified recipe index: {error}");
         }
     }
+}
+
+fn save_recipes(path: &Path, new: Recipes) -> std::io::Result<()> {
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    // Writers atomically replace the index, so hold a separate lock across the read and write.
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    let mut entries: Recipes = read_receipt(path).unwrap_or_default();
+    entries.extend(new);
+    if !write_receipt(path, &entries) {
+        return Err(std::io::Error::other("could not replace the recipe index"));
+    }
+    Ok(())
 }
 
 pub(super) fn native_key(dev: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Option<u64> {
@@ -130,7 +144,7 @@ mod tests {
         let compute = dir.join("tp-cs-test.pso");
         std::fs::write(&graphics, b"graphics").unwrap();
         std::fs::write(&compute, b"compute").unwrap();
-        let open = || Index::open(&dir, &driver_files(&dir).unwrap(), 1, 4).unwrap();
+        let open = || Index::open(&dir, &driver_files(&dir).unwrap(), 1, 4);
         let capture_passes = |compute_bytes: &[u8]| capture(|| {
             accepted(Some(&graphics), b"graphics");
             accepted(Some(&compute), compute_bytes);
@@ -144,6 +158,33 @@ mod tests {
         assert!(open().can_defer(2));
         std::fs::remove_file(&compute).unwrap();
         assert!(!open().can_defer(2));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn separate_worker_batches_preserve_each_others_verified_recipes() {
+        let dir = std::env::temp_dir().join(format!("xcl-warm-graphics-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gfx-test.pso");
+        std::fs::write(&path, b"graphics").unwrap();
+        let known = driver_files(&dir).unwrap();
+        let first = Index::open(&dir, &known, 2, 4);
+        let second = Index::open(&dir, &known, 2, 4);
+        let verified = || capture(|| {
+            accepted(Some(&path), b"graphics");
+            true
+        }).1;
+        first.add(10, verified(), false);
+        second.add(20, verified(), false);
+        std::thread::scope(|s| {
+            s.spawn(move || first.save());
+            s.spawn(move || second.save());
+        });
+        let replay = Index::open(&dir, &known, 2, 4);
+        assert!(replay.can_defer(10));
+        assert!(replay.can_defer(20));
+        assert!(!replay.can_defer(30));
+        assert!(!Index::open(&dir, &known, 2, 8).can_defer(10));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
