@@ -641,7 +641,7 @@ def call_anthropic_triage(
     )
     payload = {
         "model": model,
-        "max_tokens": 350,
+        "max_tokens": 1024,
         "system": LLM_SYSTEM_PROMPT,
         "messages": [{"role": "user", "content": user_msg}],
     }
@@ -664,7 +664,15 @@ def call_anthropic_triage(
             for blk in (data.get("content") or [])
             if isinstance(blk, dict) and blk.get("type") == "text"
         ]
-        return validate_llm_triage("\n".join(text_parts))
+        joined = "\n".join(text_parts)
+        parsed = validate_llm_triage(joined)
+        if parsed is None:
+            blk_types = [b.get("type") for b in (data.get("content") or []) if isinstance(b, dict)]
+            print(
+                f"LLM triage parse miss (stop={data.get('stop_reason')} types={blk_types} text={joined[:220]!r})",
+                file=sys.stderr,
+            )
+        return parsed
     except urllib.error.HTTPError as exc:
         err_detail = exc.read().decode("utf-8", errors="replace")[:300]
         print(f"LLM triage fallback (HTTP {exc.code}: {err_detail})", file=sys.stderr)
