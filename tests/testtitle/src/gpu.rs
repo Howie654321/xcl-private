@@ -628,7 +628,7 @@ pub fn raytracing_surface() -> Result<(), String> {
         };
         dev.CreateShaderResourceView(None, Some(&srv), cpu);
         let words = std::slice::from_raw_parts(cpu.ptr as *const u32, 4);
-        let expected = [(tlas_va >> 8) as u32, (((tlas_va >> 40) as u32) & 0xFF) | (1 << 31), u32::MAX, 0];
+        let expected = [(tlas_va >> 8) as u32, (((tlas_va >> 40) as u32) & 0xFF) | (1 << 31), u32::MAX, 1 << 24];
         ensure!(words == expected, "AS SRV slot {words:x?} != expected {expected:x?}");
         crate::XMemFree(tlas, graphics);
 

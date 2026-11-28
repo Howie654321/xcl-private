@@ -5466,8 +5466,8 @@ fn gpu_bvh_intersect_ray() {
     code.extend(mimg("IMAGE_BVH64_INTERSECT_RAY", 116, 60, 2)); // triangle A, 64-bit node id
     code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
     let mut st = KernelState::default();
-    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 1 << 31, u32::MAX, 0]);
-    st.sgpr[12..16].copy_from_slice(&[(base >> 8) as u32, 0, u32::MAX, 0]);
+    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 1 << 31, u32::MAX, 1 << 24]);
+    st.sgpr[12..16].copy_from_slice(&[(base >> 8) as u32, 0, u32::MAX, 1 << 24]);
     // lane 0: ray along +z from the origin; lane 1: the same with t max 3.5; lane 2: from (5, 5)
     let ray = |l: usize| -> ([f32; 3], f32) {
         match l % 3 {
@@ -5840,7 +5840,7 @@ fn gpu_built_bvh_nodes_match_the_cpu_node_test() {
     let mut code = encode("IMAGE_BVH_INTERSECT_RAY", "ENC_MIMG", &[("VDATA", 100), ("VADDR", 0), ("SRSRC", 2), ("DMASK", 15)], None).unwrap();
     code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
     let mut st = KernelState::default();
-    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 1 << 31, u32::MAX, 0]);
+    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 1 << 31, u32::MAX, 1 << 24]);
     let mut r = bvh::tests::rng(17);
     let mut rays = vec![];
     for (l, v) in st.vgpr.iter_mut().enumerate() {
@@ -5908,7 +5908,7 @@ fn gpu_triangle_pair_and_box16_nodes() {
     let mut code = encode("IMAGE_BVH_INTERSECT_RAY", "ENC_MIMG", &[("VDATA", 100), ("VADDR", 0), ("SRSRC", 2), ("DMASK", 15)], None).unwrap();
     code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
     let mut st = KernelState::default();
-    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 1 << 31, u32::MAX, 0]);
+    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 1 << 31, u32::MAX, 1 << 24]);
     let mut r = bvh::tests::rng(5);
     let nodes = [root, t0, t1];
     let mut rays = vec![];
@@ -6070,6 +6070,172 @@ fn gpu_bvh_node_in_an_unmapped_window_returns_a_miss() {
     for (lane, regs) in res.vgpr.iter().enumerate() {
         let expected = if lane % 2 == 0 { [u32::MAX; 4] } else { [0x7f80_0000, 0x3f80_0000, 0, 0] };
         assert_eq!(&regs[100..104], &expected, "lane {lane}");
+    }
+}
+
+/// `image_bvh_intersect_ray` descriptor options and ray validation across both HLSL and Direct DXIL:
+/// - box-grow ULP expansion (word 1 bits [30:23]) expands valid box32/box16 bounds without
+///   activating inverted or NaN-disabled boxes;
+/// - NaN in origin/dir/inv/tmax or Inf in origin produces a clean miss for boxes and triangles;
+/// - triangle return mode 0 (word 3 bit 24 == 0) returns `(t_num, t_denom, triangle_id + type, hit_status)`
+///   while mode 1 (bit 24 == 1) returns `(t_num, t_denom, i_num, j_num)`.
+#[test]
+fn gpu_bvh_box_grow_nan_inactivation_and_tri_mode0() {
+    if !gpu_ready() {
+        return;
+    }
+    let base = 0x1000usize;
+    let mut mem = vec![0u32; 0x2000 / 4];
+    let w = |mem: &mut Vec<u32>, at: usize, vals: &[u32]| mem[(base + at) / 4..(base + at) / 4 + vals.len()].copy_from_slice(vals);
+    let ff = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+
+    // Box32 at 0: child 0 = [1.0..2.0, -1.0..1.0, 5.0..6.0], child 1 = inverted (mn > mx by 1 ULP),
+    // child 2 = NaN-disabled box, child 3 = invalid.
+    let c0 = 0x100u32 >> 3;
+    let c1 = 0x140u32 >> 3;
+    let c2 = 0x180u32 >> 3;
+    let inv_lo = f32::from_bits(1.0f32.to_bits() + 1);
+    w(&mut mem, 0, &[c0, c1, c2, u32::MAX]);
+    w(&mut mem, 16, &ff(&[1.0, -1.0, 5.0, 2.0, 1.0, 6.0]));
+    w(&mut mem, 40, &ff(&[inv_lo, -1.0, 5.0, 1.0, 1.0, 6.0]));
+    w(&mut mem, 64, &ff(&[f32::NAN, -1.0, 5.0, 2.0, 1.0, 6.0]));
+
+    // Box16 at 0x80: child 0 = [1.0..2.0, -1.0..1.0, 5.0..6.0].
+    let h = |x: f32| half_bits(x);
+    w(&mut mem, 0x80, &[c0, u32::MAX, u32::MAX, u32::MAX]);
+    w(&mut mem, 0x90, &[h(1.0) | (h(-1.0) << 16), h(5.0) | (h(2.0) << 16), h(1.0) | (h(6.0) << 16)]);
+
+    // Triangle node at 0xC0: type 0 = (v0, v1, v2) and type 1 = (v1, v3, v2) in z = 5.
+    // triangle_id dword @60 = 0x0909_0909 (plain vertex order for all 4 slots).
+    w(&mut mem, 0xC0, &ff(&[-1.0, -1.0, 5.0, 1.0, -1.0, 5.0, -1.0, 1.0, 5.0, 1.0, 1.0, 5.0]));
+    let tri_id_word = 0x0909_0909u32;
+    w(&mut mem, 0xC0 + 60, &[tri_id_word]);
+
+    let root32 = 5u32;
+    let root16 = (0x80u32 >> 3) | 4;
+    let tri0 = 0xC0u32 >> 3;
+    let tri1 = tri0 | 1;
+
+    let mimg = |vdata: u64, vaddr: u64, srsrc: u64| encode("IMAGE_BVH_INTERSECT_RAY", "ENC_MIMG", &[("VDATA", vdata), ("VADDR", vaddr), ("SRSRC", srsrc), ("DMASK", 15)], None).unwrap();
+    let mut code = Vec::new();
+    // srsrc 2 (s[8:11]): grow = 0, mode 0 (d3 = 0)
+    // srsrc 3 (s[12:15]): grow = 4 ULPs, mode 1 (d3 = 1 << 24)
+    code.extend(mimg(100, 0, 2));  // box32, grow=0
+    code.extend(mimg(104, 0, 3));  // box32, grow=4
+    code.extend(mimg(108, 20, 2)); // box16, grow=0
+    code.extend(mimg(112, 20, 3)); // box16, grow=4
+    code.extend(mimg(116, 40, 2)); // tri, mode 0
+    code.extend(mimg(120, 40, 3)); // tri, mode 1
+    code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+
+    let mut st = KernelState::default();
+    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 1 << 31, u32::MAX, 0]);
+    st.sgpr[12..16].copy_from_slice(&[(base >> 8) as u32, (1 << 31) | (4 << 23), u32::MAX, 1 << 24]);
+
+    let x_miss_3ulp = f32::from_bits(1.0f32.to_bits() - 3);
+    let x_miss_6ulp = f32::from_bits(1.0f32.to_bits() - 6);
+    let x_hi_3ulp = f32::from_bits(2.0f32.to_bits() + 3);
+    for (l, r) in st.vgpr.iter_mut().enumerate() {
+        let (box_ray, tri_node, tri_ray) = match l % 10 {
+            // 0: 3 ULPs below mn.x -> misses grow=0, hits grow=4
+            0 => ([100.0, x_miss_3ulp, 0.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0], tri0, [100.0, -0.25, -0.25, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0]),
+            // 1: 6 ULPs below mn.x -> misses both grow=0 and grow=4
+            1 => ([100.0, x_miss_6ulp, 0.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0], tri1, [100.0, 0.25, 0.25, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0]),
+            // 2: 3 ULPs above mx.x -> misses grow=0, hits grow=4
+            2 => ([100.0, x_hi_3ulp, 0.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0], tri0, [100.0, 5.0, 5.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0]),
+            // 3: NaN origin -> clean miss on both box and triangle
+            3 => ([100.0, f32::NAN, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], tri0, [100.0, f32::NAN, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]),
+            // 4: +Inf origin -> clean miss
+            4 => ([100.0, f32::INFINITY, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], tri0, [100.0, f32::INFINITY, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]),
+            // 5: -Inf origin -> clean miss
+            5 => ([100.0, f32::NEG_INFINITY, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], tri0, [100.0, f32::NEG_INFINITY, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]),
+            // 6: NaN dir -> clean miss
+            6 => ([100.0, 1.5, 0.0, 0.0, f32::NAN, 0.0, 1.0, 1.0, 1.0, 1.0], tri0, [100.0, 0.0, 0.0, 0.0, f32::NAN, 0.0, 1.0, 1.0, 1.0, 1.0]),
+            // 7: NaN inv_dir -> clean miss
+            7 => ([100.0, 1.5, 0.0, 0.0, 0.0, 0.0, 1.0, f32::NAN, f32::INFINITY, 1.0], tri0, [100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, f32::NAN, f32::INFINITY, 1.0]),
+            // 8: NaN tmax -> clean miss
+            8 => ([f32::NAN, 1.5, 0.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0], tri0, [f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0]),
+            // 9: normal hit with finite origin and +inf inv on zero-dir axes
+            _ => ([100.0, 1.5, 0.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0], tri0, [100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0]),
+        };
+        let put = |r: &mut Vec<u32>, at: usize, node: u32, ray: [f32; 10]| {
+            r[at] = node;
+            for (k, x) in ray.into_iter().enumerate() {
+                r[at + 1 + k] = x.to_bits();
+            }
+        };
+        put(r, 0, root32, box_ray);
+        put(r, 20, root16, box_ray);
+        put(r, 40, tri_node, tri_ray);
+    }
+
+    let opt = on_gpu(Options::default());
+    let hlsl = translate(&code, &opt).unwrap();
+    let hlsl_dxil = super::dxc::compile(&hlsl.hlsl, "main", "cs_6_6", &[]).map_err(|e| format!("{e}\n{}", hlsl.hlsl)).unwrap();
+    let direct_dxil = crate::gpu::dxil::kernel::translate(
+        &code,
+        crate::gpu::dxil::kernel::KernelOptions { wave64: true, split: opt.split_wave64, mem_windows: 1, sampler_base: 0 },
+    )
+    .unwrap();
+
+    const F: u32 = u32::MAX;
+    const TRI_MISS: [u32; 4] = [0x7F80_0000, 0x3F80_0000, 0, 0];
+    for (backend, dxil) in [("hlsl", hlsl_dxil), ("direct-dxil", direct_dxil)] {
+        let res = runner::run(&dxil, &st, &mem).unwrap();
+        for l in 0..64usize {
+            let v = &res.vgpr[l];
+            let q = |at: usize| [v[at], v[at + 1], v[at + 2], v[at + 3]];
+            match l % 10 {
+                0 | 2 => {
+                    assert_eq!(q(100), [F, F, F, F], "{backend} lane {l}: box32 grow=0 misses by 3 ULPs");
+                    assert_eq!(q(104), [c0, F, F, F], "{backend} lane {l}: box32 grow=4 hits c0 only (inverted/NaN stay invalid)");
+                    assert_eq!(q(108), [F, F, F, F], "{backend} lane {l}: box16 grow=0 misses by 3 ULPs");
+                    assert_eq!(q(112), [c0, F, F, F], "{backend} lane {l}: box16 grow=4 hits c0");
+                }
+                1 => {
+                    assert_eq!(q(100), [F, F, F, F], "{backend} lane {l}: box32 grow=0 misses by 6 ULPs");
+                    assert_eq!(q(104), [F, F, F, F], "{backend} lane {l}: box32 grow=4 still misses by 6 ULPs");
+                    assert_eq!(q(108), [F, F, F, F], "{backend} lane {l}: box16 grow=0 misses by 6 ULPs");
+                    assert_eq!(q(112), [F, F, F, F], "{backend} lane {l}: box16 grow=4 still misses by 6 ULPs");
+                }
+                3..=8 => {
+                    assert_eq!(q(100), [F, F, F, F], "{backend} lane {l}: invalid ray misses box32 (grow=0)");
+                    assert_eq!(q(104), [F, F, F, F], "{backend} lane {l}: invalid ray misses box32 (grow=4)");
+                    assert_eq!(q(108), [F, F, F, F], "{backend} lane {l}: invalid ray misses box16 (grow=0)");
+                    assert_eq!(q(112), [F, F, F, F], "{backend} lane {l}: invalid ray misses box16 (grow=4)");
+                    assert_eq!(q(116), TRI_MISS, "{backend} lane {l}: invalid ray misses triangle (mode 0)");
+                    assert_eq!(q(120), TRI_MISS, "{backend} lane {l}: invalid ray misses triangle (mode 1)");
+                }
+                _ => {
+                    assert_eq!(q(100), [c0, F, F, F], "{backend} lane {l}: valid ray hits box32");
+                    assert_eq!(q(108), [c0, F, F, F], "{backend} lane {l}: valid ray hits box16");
+                }
+            }
+            match l % 10 {
+                0 | 9 => {
+                    let m0 = q(116);
+                    let m1 = q(120);
+                    assert_eq!(m0[0], m1[0], "{backend} lane {l}: mode 0 & 1 share t_num");
+                    assert_eq!(m0[1], m1[1], "{backend} lane {l}: mode 0 & 1 share t_denom");
+                    assert!(((f32::from_bits(m0[0]) / f32::from_bits(m0[1])) - 5.0).abs() < 1e-4);
+                    assert_eq!(m0[2], tri_id_word, "{backend} lane {l}: mode 0 type 0 returns triangle_id + 0");
+                    assert_eq!(m0[3], 1, "{backend} lane {l}: mode 0 hit_status == 1");
+                }
+                1 => {
+                    let m0 = q(116);
+                    let m1 = q(120);
+                    assert_eq!(m0[0], m1[0], "{backend} lane {l}: mode 0 & 1 share t_num (tri1)");
+                    assert_eq!(m0[1], m1[1], "{backend} lane {l}: mode 0 & 1 share t_denom (tri1)");
+                    assert_eq!(m0[2], tri_id_word + 1, "{backend} lane {l}: mode 0 type 1 returns triangle_id + 1");
+                    assert_eq!(m0[3], 1, "{backend} lane {l}: mode 0 tri1 hit_status == 1");
+                }
+                2 => {
+                    assert_eq!(q(116), TRI_MISS, "{backend} lane {l}: mode 0 geometric miss");
+                    assert_eq!(q(120), TRI_MISS, "{backend} lane {l}: mode 1 geometric miss");
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -11153,7 +11319,7 @@ fn gpu_bvh_triangle_types_2_and_3() {
     code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
 
     let mut st = KernelState::default();
-    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 0, u32::MAX, 0]);
+    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 0, u32::MAX, 1 << 24]);
     let set_ray = |r: &mut Vec<u32>, at: usize, node: u32, ox: f32, oy: f32| {
         r[at] = node;
         let v = [100.0f32, ox, oy, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0];
