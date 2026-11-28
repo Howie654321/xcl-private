@@ -40,17 +40,37 @@ pub struct KernelOptions {
 /// (the `gpu/dxil` sources are not in build.rs's translator source hash).
 pub const TRANSLATOR_VERSION: u32 = 12;
 
-/// `XCL_DIRECT_DXIL=1`: console compute shaders (and the kernel tests) go through this
-/// translator, with the HLSL path as the fallback for what it cannot translate yet.
+/// Console compute shaders (and the kernel tests) go through this translator, with the HLSL
+/// path as the fallback for what it cannot translate yet: the default, and `XCL_DIRECT_DXIL=1`.
+/// `XCL_DIRECT_DXIL=0` keeps every stage on the HLSL path.
 pub fn enabled() -> bool {
-    std::env::var("XCL_DIRECT_DXIL").is_ok_and(|v| v == "1" || v == "all")
+    routing(std::env::var("XCL_DIRECT_DXIL").ok().as_deref()).0
 }
 
-/// `XCL_DIRECT_DXIL=all`: console vertex and pixel shaders too (each stage falls back to
-/// the HLSL path on its own; the signatures are declared as the HLSL entries declare them,
-/// so a direct stage links with an HLSL one).
+/// Console vertex and pixel shaders too (each stage falls back to the HLSL path on its own;
+/// the signatures are declared as the HLSL entries declare them, so a direct stage links with
+/// an HLSL one): the default, and `XCL_DIRECT_DXIL=all`. `=1` keeps them on the HLSL path.
 pub fn enabled_graphics() -> bool {
-    std::env::var("XCL_DIRECT_DXIL").is_ok_and(|v| v == "all")
+    routing(std::env::var("XCL_DIRECT_DXIL").ok().as_deref()).1
+}
+
+/// (compute, graphics) through this translator for a value of `XCL_DIRECT_DXIL`: `0` none,
+/// `1` compute, anything else (unset, `all`) both.
+fn routing(v: Option<&str>) -> (bool, bool) {
+    match v.map(str::trim) {
+        Some("0") => (false, false),
+        Some("1") => (true, false),
+        _ => (true, true),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn direct_dxil_all_is_the_default() {
+    assert_eq!(routing(None), (true, true));
+    assert_eq!(routing(Some("all")), (true, true));
+    assert_eq!(routing(Some("1")), (true, false));
+    assert_eq!(routing(Some("0")), (false, false));
 }
 
 /// Translates `code` into a signed DXIL compute container, or names the first

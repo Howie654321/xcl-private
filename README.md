@@ -226,6 +226,10 @@ KB5029331+), inbox `D3D12Core.dll` stops at SM 6.5; place the Microsoft D3D12 Ag
 next to `xcl.exe`, directly next to `xcl.exe`, in `%LOCALAPPDATA%\XCL\D3D12\`, or point `%XCL_D3D12_DIR%` at it
 (for `cargo test`, use `%LOCALAPPDATA%\XCL\D3D12\` or `%XCL_D3D12_DIR%`).
 
+- **Shader translation:** console compute, vertex and pixel shaders are translated straight to DXIL;
+  a shader the direct translator cannot handle yet goes through HLSL and DXC instead.
+  `XCL_DIRECT_DXIL=1` keeps vertex and pixel shaders on the HLSL path, `XCL_DIRECT_DXIL=0` every
+  shader (except very large compute programs, `XCL_DIRECT_HUGE`).
 - **DXC:** 1.8 or newer is recommended, from the
   [DirectXShaderCompiler releases](https://github.com/microsoft/DirectXShaderCompiler/releases): unpack one
   and point `XCL_DXC_DIR` at its `bin\x64`. A Windows SDK may hold an older one (the same `10.0.26100.0`
@@ -243,7 +247,7 @@ next to `xcl.exe`, directly next to `xcl.exe`, in `%LOCALAPPDATA%\XCL\D3D12\`, o
   64-lane waves, most for groups of several waves; wave64 vertex and pixel shaders that read lanes 32–63
   can still differ there. Recognized compiler-pattern wave64 vertex and pixel min/max/and/or
   reductions and constant-lane scalar spill slots preserve missing partial-wave lanes; other
-  missing-lane reads can still differ. With `XCL_DIRECT_DXIL=1` and `XCL_PER_LANE=1`, compute groups
+  missing-lane reads can still differ. With `XCL_PER_LANE=1`, compute groups
   made up of complete native waves can use the per-lane form for branches on whole-wave masks;
   split-wave64 programs that access LDS stay on the HLSL path to preserve instruction order
   between their two hardware wave32 halves.

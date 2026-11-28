@@ -747,7 +747,7 @@ fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows:
             Err(e) => direct_fallback("CS", &e),
         }
     }
-    // a huge compute program through the direct translator also without `XCL_DIRECT_DXIL`:
+    // a huge compute program through the direct translator also with `XCL_DIRECT_DXIL=0`:
     // the driver compiles its container 3 - 6x faster than DXC's (`huge_direct_min`)
     if stage == Stage::Compute && !crate::gpu::dxil::kernel::enabled() {
         if let Some(min) = huge_direct_min() {
@@ -1173,8 +1173,8 @@ pub fn console_dxil_noremap(blob: &[u8], split_wave64: bool, windows: u32) -> Re
     Ok(dxc::compile_cached(&t.hlsl, "main", profile)?.0)
 }
 
-/// Direct DXIL size from which a compute program takes the direct translator by default
-/// (no `XCL_DIRECT_DXIL`). Its containers are smaller than DXC's for the same program and
+/// Direct DXIL size from which a compute program takes the direct translator with
+/// `XCL_DIRECT_DXIL=0`. Its containers are smaller than DXC's for the same program and
 /// lack the HLSL path's per-access window `switch`es and helper inlining, so the driver
 /// compiles them much faster (RTX 4090, cold: 11.7 s -> 1.8 s, 17.0 s -> 5.9 s,
 /// 19.3 s -> 5.7 s for 107 - 264 KB containers). `XCL_DIRECT_HUGE=0` keeps every program on
