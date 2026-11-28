@@ -14,6 +14,7 @@
 //!
 //! `XCL_PRESS_A_AT=s1,s2…`: press A for 200 ms at those seconds after start (tests).
 //! `XCL_PRESS_AFTER_POLL=seconds:BUTTON,…` counts from the game's first controller poll.
+//! `XCL_CONTROLLER_TEST_FILE` enables on-demand controller inputs for a test session.
 
 #![allow(non_snake_case)]
 
@@ -27,6 +28,8 @@ use std::time::{Duration, Instant};
 use windows_sys::core::GUID;
 
 use crate::util::{E_NOINTERFACE, E_NOTIMPL, E_POINTER, HRESULT, S_OK};
+
+mod test_controller;
 
 const GAMEINPUT_E_DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as i32;
 const GAMEINPUT_E_READING_NOT_FOUND: HRESULT = 0x838A_0003_u32 as i32;
@@ -325,6 +328,7 @@ pub fn poll() -> GamepadState {
         super::kbm::apply,
         scripted,
     );
+    test_controller::apply(&mut s);
     {
         // the first presses of each button: worth a line (is input arriving at all?)
         static SEEN: AtomicU32 = AtomicU32::new(0);
