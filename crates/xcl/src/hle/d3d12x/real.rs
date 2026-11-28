@@ -5442,6 +5442,35 @@ enum ComputeBuild {
 unsafe fn compute_container(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE_PIPELINE_STATE_DESC, rs: *mut c_void,
     dxil: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], record: u64, riid: *const GUID,
     ppv: *mut *mut c_void, mode: ComputeBuild) -> (HRESULT, std::time::Duration, bool) {
+    if matches!(mode, ComputeBuild::Whole | ComputeBuild::CachedWhole)
+        && d.NodeMask == 1
+        && ID3D12Device::from_raw_borrowed(&this).is_some_and(|device| device.GetNodeCount() == 1)
+    {
+        // The console names its only node explicitly. Standard native preparation uses
+        // the D3D12 single-GPU mask, so replay the prepared whole PSO with that descriptor.
+        let mut single_node = std::ptr::read(d);
+        single_node.NodeMask = 0;
+        let prepared = compute_container_exact(this, f, &single_node, rs, dxil, samplers, record, riid, ppv, ComputeBuild::CachedWhole);
+        if prepared.0 >= 0 {
+            crate::xlog_info!(
+                "D3D12.X: compute record {record:016x} reused the single-node whole PSO (mask 0, {} ms in driver)",
+                prepared.1.as_millis()
+            );
+            return prepared;
+        }
+        // An existing node-1 blob can still be reused with the descriptor that created it.
+        let legacy = compute_container_exact(this, f, d, rs, dxil, samplers, record, riid, ppv, ComputeBuild::CachedWhole);
+        if legacy.0 >= 0 || mode == ComputeBuild::CachedWhole {
+            return legacy;
+        }
+        return compute_container_exact(this, f, &single_node, rs, dxil, samplers, record, riid, ppv, mode);
+    }
+    compute_container_exact(this, f, d, rs, dxil, samplers, record, riid, ppv, mode)
+}
+
+unsafe fn compute_container_exact(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE_PIPELINE_STATE_DESC, rs: *mut c_void,
+    dxil: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], record: u64, riid: *const GUID,
+    ppv: *mut *mut c_void, mode: ComputeBuild) -> (HRESULT, std::time::Duration, bool) {
     let mut copy: D3D12_COMPUTE_PIPELINE_STATE_DESC = std::ptr::read(d);
     copy.pRootSignature = std::mem::transmute::<*mut c_void, std::mem::ManuallyDrop<Option<ID3D12RootSignature>>>(rs);
     copy.CS = bytecode(dxil);
