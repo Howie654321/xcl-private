@@ -470,6 +470,16 @@ static UMA_BUFFER: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
 /// contiguous `(seg_offset, seg_len, heap_raw)` segments (1 entry for single-heap windows, N for
 /// `XCL_UMA_DRIVER=mixed:...`).
 static UMA_HEAPS: Mutex<Vec<Vec<(usize, usize, usize)>>> = Mutex::new(Vec::new());
+/// Coherent UMA bytes counted by DXGI for the device that opened them: `(device_raw, non_local, local)`.
+/// Shadowed windows are omitted because their CPU and GPU allocations are separate.
+static UMA_DXGI_BYTES: Mutex<(usize, u64, u64)> = Mutex::new((0, 0, 0));
+
+/// Coherent UMA bytes counted by DXGI for `device`: `(non_local, local)`.
+/// Never initializes the UMA region.
+pub(super) fn uma_dxgi_bytes_for(device: usize) -> (u64, u64) {
+    let &(dev, non_local, local) = &*UMA_DXGI_BYTES.lock().unwrap();
+    if dev == device && device != 0 { (non_local, local) } else { (0, 0) }
+}
 
 fn uma_heap_for(k: usize, offset: usize, len: usize) -> Option<(usize, usize)> {
     let g = UMA_HEAPS.lock().unwrap();
@@ -694,6 +704,7 @@ unsafe fn open_uma(device: &ID3D12Device, allow_driver_remap: bool) {
     let mut bufs: Vec<(usize, u64)> = vec![(0, 0); n];
     let mut heaps: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); n];
     let mut shadows: Vec<(usize, ID3D12Resource)> = Vec::new();
+    let (mut uma_non_local, mut uma_local) = (0u64, 0u64);
     for k in 0..n {
         if !u.is_committed_window(k) {
             continue;
@@ -705,6 +716,10 @@ unsafe fn open_uma(device: &ID3D12Device, allow_driver_remap: bool) {
             match super::uma_driver::remake_window(device, base, size, u.committed_window() == Some(k)) {
                 Ok(remade) => {
                     u.set_driver_window(k);
+                    let l0 = remade.watched_regions.as_ref().map_or(size, |segs| segs.iter().map(|&(_, l)| l).sum()) as u64;
+                    let l1 = (size as u64).saturating_sub(l0);
+                    uma_non_local = uma_non_local.saturating_add(l0);
+                    uma_local = uma_local.saturating_add(l1);
                     if let Some(segs) = remade.watched_regions {
                         crate::gpu::uma::set_driver_watch_segments(k, segs);
                     }
@@ -729,12 +744,15 @@ unsafe fn open_uma(device: &ID3D12Device, allow_driver_remap: bool) {
                 shadows.push((k, buf.clone()));
             }
             let va = buf.GetGPUVirtualAddress();
-            Ok((buf.into_raw() as usize, va, heap.into_raw() as usize))
+            Ok((buf.into_raw() as usize, va, heap.into_raw() as usize, shadowed))
         });
         match made {
-            Ok((buf_raw, va, heap_raw)) => {
+            Ok((buf_raw, va, heap_raw, shadowed)) => {
                 bufs[k] = (buf_raw, va);
                 heaps[k] = vec![(0, u.window(k).1, heap_raw)];
+                if !shadowed {
+                    uma_non_local = uma_non_local.saturating_add(u.window(k).1 as u64);
+                }
             }
             Err(e) => {
                 crate::xlog_warn!("D3D12.X: UMA not available to the GPU: {e}");
@@ -769,6 +787,7 @@ unsafe fn open_uma(device: &ID3D12Device, allow_driver_remap: bool) {
         w0_va
     );
     *UMA_HEAPS.lock().unwrap() = heaps;
+    *UMA_DXGI_BYTES.lock().unwrap() = (device.as_raw() as usize, uma_non_local, uma_local);
     for (k, buf) in &shadows {
         let (base, size) = u.window(*k);
         u.set_shadowed();

@@ -987,6 +987,11 @@ impl Arena {
 
 static GLOBAL: OnceLock<Option<Uma>> = OnceLock::new();
 
+/// The region, if a caller has already initialized it. Observability must not allocate it.
+pub fn existing() -> Option<&'static Uma> {
+    GLOBAL.get().and_then(Option::as_ref)
+}
+
 /// A process that holds no title memory (a shader preparation worker): `get` is None from here
 /// on, and nothing is reserved or committed for it (a run's region commits its coherent window).
 /// Before any `get`.
