@@ -1905,8 +1905,14 @@ impl From<SubmitResult> for PreparationOutcome {
 
 struct RetiredTiles {
     tiles: Vec<(u32, u32)>,
-    /// Fence marks on `self.queue` and every known title queue (`None` = signal failed, keep held).
+    /// Fence marks for a submitted NULL mapping (`None` = signal failed, keep held).
     marks: Option<Vec<(ID3D12Fence, u64)>>,
+}
+
+struct PendingUnmap {
+    tiles: FxHashMap<usize, (u32, u32)>,
+    /// Every known title queue reaches its mark before these mappings are removed.
+    marks: Vec<(ID3D12Fence, u64)>,
 }
 
 struct State {
@@ -1938,13 +1944,14 @@ struct State {
     /// pool tiles also used by placed buffers (not freed while they are)
     pinned: FxHashMap<(u32, u32), u32>,
     /// tile address → pool tile of tiles decommitted since the last title submit, still mapped
-    /// in their window: unmapped together (`flush_parked`) before the next submit, when the free
-    /// list runs out, or past `PARKED_MAX`; a commit there before that takes its tile back with
+    /// in their window: scheduled together before the next submit, when the free list runs
+    /// out, or past `PARKED_MAX`; a commit before the NULL mapping takes its tile back with
     /// no new mapping. (A retail title moving physical pages one at a time while it loads
     /// decommits and commits again thousands of tiles a second, and each `UpdateTileMappings`
     /// took ~0.15 ms.)
     parked: FxHashMap<usize, (u32, u32)>,
-    /// unmapped parked pool tiles awaiting `self.queue` and in-flight title queues before entering `free`
+    pending_unmap: Option<PendingUnmap>,
+    /// unmapped pool tiles awaiting the sparse queue before entering `free`
     quarantined: VecDeque<RetiredTiles>,
     /// per-title-queue fences used to mark in-flight GPU work; raw keys are removed only by
     /// exact-generation queue retirement before that queue's address can be reused
@@ -2348,8 +2355,8 @@ fn remove_queue_fence<F>(fences: &mut FxHashMap<usize, (F, u64)>, raw: usize) ->
     fences.remove(&raw)
 }
 
-fn initial_quarantine_marks<F: Clone>(own: (F, u64), retiring: &[(F, u64)], blocked: bool) -> Option<Vec<(F, u64)>> {
-    (!blocked).then(|| std::iter::once(own).chain(retiring.iter().cloned()).collect())
+fn initial_unmap_marks<F: Clone>(retiring: &[(F, u64)], blocked: bool) -> Option<Vec<(F, u64)>> {
+    (!blocked).then(|| retiring.to_vec())
 }
 
 /// Remove raw queue-address state before a retired queue's final owner is released. Retired tile
@@ -2564,6 +2571,7 @@ pub unsafe fn init(dev: &ID3D12Device) -> Vec<(usize, usize, u64)> {
             mapped: FxHashMap::default(),
             pinned: FxHashMap::default(),
             parked: FxHashMap::default(),
+            pending_unmap: None,
             quarantined: VecDeque::new(),
             queue_fences: FxHashMap::default(),
             buffers: FxHashMap::default(),
@@ -2837,7 +2845,7 @@ impl State {
         while t < end {
             if !self.mapped.contains_key(&t) && self.window_index(t).is_some() {
                 // still mapped there: no new mapping, what it held is cleared
-                if let Some(tile) = self.parked.remove(&t) {
+                if let Some(tile) = self.parked.remove(&t).or_else(|| self.pending_unmap.as_mut()?.tiles.remove(&t)) {
                     let (holes, not_rw) = initial_state(t);
                     let mut entry = TileEntry::with_holes(tile, holes);
                     entry.not_rw = not_rw;
@@ -3696,33 +3704,35 @@ impl State {
         if !self.pinned.contains_key(&tile)
             && !self.mapped.values().any(|e| e.pool == tile)
             && !self.parked.values().any(|&p| p == tile)
+            && !self.pending_unmap.as_ref().is_some_and(|pending| pending.tiles.values().any(|&p| p == tile))
             && !self.quarantined.iter().any(|b| b.tiles.contains(&tile))
         {
             self.free.push(tile);
         }
     }
 
-    unsafe fn quarantine_tiles_for(
+    unsafe fn schedule_parked_for(
         &mut self,
-        tiles: Vec<(u32, u32)>,
         queues: &[ID3D12CommandQueue],
         retiring: &[(ID3D12Fence, u64)],
         blocked: bool,
-    ) {
-        if tiles.is_empty() {
-            return;
+    ) -> bool {
+        if self.parked.is_empty() || self.pending_unmap.is_some() {
+            return false;
         }
-        let mut marks = initial_quarantine_marks((self.fence.clone(), self.value), retiring, blocked).unwrap_or_default();
-        let mut ok = !blocked;
+        let Some(mut marks) = initial_unmap_marks(retiring, blocked) else { return false };
         let mut seen = Vec::with_capacity(queues.len());
         marks.reserve(queues.len());
-        for q in queues.iter().filter(|_| ok) {
+        for q in queues {
             let key = q.as_raw() as usize;
             if key == self.queue.as_raw() as usize || seen.contains(&key) {
                 continue;
             }
             let mut qdev: Option<ID3D12Device> = None;
-            if q.GetDevice(&mut qdev).is_err() || qdev.as_ref().is_none_or(|d| d.as_raw() != self.dev.as_raw()) {
+            if q.GetDevice(&mut qdev).is_err() {
+                return false;
+            }
+            if qdev.as_ref().is_none_or(|d| d.as_raw() != self.dev.as_raw()) {
                 continue;
             }
             seen.push(key);
@@ -3730,10 +3740,7 @@ impl State {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => match self.dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) {
                     Ok(fence) => entry.insert((fence, 0)),
-                    Err(_) => {
-                        ok = false;
-                        break;
-                    }
+                    Err(_) => return false,
                 },
             };
             let next = entry.1 + 1;
@@ -3741,11 +3748,11 @@ impl State {
                 entry.1 = next;
                 marks.push((entry.0.clone(), next));
             } else {
-                ok = false;
-                break;
+                return false;
             }
         }
-        self.quarantined.push_back(RetiredTiles { tiles, marks: ok.then_some(marks) });
+        self.pending_unmap = Some(PendingUnmap { tiles: std::mem::take(&mut self.parked), marks });
+        true
     }
 
     unsafe fn drain_quarantined_with(&mut self, mut completed: impl FnMut(&ID3D12Fence) -> u64) -> bool {
@@ -3767,19 +3774,22 @@ impl State {
     }
 
     unsafe fn drain_quarantined(&mut self) -> bool {
-        self.drain_quarantined_with(|fence| fence.GetCompletedValue())
+        self.drain_quarantined_with(|fence| super::real::native_fence_completed(fence))
     }
 
-    /// The parked tiles unmapped from their windows (one call per window) and their unpinned
-    /// pool tiles quarantined behind `self.queue` and every known title queue's completion fence.
-    /// Pools left all free are not retired here: callers do that (`retire_free_pools`) unless
-    /// they take a tile right away.
+    /// Wait for earlier title work before unmapping. Only the private queue's receipt is
+    /// needed to recycle the pool tile after the NULL mapping has been submitted.
     unsafe fn flush_parked(&mut self) -> bool {
-        self.flush_parked_with(None)
+        let issued = self.issue_pending_unmaps(|fence| super::real::native_fence_completed(fence));
+        let scheduled = self.schedule_parked(None);
+        if scheduled {
+            self.issue_pending_unmaps(|fence| super::real::native_fence_completed(fence));
+        }
+        issued || scheduled
     }
 
-    unsafe fn flush_parked_with(&mut self, extra: Option<&ID3D12CommandQueue>) -> bool {
-        if self.parked.is_empty() {
+    unsafe fn schedule_parked(&mut self, extra: Option<&ID3D12CommandQueue>) -> bool {
+        if self.parked.is_empty() || self.pending_unmap.is_some() {
             return false;
         }
         let mut completion = super::present::queue_completion_snapshot();
@@ -3789,35 +3799,53 @@ impl State {
         }) {
             completion.active.push(queue.clone());
         }
-        self.flush_parked_for(&completion.active, &completion.retiring, completion.blocked)
+        self.schedule_parked_for(&completion.active, &completion.retiring, completion.blocked)
     }
 
-    unsafe fn flush_parked_for(
-        &mut self,
-        queues: &[ID3D12CommandQueue],
-        retiring: &[(ID3D12Fence, u64)],
-        blocked: bool,
-    ) -> bool {
-        if self.parked.is_empty() {
+    unsafe fn issue_pending_unmaps(&mut self, mut completed: impl FnMut(&ID3D12Fence) -> u64) -> bool {
+        let Some(pending) = self.pending_unmap.as_ref() else { return false };
+        if pending.tiles.is_empty() {
+            self.pending_unmap = None;
             return false;
         }
+        if !pending.marks.iter().all(|(fence, target)| {
+            let done = completed(fence);
+            done != u64::MAX && done >= *target
+        }) {
+            return false;
+        }
+        let pending = self.pending_unmap.take().unwrap();
+        let mark_count = pending.marks.len();
         let mut by_window: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
         let mut tiles: Vec<(u32, u32)> = Vec::new();
-        for (t, tile) in std::mem::take(&mut self.parked) {
+        for (t, tile) in pending.tiles {
             if let Some(wi) = self.window_index(t) {
                 by_window.entry(wi).or_default().push(t);
             }
-            if !self.pinned.contains_key(&tile) {
-                tiles.push(tile);
-            }
+            // Keep pinned tiles represented here until the sparse fence as well. The
+            // placed buffer could drop its last pin while UPDATE_TILE_MAPPINGS is pending.
+            tiles.push(tile);
         }
         for (wi, ts) in by_window {
             let (b, r) = (self.windows[wi].0, self.windows[wi].1.clone());
             self.unmap_tiles(&r, b, &ts);
         }
         self.mapping_epoch = self.mapping_epoch.wrapping_add(1);
-        self.signal();
-        self.quarantine_tiles_for(tiles, queues, retiring, blocked);
+        self.value += 1;
+        let marks = super::real::native_queue_signal(&self.queue, &self.fence, self.value)
+            .ok().map(|()| vec![(self.fence.clone(), self.value)]);
+        if marks.is_none() {
+            self.uploads_ordered = false;
+            crate::xlog_warn!("sparse windows: NULL mappings were submitted without a completion fence");
+        }
+        if super::dred::on() {
+            static BATCHES: AtomicU64 = AtomicU64::new(0);
+            let batch = BATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+            if batch <= 4 || batch.is_power_of_two() {
+                crate::xlog_info!("sparse windows: NULL mapping batch #{batch} after {mark_count} title fence marks ({} tiles)", tiles.len());
+            }
+        }
+        self.quarantined.push_back(RetiredTiles { tiles, marks });
         true
     }
 }
@@ -4271,9 +4299,10 @@ unsafe fn poll_retirement_fences() -> Vec<(ID3D12Fence, u64)> {
         let Some(s) = g.as_ref() else { return Vec::new() };
         std::iter::once(s.fence.clone())
             .chain(s.quarantined.iter().flat_map(|batch| batch.marks.iter().flatten().map(|(fence, _)| fence.clone())))
+            .chain(s.pending_unmap.iter().flat_map(|batch| batch.marks.iter().map(|(fence, _)| fence.clone())))
             .collect()
     };
-    poll_unique(fences, |fence| fence.as_raw() as usize, |fence| fence.GetCompletedValue())
+    poll_unique(fences, |fence| fence.as_raw() as usize, |fence| super::real::native_fence_completed(fence))
 }
 
 /// Before the title's ExecuteCommandLists on `queue`: the pages the CPU wrote (`dirty`, 4 KiB
@@ -4328,8 +4357,18 @@ unsafe fn before_execute_locked(
     // Arc-backed ledgers may later be used after STATE is released without borrowing replacement
     // state; this parity stage still leaves the legacy upload path authoritative.
     let coordination = s.coordination.clone();
-    // the title's work sees what was decommitted unmapped, as it was
-    let flushed = s.flush_parked_with(Some(queue));
+    // Keep the mapping until earlier title work reaches its marks. The sparse queue does
+    // not wait on title queues, since they can themselves depend on sparse uploads.
+    let completed = |fence: &ID3D12Fence| {
+        observed_completion(&observed, fence, |known, current| known.as_raw() == current.as_raw())
+    };
+    let mut flushed = s.issue_pending_unmaps(completed);
+    if s.schedule_parked(Some(queue)) {
+        flushed |= s.issue_pending_unmaps(completed);
+    }
+    if !s.uploads_ordered {
+        return PreparationOutcome::ExecutedUntracked;
+    }
     let drained = s.drain_quarantined_with(|fence| {
         observed_completion(&observed, fence, |known, current| known.as_raw() == current.as_raw())
     });
@@ -5843,15 +5882,14 @@ mod tests {
     }
 
     #[test]
-    fn quarantine_uses_installed_retirement_marks_and_fails_closed_without_one() {
+    fn pending_unmaps_own_installed_retirement_marks_and_fail_closed_without_one() {
         use std::sync::Arc;
-        let own = Arc::new(1u32);
         let retired = Arc::new(2u32);
-        let marks = initial_quarantine_marks((own.clone(), 3), &[(retired.clone(), 4)], false).unwrap();
-        assert_eq!(marks.iter().map(|(_, value)| *value).collect::<Vec<_>>(), [3, 4]);
+        let marks = initial_unmap_marks(&[(retired.clone(), 4)], false).unwrap();
+        assert_eq!(marks.iter().map(|(_, value)| *value).collect::<Vec<_>>(), [4]);
         drop(retired);
-        assert_eq!(Arc::strong_count(&marks[1].0), 1, "batch did not own the retirement marker");
-        assert!(initial_quarantine_marks((own, 3), &[(marks[1].0.clone(), 4)], true).is_none(), "Preparing/Failed reused tiles without a completion source");
+        assert_eq!(Arc::strong_count(&marks[0].0), 1, "batch did not own the retirement marker");
+        assert!(initial_unmap_marks(&marks, true).is_none(), "Preparing/Failed reused tiles without a completion source");
     }
 
     /// A block freed on one thread while another allocates: its address goes back to the
@@ -5952,6 +5990,7 @@ mod tests {
                 free: Vec::new(),
                 retired: Vec::new(),
                 parked: FxHashMap::default(),
+                pending_unmap: None,
                 mapped: FxHashMap::default(),
                 pinned: FxHashMap::default(),
                 quarantined: VecDeque::new(),
@@ -6368,6 +6407,7 @@ mod tests {
                 mapped: FxHashMap::default(),
                 pinned: FxHashMap::default(),
                 parked: FxHashMap::default(),
+                pending_unmap: None,
                 quarantined: VecDeque::new(),
                 queue_fences: FxHashMap::default(),
                 buffers: FxHashMap::default(),
@@ -6484,6 +6524,7 @@ mod tests {
                 mapped: FxHashMap::default(),
                 pinned: FxHashMap::default(),
                 parked: FxHashMap::default(),
+                pending_unmap: None,
                 quarantined: VecDeque::new(),
                 queue_fences: FxHashMap::default(),
                 buffers: FxHashMap::default(),
@@ -6625,6 +6666,7 @@ mod tests {
             mapped: FxHashMap::default(),
             pinned: FxHashMap::default(),
             parked: FxHashMap::default(),
+            pending_unmap: None,
             quarantined: VecDeque::new(),
             queue_fences: FxHashMap::default(),
             buffers: FxHashMap::default(),
@@ -6941,10 +6983,9 @@ mod tests {
         }
     }
 
-    /// `flush_parked` must keep unmapped pool tiles quarantined until every active title queue has
-    /// finished its prior work, even after `s.queue` itself finishes unmapping.
+    /// The private queue must not issue a NULL mapping until earlier title work finishes.
     #[test]
-    fn flush_parked_quarantines_tiles_until_title_queues_finish() {
+    fn flush_parked_keeps_mappings_until_title_queues_finish() {
         use windows_sys::Win32::System::Memory::MEM_RELEASE;
 
         unsafe {
@@ -6961,11 +7002,12 @@ mod tests {
 
             s.decommit_range(base, TILE);
             s.free.clear();
-            assert!(s.flush_parked_for(std::slice::from_ref(&title_q), &[], false));
+            let before_unmap = s.value;
+            assert!(s.schedule_parked_for(std::slice::from_ref(&title_q), &[], false));
 
-            // Even after `s.queue` finishes `unmap_tiles`, `title_q` is still gated behind `title_gate`.
-            s.wait_for(s.value);
-            assert!(!s.drain_quarantined(), "tile must remain quarantined while title queue has work in flight");
+            let completed = |fence: &ID3D12Fence| super::super::real::native_fence_completed(fence);
+            assert!(!s.issue_pending_unmaps(completed));
+            assert_eq!(s.value, before_unmap, "the GPU mapping was removed before prior work finished");
             assert!(!s.free.contains(&tile));
 
             s.commit_range(base + TILE, TILE);
@@ -6973,13 +7015,44 @@ mod tests {
 
             title_gate.Signal(1).expect("release title queue");
             let start = std::time::Instant::now();
-            while !s.drain_quarantined() && start.elapsed() < std::time::Duration::from_secs(5) {
+            while !s.issue_pending_unmaps(completed) && start.elapsed() < std::time::Duration::from_secs(5) {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
+            assert!(s.pending_unmap.is_none());
+            assert!(s.wait_for(s.value));
+            assert!(s.drain_quarantined());
             assert!(s.free.contains(&tile), "tile must return to free list after title queue completes");
             drop(_unblock);
             s.wait_for(s.value);
             drop(s);
+            assert_ne!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn recommit_cancels_only_the_older_pending_unmap_at_the_same_address() {
+        use windows_sys::Win32::System::Memory::MEM_RELEASE;
+
+        unsafe {
+            let (base, mut state) = test_state_with_reserved(1);
+            state.commit_range(base, TILE);
+            let pool = state.mapped[&base].pool;
+            assert!(state.wait_for(state.value));
+            let fence: ID3D12Fence = state.dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            state.decommit_range(base, TILE);
+            assert!(state.schedule_parked_for(&[], &[(fence.clone(), 1)], false));
+            state.commit_range(base, TILE);
+            assert_eq!(state.mapped[&base].pool, pool);
+            state.decommit_range(base, TILE);
+            assert!(!state.issue_pending_unmaps(|_| 1), "the older unmap was cancelled");
+            assert_eq!(state.parked.get(&base), Some(&pool));
+
+            assert!(state.schedule_parked_for(&[], &[(fence, 2)], false));
+            assert!(!state.issue_pending_unmaps(|_| 1), "the replacement still owns its later receipt");
+            assert!(state.issue_pending_unmaps(|_| 2));
+            assert!(state.wait_for(state.value));
+            assert!(state.drain_quarantined());
+            drop(state);
             assert_ne!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE), 0);
         }
     }
