@@ -2539,6 +2539,8 @@ mod pipeline_selection_tests {
 #[derive(Default)]
 pub(crate) struct LaunchPreparation {
     pub adapter: String,
+    pub history_only: bool,
+    pub(crate) graphics_history: Option<PathBuf>,
     pub done: AtomicUsize,
     pub total: AtomicUsize,
     pub cancel: std::sync::atomic::AtomicBool,
@@ -2596,6 +2598,29 @@ fn loose_inputs(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
+pub fn warm(target: &Path) -> i32 {
+    let t0 = std::time::Instant::now();
+    let result = (|| {
+        let (root, _, title) = crate::launcher::resolve_location(target)?;
+        let data = crate::launcher::data_root().join(title);
+        let config = crate::config::Config::load_or_create(&data.join("xcl.toml"))?;
+        let preparation = LaunchPreparation {
+            adapter: config.d3d12_adapter,
+            history_only: true,
+            graphics_history: Some(data.join("cache").join("used-graphics-pipelines.bin")),
+            ..Default::default()
+        };
+        prepare_for_launch(&root, &preparation)
+    })();
+    match result {
+        Ok(()) => {
+            println!("Recorded pipeline preparation finished in {:.2} s", t0.elapsed().as_secs_f64());
+            0
+        }
+        Err(error) => { eprintln!("xcl warm: {error}"); 2 }
+    }
+}
+
 pub(crate) fn prepare_for_launch(root: &Path, progress: &LaunchPreparation) -> Result<(), String> {
     let summary = pso_corpus::summary(root)?;
     if let Some(corpus) = &summary {
@@ -2637,28 +2662,47 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
     let mut windows = crate::gpu::uma::configured_runtime_windows() as u32;
     if windows > 1 && recomp::pso::heap_windows() { windows |= recomp::HEAP_WINDOWS; }
     let workers = prepare_workers();
+    let history = progress.history_only && corpus.is_none();
+    let used = history.then(|| crate::hle::d3d12x::pso_async::earlier_used_keys());
+    if let Some(used) = &used {
+        crate::xlog_info!("Shader preparation: looking up {} recorded pipeline keys; unrecorded shaders compile as needed", used.len());
+    }
     for input in &inputs {
+        if used.as_ref().is_some_and(HashSet::is_empty) { break; }
         let coverage = corpus.filter(|c| c.compute_directory().is_some())
             .map(|corpus| ComputeCoverage { corpus, selected: AtomicUsize::new(0) });
         if progress.cancel.load(Ordering::Relaxed) { return Err("Shader preparation cancelled".into()); }
+        let only = history.then_some("cs");
         // a pack: its stages here, its compute pipelines in worker processes (the driver builds
         // about two pipelines at a time for one process, whatever the processors)
-        if workers > 1 && matches!(input, Input::Pack { .. }) {
+        let result = if workers > 1 && matches!(input, Input::Pack { .. }) {
             let indices = Mutex::new(Vec::new());
-            precompile(input, usize::MAX, windows, None, None, false, None, None, None,
-                std::time::Instant::now(), Some(progress), coverage.as_ref(), Some(ComputeRecords::Collect(&indices)))?;
-            if progress.cancel.load(Ordering::Relaxed) { return Err("Shader preparation cancelled".into()); }
-            let mut indices = indices.into_inner().unwrap();
-            indices.sort_unstable();
-            pipelines_in_workers(&pack, windows, workers, &indices, progress)?;
-            continue;
+            precompile(input, usize::MAX, windows, None, only, false, used.as_ref(), None, None,
+                std::time::Instant::now(), Some(progress), coverage.as_ref(), Some(ComputeRecords::Collect(&indices)))
+                .and_then(|()| {
+                    if progress.cancel.load(Ordering::Relaxed) { return Err("Shader preparation cancelled".into()); }
+                    let mut indices = indices.into_inner().unwrap();
+                    indices.sort_unstable();
+                    pipelines_in_workers(&pack, windows, workers, &indices, progress)
+                })
+        } else {
+            precompile(input, usize::MAX, windows, None, only, true, used.as_ref(), None, None,
+                std::time::Instant::now(), Some(progress), coverage.as_ref(), None)
+        };
+        if let Err(error) = result {
+            if !history || progress.cancel.load(Ordering::Relaxed) { return Err(error); }
+            crate::xlog_warn!("Shader preparation: recorded compute pipelines will finish on demand: {error}");
         }
-        precompile(input, usize::MAX, windows, None, None, true, None, None, None,
-            std::time::Instant::now(), Some(progress), coverage.as_ref(), None)?;
     }
     if progress.cancel.load(Ordering::Relaxed) { return Err("Shader preparation cancelled".into()); }
     if std::env::var("XCL_PREPARE_GRAPHICS").is_ok_and(|v| v.trim() == "0") { return Ok(()); }
-    graphics_in_workers(&inputs, windows, workers, progress, corpus.and_then(|c| c.graphics_path()))
+    match graphics_in_workers(&inputs, windows, workers, progress, corpus.and_then(|c| c.graphics_path())) {
+        Err(error) if history && !progress.cancel.load(Ordering::Relaxed) => {
+            crate::xlog_warn!("Shader preparation: recorded graphics pipelines will finish on demand: {error}");
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 /// Only records verified byte-for-byte against the discovered corpus may leave their native
@@ -2867,7 +2911,7 @@ fn in_workers(workers: usize, records: usize, progress: &LaunchPreparation, comm
 /// part (`gfx_records`' format, with the shaders it needs). A worker must confirm every recipe.
 fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress: &LaunchPreparation, staged_graphics: Option<&Path>) -> Result<(), String> {
     let t0 = std::time::Instant::now();
-    let path = gfx_records::path();
+    let path = progress.graphics_history.clone().unwrap_or_else(gfx_records::path);
     let local = if path.try_exists().map_err(|e| e.to_string())? { gfx_records::read_history_payloads(&path)? } else { Vec::new() };
     let mut records = Vec::new();
     let mut embedded = std::collections::HashMap::new();

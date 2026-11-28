@@ -273,6 +273,12 @@ xcl rpf D:\data\shaders.rpf --extract NAME --out folder
   With presentation disabled, preparation runs without a window. A staged corpus still gates
   launch when the null renderer is selected. For an unstaged title set `XCL_PREPARE=0`
   to skip startup preparation, or `XCL_PREPARE_GRAPHICS=0` to skip optional graphics history.
+  Set `shader_preparation = "used"` in the title's `xcl.toml` (or `XCL_PREPARE=used`) to
+  warm the compute pipelines matched to earlier runs and replay recorded graphics pipelines.
+  Missing history or a failed optional replay leaves those pipelines to normal runtime compilation.
+  `XCL_PREPARE=1` requests the complete pass, and staged corpora still require full preparation.
+  `xcl warm <game folder>` runs the same preparation against the installed title's history
+  without starting the game.
   Pipeline workers share a read-only mapping of the shader pack. A worker that exits with an
   error or stops reporting completed records ends the preparation pass and reports the problem.
   Compute workers visit only compute records identified by the first pass, and log driver

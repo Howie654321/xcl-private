@@ -50,6 +50,9 @@ pub struct Config {
     pub d3d12_debug: bool,
     /// "auto" (show the title's frames in an XCL window) or "off".
     pub present: String,
+    /// "full" (all shader stages), "used" (previously used pipelines), or "off".
+    /// `XCL_PREPARE` overrides this before the title starts.
+    pub shader_preparation: String,
     /// Raytracing tier reported by `CheckFeatureSupport(D3D12_OPTIONS5)`:
     /// "auto" (host GPU tier), "tier1_1" (11), "tier1_0" (10), or "off" (0).
     /// `XCL_RAYTRACING` overrides.
@@ -183,6 +186,7 @@ impl Default for Config {
             d3d12_adapter: "auto".into(),
             d3d12_debug: false,
             present: "auto".into(),
+            shader_preparation: "full".into(),
             raytracing: "auto".into(),
             window_width: 1280,
             window_height: 720,

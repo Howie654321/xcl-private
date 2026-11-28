@@ -26,6 +26,8 @@ Usage:
       %LOCALAPPDATA%\\XCL\\<title>\\ (or %XCL_DATA_ROOT%\\<title>\\).
   xcl inspect <file.exe|file.dll> [--json]
       Analysis without running: imports and what XCL has for them (HLE / Windows / stub).
+  xcl warm <game folder | file.exe>
+      Prepare recorded compute and graphics pipelines without starting the game.
   xcl disasm <file> [--offset N] [--length N] [--all] [--hex] [--fssm FILE]
       Disassembler for console GPU code (RDNA2) – e.g. for shaders saved in <data>\\shaders\\.
       Console containers (XDAT/XBCH/FSSM) are unpacked; --fssm saves the unpacked FSSM.
@@ -82,6 +84,10 @@ fn main() {
         }
         Some("disasm") if args.len() >= 2 => xcl::disasm::run(&PathBuf::from(&args[1]), &args[2..]),
         Some("shaders") if args.len() >= 2 => xcl::shaders::run(&PathBuf::from(&args[1]), &args[2..]),
+        Some("warm") if args.len() == 2 && args[1] != "--help" && args[1] != "-h" => {
+            xcl::shaders::warm(&PathBuf::from(&args[1]))
+        }
+        Some("warm") if args.len() == 2 => { println!("Usage: xcl warm <game folder | file.exe>"); 0 }
         Some("pso-precompile") if args.len() >= 2 => xcl::shaders::pso_precompile(&PathBuf::from(&args[1]), &args[2..]),
         Some("rpf") if args.len() >= 2 => xcl::rpf::run(&PathBuf::from(&args[1]), &args[2..]),
         Some("--version") | Some("-V") => {

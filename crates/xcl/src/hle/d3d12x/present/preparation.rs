@@ -16,6 +16,24 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SCREEN: Mutex<Option<Screen>> = Mutex::new(None);
 const READY: u32 = WM_APP + 0x40;
 
+fn preparation_mode<'a>(setting: &'a str, override_value: Option<&'a str>) -> &'a str {
+    match override_value.map(str::trim) {
+        Some("0") => "off",
+        Some("1") => "full",
+        Some("used") => "used",
+        _ => setting.trim(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn preparation_mode_preserves_normal_and_environment_overrides() {
+    assert_eq!(preparation_mode("used", None), "used");
+    assert_eq!(preparation_mode("used", Some("0")), "off");
+    assert_eq!(preparation_mode("used", Some("1")), "full");
+    assert_eq!(preparation_mode("full", Some(" used ")), "used");
+}
+
 struct Screen {
     progress: Arc<LaunchPreparation>,
     start: Instant,
@@ -43,13 +61,19 @@ pub(crate) fn before_guest(boot: &Boot) -> Result<(), String> {
     std::env::remove_var("XCL_PREPARATION_MENU");
     let root = &boot.game_root;
     let corpus = root.join(".xcl/pso-corpus").try_exists().map_err(|e| e.to_string())?;
-    if !corpus && std::env::var("XCL_PREPARE").is_ok_and(|v| v.trim() == "0") { return Ok(()); }
+    let override_value = std::env::var("XCL_PREPARE").ok();
+    let mode = preparation_mode(&boot.config.shader_preparation, override_value.as_deref());
+    if !corpus && mode.eq_ignore_ascii_case("off") { return Ok(()); }
     let history = crate::hle::d3d12x::gfx_records::path().try_exists().map_err(|e| e.to_string())?;
     if !corpus && !history && (boot.config.graphics.eq_ignore_ascii_case("null") ||
         (!root.join("shaders.rpf").try_exists().map_err(|e| e.to_string())? && !root.join("shaders").is_dir())) {
         return Ok(());
     }
-    let progress = Arc::new(LaunchPreparation { adapter: boot.config.d3d12_adapter.clone(), ..Default::default() });
+    let progress = Arc::new(LaunchPreparation {
+        adapter: boot.config.d3d12_adapter.clone(),
+        history_only: !corpus && mode.eq_ignore_ascii_case("used"),
+        ..Default::default()
+    });
     let hwnd = if super::enabled() {
         *SCREEN.lock().unwrap() = Some(Screen { progress: progress.clone(), start: Instant::now(), clock: StallClock::default(), ready: false });
         ACTIVE.store(true, Ordering::Release);
