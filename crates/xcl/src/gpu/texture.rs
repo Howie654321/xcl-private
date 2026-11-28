@@ -240,6 +240,9 @@ impl Uploader {
     unsafe fn new(dev: &ID3D12Device) -> Result<Uploader, String> {
         let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err)?;
         let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(err)?;
+        if crate::hle::d3d12x::dred::on() {
+            let _ = list.SetName(windows::core::w!("xcl waited texture upload"));
+        }
         list.Close().map_err(err)?;
         let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
         Ok(Uploader { alloc, list, fence, value: 0, staging: None })
@@ -312,13 +315,14 @@ pub(crate) unsafe fn upload_batch_with_zero_mips(
     let copy_error = |e| format!("texture copy: {e}");
     if let Err(e) = crate::hle::d3d12x::real::native_queue_signal(queue, &up.fence, up.value) {
         let signal = copy_error(fence::api_error(dev, "Signal", e));
-        drop_after_wait(up, wait(dev, queue))?;
+        let targets: Vec<_> = items.iter().map(|(res, _, _)| res.clone()).collect();
+        drop_after_wait((up, targets), wait(dev, queue))?;
         return Err(signal);
     }
     if let Err(e) = fence::wait(&up.fence, up.value, dev, None, 10_000) {
-        // the GPU may still read the upload buffer and run the list: they stay alive (a fresh
-        // uploader next time) – freeing them under the GPU removed the device
-        std::mem::forget(up);
+        // A submitted list may still read the staging buffer or write the targets.
+        let targets: Vec<_> = items.iter().map(|(res, _, _)| res.clone()).collect();
+        std::mem::forget((up, targets));
         return Err(copy_error(e));
     }
     put_back(key, up);
@@ -363,6 +367,7 @@ pub struct InFlight {
     _alloc: ID3D12CommandAllocator,
     _list: ID3D12GraphicsCommandList,
     _staging: ID3D12Resource,
+    _targets: Vec<ID3D12Resource>,
     pub bytes: u64,
 }
 
@@ -382,19 +387,32 @@ pub(crate) unsafe fn submit_batch_with_zero_mips(
     }
     let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err)?;
     let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(err)?;
+    if crate::hle::d3d12x::dred::on() {
+        let _ = list.SetName(windows::core::w!("xcl queued texture upload"));
+    }
     let staging = buffer(dev, zero.end)?;
     let mut mapped = std::ptr::null_mut();
     staging.Map(0, None, Some(&mut mapped)).map_err(err)?;
     clear_staging_span(mapped as *mut u8, &zero);
+    let mut targets = Vec::with_capacity(planned.len());
     for (k, layout, offsets) in planned {
         let (res, subs, states) = &items[k];
         record_into(&list, res, subs, &layout, states, states, &staging, mapped as *mut u8, offsets);
+        targets.push(res.clone());
     }
     staging.Unmap(0, None);
     list.Close().map_err(err)?;
     let cmd = windows::core::Interface::cast(&list).map_err(err)?;
     crate::hle::d3d12x::real::native_queue_execute(queue, &cmd);
-    Ok((failed, Some(InFlight { _alloc: alloc, _list: list, _staging: staging, bytes: zero.end })))
+    if crate::hle::d3d12x::dred::on() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SUBMITTED: AtomicU64 = AtomicU64::new(0);
+        let count = SUBMITTED.fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= 4 || count.is_power_of_two() {
+            crate::xlog_info!("texture uploads: queued batch #{count} retains {} destinations until copy completion", targets.len());
+        }
+    }
+    Ok((failed, Some(InFlight { _alloc: alloc, _list: list, _staging: staging, _targets: targets, bytes: zero.end })))
 }
 
 fn put_back(key: usize, up: Uploader) {

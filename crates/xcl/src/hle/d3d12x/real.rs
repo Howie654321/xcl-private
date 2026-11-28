@@ -10701,7 +10701,8 @@ pub fn log_device_removed() {
             if !after.is_empty() {
                 bound += &format!("; bound after it: {}", after.iter().take(4).cloned().collect::<Vec<_>>().join(", "));
             }
-            crate::xlog_error!("DRED: list {:p} on queue {:p}: {done} of {count} operations done, around: {}{bound}", list, node.pCommandQueue.as_ref().map_or(std::ptr::null_mut(), |q| q.as_raw()), ops.join(" "));
+            let name = name.as_deref().map(|name| format!(" ({name})")).unwrap_or_default();
+            crate::xlog_error!("DRED: list {list:p}{name} on queue {:p}: {done} of {count} operations done, around: {}{bound}", node.pCommandQueue.as_ref().map_or(std::ptr::null_mut(), |q| q.as_raw()), ops.join(" "));
         });
         if reported == 0 {
             crate::xlog_error!("DRED: no incomplete lists found in the sampled command-list breadcrumbs");
