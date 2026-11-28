@@ -15,6 +15,8 @@ use crate::modules::{self, MappedModule};
 use crate::pe::{self, Layout, OwnedExports, Pe};
 use crate::resolver;
 
+mod frame_rate;
+
 static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Serialises loads so that two threads calling LoadLibrary on the same game DLL do not
 /// map it twice. Re-entrant loads (import resolution mapping dependencies) happen on the
@@ -62,7 +64,17 @@ pub fn map_image(path: &Path) -> Result<Arc<MappedModule>, String> {
 }
 
 fn map_image_ex(path: &Path, is_main: bool) -> Result<Arc<MappedModule>, String> {
-    let file = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let mut file = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    if is_main && crate::state::config().uncap_frame_rate
+        && crate::hle::d3d12x::frame::interval_override() == Some(0)
+    {
+        if path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("game_scarlett_master.exe")) {
+            match frame_rate::uncap(&mut file) {
+                Ok(()) => crate::xlog_info!("Frame clock: uncapped the title's frame rate and simulation step"),
+                Err(error) => crate::xlog_warn!("Frame clock: {error}; keeping the title's own frame-rate setting"),
+            }
+        }
+    }
     let pe = Pe::parse(&file, Layout::File).map_err(|e| format!("{}: {e}", path.display()))?;
     let name = crate::util::dll_key(&path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
     let size = pe.size_of_image as usize;

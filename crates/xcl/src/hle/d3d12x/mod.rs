@@ -32,6 +32,7 @@ pub mod present;
 pub mod pso_async;
 mod queue_submit;
 pub mod real;
+mod raytrace_probe;
 mod shader_cache_session;
 pub mod sparse;
 mod standin;

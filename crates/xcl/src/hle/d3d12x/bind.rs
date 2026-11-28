@@ -745,6 +745,7 @@ unsafe fn execute_indirect_snapshot(
         });
         match chained {
             Ok(true) => {
+                super::raytrace_probe::recorded(pso, "split ExecuteIndirect");
                 count(DISPATCHES);
                 return;
             }
@@ -793,7 +794,12 @@ unsafe fn execute_indirect_snapshot(
                 }
             }
             count(if gfx { DRAWS } else { DISPATCHES });
-            fresh_indirect_arguments(this, || pc(this, sig, max, args, args_off, count_buf, count_off))
+            fresh_indirect_arguments(this, || {
+                pc(this, sig, max, args, args_off, count_buf, count_off);
+                if compute && max > 0 {
+                    super::raytrace_probe::recorded(pso, "ExecuteIndirect");
+                }
+            })
         }
         Err(e) => {
             count(if gfx { DRAWS_SKIPPED } else { DISPATCHES_SKIPPED });
@@ -1533,7 +1539,12 @@ pub(super) unsafe fn dispatch_flags(this: *mut c_void, x: u32, y: u32, z: u32, f
     }
     let done = translated_dispatch(this, list, bound_pso, pso, groups[0], groups[1], groups[2], limits);
     match done {
-        Ok(()) => count(DISPATCHES),
+        Ok(()) => {
+            if !groups.contains(&0) {
+                super::raytrace_probe::recorded(pso, "Dispatch");
+            }
+            count(DISPATCHES);
+        }
         Err(e) => {
             count(DISPATCHES_SKIPPED);
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

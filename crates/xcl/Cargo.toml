@@ -22,6 +22,7 @@ name = "xcl-bench-compare"
 path = "src/bin/bench_compare.rs"
 
 [dependencies]
+blake3 = "1.8"
 miniz_oxide = { version = "0.9", features = ["simd"] }
 retour = "0.3"
 serde = { version = "1", features = ["derive"] }

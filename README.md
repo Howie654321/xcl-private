@@ -278,7 +278,8 @@ xcl rpf D:\data\shaders.rpf --extract NAME --out folder
   Missing history or a failed optional replay leaves those pipelines to normal runtime compilation.
   `XCL_PREPARE=1` requests the complete pass, and staged corpora still require full preparation.
   `xcl warm <game folder>` runs the same preparation against the installed title's history
-  without starting the game.
+  without starting the game. Add `--all` to build the complete shader pack and its native compute
+  pipelines ahead of Play. Graphics PSOs are built from recorded recipes in either mode.
   Pipeline workers share a read-only mapping of the shader pack. A worker that exits with an
   error or stops reporting completed records ends the preparation pass and reports the problem.
   Compute workers visit only compute records identified by the first pass, and log driver
@@ -341,6 +342,12 @@ xcl rpf D:\data\shaders.rpf --extract NAME --out folder
     interval (`SetFrameIntervalX`) is kept. `0`, `off` or `uncapped` removes the cap, so
     `WaitFrameEventX` returns at once with a fresh token. A number of microseconds is an upper
     bound on the interval, never below 1000: `8333` for 120 Hz, `4167` for 240 Hz.
+    For the title launched by XboxLanzador, set `uncap_frame_rate = true` in its `xcl.toml`.
+    The setting also releases the limiter and adjusts the simulation step for the verified
+    GTA VI 1.0.2.1 build when all three code fingerprints match. The executable on disk is read-only.
+  - `XCL_RT_TRACE=1`: log the first recorded dispatch per translated compute shader that contains
+    an Xbox BVH ray-intersection instruction. This observes command recording. GPU completion and
+    execution of conditional ray-intersection instructions require a GPU capture.
   - `XCL_WAIT_TIMEOUT_MS` and `XCL_GPU_WAIT_TIMEOUT_MS`, for diagnostics: the longest XCL waits
     for a `Wait32BitValueX` / `Wait64BitValueX` that nothing satisfies (2000 ms) and the
     watchdog for a GPU queue wait (5000 ms). A value that is not a number above 0 keeps the

@@ -59,9 +59,12 @@ pub fn parse_interval_override(raw: Option<&str>) -> Option<u32> {
     s.parse::<u32>().ok()
 }
 
-fn interval_override() -> Option<u32> {
+pub(crate) fn interval_override() -> Option<u32> {
     static OVERRIDE: OnceLock<Option<u32>> = OnceLock::new();
-    *OVERRIDE.get_or_init(|| parse_interval_override(std::env::var("XCL_FRAME_INTERVAL_US").ok().as_deref()))
+    *OVERRIDE.get_or_init(|| {
+        parse_interval_override(std::env::var("XCL_FRAME_INTERVAL_US").ok().as_deref())
+            .or_else(|| crate::state::config().uncap_frame_rate.then_some(0))
+    })
 }
 
 /// Effective clock thread interval (µs): `None` means uncapped (handled in `wait_frame_event_x`).
@@ -249,7 +252,7 @@ pub unsafe extern "system" fn set_frame_interval_x(_this: *mut std::ffi::c_void,
     });
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| match interval_override() {
-        Some(0) => crate::xlog_info!("D3D12.X: frame interval {len_us} µs requested (XCL_FRAME_INTERVAL_US=0 – uncapped, periodicity {periodicity}, flags {flags:#x})"),
+        Some(0) => crate::xlog_info!("D3D12.X: frame interval {len_us} µs requested (uncapped by override, periodicity {periodicity}, flags {flags:#x})"),
         Some(ov) => {
             let eff = effective_clock_interval_us(len_us, Some(ov)).unwrap_or(0);
             crate::xlog_info!("D3D12.X: frame interval {len_us} µs requested → {eff} µs effective (XCL_FRAME_INTERVAL_US={ov}, periodicity {periodicity}, flags {flags:#x})");

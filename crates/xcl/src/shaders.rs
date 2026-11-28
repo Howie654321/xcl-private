@@ -2598,7 +2598,7 @@ fn loose_inputs(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn warm(target: &Path) -> i32 {
+pub fn warm(target: &Path, all: bool) -> i32 {
     let t0 = std::time::Instant::now();
     let result = (|| {
         let (root, _, title) = crate::launcher::resolve_location(target)?;
@@ -2606,7 +2606,7 @@ pub fn warm(target: &Path) -> i32 {
         let config = crate::config::Config::load_or_create(&data.join("xcl.toml"))?;
         let preparation = LaunchPreparation {
             adapter: config.d3d12_adapter,
-            history_only: true,
+            history_only: !all,
             graphics_history: Some(data.join("cache").join("used-graphics-pipelines.bin")),
             ..Default::default()
         };
@@ -2614,7 +2614,8 @@ pub fn warm(target: &Path) -> i32 {
     })();
     match result {
         Ok(()) => {
-            println!("Recorded pipeline preparation finished in {:.2} s", t0.elapsed().as_secs_f64());
+            let kind = if all { "Full shader and pipeline" } else { "Recorded pipeline" };
+            println!("{kind} preparation finished in {:.2} s", t0.elapsed().as_secs_f64());
             0
         }
         Err(error) => { eprintln!("xcl warm: {error}"); 2 }

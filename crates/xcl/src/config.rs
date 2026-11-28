@@ -53,6 +53,8 @@ pub struct Config {
     /// "full" (all shader stages), "used" (previously used pipelines), or "off".
     /// `XCL_PREPARE` overrides this before the title starts.
     pub shader_preparation: String,
+    /// Release XCL's frame clock and the separate limiter in supported title builds.
+    pub uncap_frame_rate: bool,
     /// Raytracing tier reported by `CheckFeatureSupport(D3D12_OPTIONS5)`:
     /// "auto" (host GPU tier), "tier1_1" (11), "tier1_0" (10), or "off" (0).
     /// `XCL_RAYTRACING` overrides.
@@ -187,6 +189,7 @@ impl Default for Config {
             d3d12_debug: false,
             present: "auto".into(),
             shader_preparation: "full".into(),
+            uncap_frame_rate: false,
             raytracing: "auto".into(),
             window_width: 1280,
             window_height: 720,
