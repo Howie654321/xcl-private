@@ -2825,33 +2825,55 @@ fn publish_download(download: &ReadyDownload) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Write changed 4 KiB pages without faulting if the title concurrently unmaps one. Every
-/// changed page must be committed and writable; otherwise its fence remains hidden and retries.
+/// Publish changed pages in contiguous writes bounded by their writable region. A failed or
+/// incomplete write leaves the fence hidden so the caller retries the download.
 unsafe fn write_changed_pages(at: usize, old: &[u8], new: &[u8]) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD};
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT,
+        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READWRITE, PAGE_WRITECOPY};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    if old.len() != new.len() { return false }
-    let mut offset = 0;
-    while offset < new.len() {
-        let end = (((at + offset) & !4095) + 4096).saturating_sub(at).min(new.len());
-        if old[offset..end] == new[offset..end] { offset = end; continue }
-        let address = at + offset;
-        let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-        if VirtualQuery(address as *const c_void, &mut info, std::mem::size_of_val(&info)) == 0
-            || info.State != MEM_COMMIT
-            || info.Protect & 0xCC == 0
-            || info.Protect & PAGE_GUARD != 0
-            || (info.BaseAddress as usize).saturating_add(info.RegionSize) < at + end
-        {
-            return false;
+    const PAGE: usize = 4096;
+    const WRITE_LIMIT: usize = 1 << 20;
+    const WRITABLE: u32 = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if old.len() != new.len() { return false; }
+    let Some(stop) = at.checked_add(new.len()) else { return false; };
+    let page_end = |address: usize| address.saturating_add(PAGE - (address & (PAGE - 1))).min(stop);
+    let changed = |start: usize, end: usize| old[start - at..end - at] != new[start - at..end - at];
+    let mut address = at;
+    let mut writable_end = at;
+    while address < stop {
+        let mut end = page_end(address);
+        if !changed(address, end) {
+            address = end;
+            continue;
+        }
+        // VirtualQuery walks to the end of a region, which can be several GiB in the title.
+        // Reuse that answer for this download and let WriteProcessMemory check each span.
+        if end > writable_end {
+            let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            if VirtualQuery(address as *const c_void, &mut info, std::mem::size_of_val(&info)) == 0
+                || info.State != MEM_COMMIT
+                || info.Protect & WRITABLE == 0
+                || info.Protect & PAGE_GUARD != 0
+            {
+                return false;
+            }
+            writable_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+            if end > writable_end { return false; }
+        }
+        let limit = writable_end.min(address.saturating_add(WRITE_LIMIT));
+        while end < limit && end < stop {
+            let next = page_end(end);
+            if next > limit || !changed(end, next) { break; }
+            end = next;
         }
         let mut written = 0;
-        if WriteProcessMemory(GetCurrentProcess(), address as *const c_void, new[offset..end].as_ptr() as *const c_void, end - offset, &mut written) == 0
-            || written != end - offset {
+        let bytes = &new[address - at..end - at];
+        if WriteProcessMemory(GetCurrentProcess(), address as *const c_void, bytes.as_ptr().cast(), bytes.len(), &mut written) == 0
+            || written != bytes.len() {
             return false;
         }
-        offset = end;
+        address = end;
     }
     true
 }
@@ -5191,6 +5213,36 @@ mod tests {
             VirtualQuery((base + (1 << 12)) as *const c_void, &mut m, std::mem::size_of_val(&m));
             assert_ne!(m.Protect & PAGE_GUARD, 0, "the guard page is still a guard page");
             VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn texture_readback_keeps_unchanged_and_guard_pages_intact() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+            MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_GUARD, PAGE_READWRITE};
+        const PAGE: usize = 4096;
+        const OFFSET: usize = 31;
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            std::ptr::write_bytes(base as *mut u8, 0x7a, 3 * PAGE);
+            let guard = (base + 3 * PAGE) as *mut c_void;
+            let mut protection = 0;
+            assert_ne!(VirtualProtect(guard, PAGE, PAGE_READWRITE | PAGE_GUARD, &mut protection), 0);
+            let old = vec![0; 4 * PAGE - 2 * OFFSET];
+            let mut new = old.clone();
+            new[..2 * PAGE - OFFSET].fill(0xa5);
+            assert!(write_changed_pages(base + OFFSET, &old, &new));
+            let actual = std::slice::from_raw_parts(base as *const u8, 3 * PAGE);
+            assert!(actual[..OFFSET].iter().all(|&b| b == 0x7a));
+            assert!(actual[OFFSET..2 * PAGE].iter().all(|&b| b == 0xa5));
+            assert!(actual[2 * PAGE..].iter().all(|&b| b == 0x7a));
+            new[3 * PAGE - OFFSET] = 1;
+            assert!(!write_changed_pages(base + OFFSET, &old, &new));
+            let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            assert_ne!(VirtualQuery(guard, &mut info, std::mem::size_of_val(&info)), 0);
+            assert_ne!(info.Protect & PAGE_GUARD, 0);
+            assert_ne!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE), 0);
         }
     }
 
