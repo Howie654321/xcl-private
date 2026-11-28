@@ -63,15 +63,19 @@ pub(crate) fn before_guest(boot: &Boot) -> Result<(), String> {
     let corpus = root.join(".xcl/pso-corpus").try_exists().map_err(|e| e.to_string())?;
     let override_value = std::env::var("XCL_PREPARE").ok();
     let mode = preparation_mode(&boot.config.shader_preparation, override_value.as_deref());
-    if !corpus && mode.eq_ignore_ascii_case("off") { return Ok(()); }
+    if !corpus && mode.eq_ignore_ascii_case("off") {
+        crate::xlog_info!("Shader preparation is off. The title builds pipelines on demand.");
+        return Ok(());
+    }
     let history = crate::hle::d3d12x::gfx_records::path().try_exists().map_err(|e| e.to_string())?;
     if !corpus && !history && (boot.config.graphics.eq_ignore_ascii_case("null") ||
         (!root.join("shaders.rpf").try_exists().map_err(|e| e.to_string())? && !root.join("shaders").is_dir())) {
         return Ok(());
     }
+    let prepare_all = std::env::var("XCL_PREPARE_ALL").is_ok_and(|v| v.trim() == "1");
     let progress = Arc::new(LaunchPreparation {
         adapter: boot.config.d3d12_adapter.clone(),
-        history_only: !corpus && mode.eq_ignore_ascii_case("used"),
+        history_only: !corpus && mode.eq_ignore_ascii_case("used") && !prepare_all,
         ..Default::default()
     });
     let hwnd = if super::enabled() {

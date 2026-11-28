@@ -3,8 +3,15 @@
 //! it loads. When a pipeline's DXIL is not in the disk cache yet, the title gets a stand-in
 //! pipeline (shaders that draw nothing) at once and the real one is built on a worker; binding
 //! (`SetPipelineState`, console list replay, the two-pass lookups) uses the real one as soon
-//! as it is there. A graphics pipeline draws nothing until then; a compute pipeline is waited
-//! for where it is used, a `Dispatch` at its submit (a skipped dispatch would corrupt what it computes).
+//! as it is there. A lazy pipeline (`lazy`) is built at its first use or ahead of it: those
+//! of earlier runs in their order (`used::rank`), every other one at the lowest priority
+//! (`Backlog`). A draw or dispatch with a pipeline still being built waits for it
+//! (`resolve_wait`) where it is used, a `Dispatch` at its submit (`waits_for`,
+//! `need_by_submit`): a dispatch until it is built (a skipped one corrupts what it computes)
+//! unless `XCL_CS_PSO_WAIT_MS` limits that, a draw only while its thread has waited less than
+//! `XCL_GFX_PSO_WAIT_MS` in the last second when that is set (`gfx_wait_left`) – then it and
+//! the later draws of that pipeline draw nothing until it is built. An ExecuteIndirect whose
+//! pipeline is still being built after that is skipped.
 //! `XCL_ASYNC_PSO=0` builds every pipeline in the call, as before.
 
 use std::collections::{HashMap, HashSet};
@@ -93,6 +100,9 @@ struct Pending {
     compute: bool,
     /// of its shaders (`used`); 0 = none
     key: u64,
+    /// Exact serialized graphics/mesh recipe identity for the first-use manifest; 0 = none.
+    manifest_recipe: AtomicU64,
+    track_used: bool,
     /// it was used (`used::note` is told once)
     used: std::sync::atomic::AtomicBool,
     /// a bind waited for it longer than `wait_budget`: binds go on without it until it is built
@@ -173,6 +183,21 @@ struct Build {
     by_submit: AtomicBool,
     demand: Mutex<Demand>,
     queued: Mutex<Option<JobHandle>>,
+    /// a compute pipeline's console program (`fnv64` of its CS, as in the `[SHADER]` and driver
+    /// compile lines); 0 = not known
+    record: u64,
+    /// made by a lazy submit (the pipeline line counts these)
+    lazy: bool,
+    /// one of its stand-ins was used (`Pending::note_use_at` sets it; `build_is_ahead`, the line)
+    used: AtomicBool,
+    /// a bind waited for it past its budget, or binds go on without it (`build_is_late`)
+    late: AtomicBool,
+    /// its build gave the driver a huge program (`note_huge`)
+    huge: AtomicBool,
+    /// a wait for it passed 1 s and was logged (once a build)
+    warned: AtomicBool,
+    /// its translation and DXC compile on their own, until the backlog runs them (`Warm`)
+    warm: Mutex<Option<Warm>>,
 }
 
 const EVICTION_CANDIDATE_CAPACITY: usize = 1024;
@@ -276,9 +301,15 @@ fn eviction_candidates() -> &'static EvictionCandidateQueue {
     CANDIDATES.get_or_init(EvictionCandidateQueue::new)
 }
 
-/// The preload worker building this pipeline.
+/// Who waits for the pipeline, and the preload worker building it.
 #[derive(Default)]
 struct Demand {
+    /// binds waiting for it: a wait that ran out of its budget leaves (`Build::unwant`), one
+    /// that saw the build end stays counted. `Build::wanted` is `waiters != 0`.
+    waiters: u32,
+    /// a submit counts among `waiters` before it gets to it (`want`, `need_by_submit`; left with
+    /// the wait for it)
+    ahead: bool,
     /// thread id of the preload worker (lowest priority) building it, 0 = none
     preload_thread: u32,
 }
@@ -290,6 +321,18 @@ thread_local! {
     static PRELOAD_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// this thread serves the normal (`BoundSoon` through `Foreground`) worker band
     static NORMAL_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// when the build this thread runs (`run_build`) started
+    static JOB_START: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    /// the build this thread runs gave the driver a huge program (`note_huge`)
+    static JOB_HUGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// a backlog worker's build: whether it came from `Backlog::compute`; None once another
+    /// worker took this one's place (`build_parks`)
+    static PRELOAD_STEP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// explicit late-build override for off-pool workers (e.g. `dispatch_chain`'s `xcl-pso-whole`)
+    static JOB_LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// This thread is a worker and one of the title's threads waits for what it is building: the
@@ -307,6 +350,62 @@ pub fn wanted_here() -> crate::gpu::recomp::dxc::Wanted {
     }
     let own = crate::state::boot().is_some() && !std::thread::current().name().is_some_and(|n| n.starts_with("xcl-"));
     Box::new(move || own)
+}
+
+/// The time since the build this thread runs started (None: it runs none): the driver compile
+/// log says where a slow pipeline's time went before the driver got it.
+pub(super) fn job_elapsed() -> Option<std::time::Duration> {
+    JOB_START.with(|s| s.get()).map(|t| t.elapsed())
+}
+
+/// The build this thread runs gives the driver a huge program (`real::huge_pso_bytes`).
+pub(super) fn note_huge() {
+    JOB_HUGE.with(|h| h.set(true));
+}
+
+/// This thread is a worker building a pipeline a bind waited for and went on without
+/// (`resolve_within`), or a background `xcl-pso-whole` worker (`with_late_build`): nobody waits
+/// for it now, but the title's draws or dispatches with it are left out until it is built
+/// (`real::huge_compile_turn`).
+pub(super) fn build_is_late() -> bool {
+    JOB_LATE.with(|l| l.get())
+        || BUILDING.with(|b| b.borrow().as_ref().is_some_and(|build| build.late.load(Ordering::Acquire)))
+}
+
+/// Run `f` with `build_is_late() == true` on the current thread, restoring the previous state on
+/// return or unwind.
+pub(super) fn with_late_build<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            JOB_LATE.with(|l| l.set(self.0));
+        }
+    }
+    let prev = JOB_LATE.with(|l| l.replace(true));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// This thread is a preload or backlog worker building a pipeline nobody has used yet: its huge
+/// driver compile gives its turn to any other (`real::big_compile_turn`).
+pub(super) fn build_is_ahead() -> bool {
+    BUILDING.with(|b| b.borrow().as_ref().is_some_and(|build| {
+        !build.used.load(Ordering::Relaxed) && build.demand.lock().unwrap().preload_thread != 0
+    }))
+}
+
+/// The build ahead on this thread waits for its pipeline's first use before its driver compile
+/// (`real::huge_compile_turn`: no giant one is made ahead), which may never come. On a backlog
+/// worker another worker starts in its place and the lane of new compute pipelines goes to the
+/// next one (`Backlog::built`), so the backlog does not stand still behind it; this thread ends
+/// after the build. (A normal worker's wait has main's `parked_for_big_compile` instead; on a
+/// `xcl-pso-pre-*` worker this does nothing.)
+pub(super) fn build_parks() {
+    let Some(new_compute) = PRELOAD_STEP.with(|s| s.take()) else { return };
+    let Some(q) = preload_backlog() else { return };
+    q.list.lock().unwrap().built(new_compute);
+    q.cv.notify_one();
+    spawn_backlog_worker(q);
 }
 
 struct RunningBuild<'a> {
@@ -374,9 +473,22 @@ fn run_build(build: &Arc<Build>, job: Job) {
     }
     let real = {
         let _running = RunningBuild { build, preload };
-        run_job(job)
+        run_timed_job(build, job)
     };
     complete(build, real);
+}
+
+/// `run_job` for `build`: when it started and whether its program was huge are noted for the logs
+/// (`job_elapsed`, `note_huge`; the pipeline line counts huge lazy builds).
+fn run_timed_job(build: &Build, job: Job) -> usize {
+    JOB_START.with(|s| s.set(Some(std::time::Instant::now())));
+    JOB_HUGE.with(|h| h.set(false));
+    let real = run_job(job);
+    JOB_START.with(|s| s.set(None));
+    if JOB_HUGE.with(|h| h.replace(false)) {
+        build.huge.store(true, Ordering::Relaxed);
+    }
+    real
 }
 
 impl Build {
@@ -427,7 +539,23 @@ impl Build {
             by_submit: AtomicBool::new(false),
             demand: Default::default(),
             queued: Mutex::new(None),
+            record: 0,
+            lazy: false,
+            used: AtomicBool::new(false),
+            late: AtomicBool::new(false),
+            huge: AtomicBool::new(false),
+            warned: AtomicBool::new(false),
+            warm: Mutex::new(None),
         }
+    }
+
+    /// What the submit that made the build knows of it: made by a lazy submit, the compute
+    /// pipeline's console program (`record`, 0: not known) and its translation ahead (`warm`).
+    fn with_submit(mut self, lazy: bool, record: u64, warm: Option<Warm>) -> Self {
+        self.lazy = lazy;
+        self.record = record;
+        self.warm = Mutex::new(warm);
+        self
     }
 
     fn note_queued(&self) {
@@ -473,24 +601,82 @@ impl Build {
     /// One of the title's threads waits or a recorded submit will wait for it: the worker
     /// building it goes on now, at a normal priority.
     fn want(&self) {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::{OpenThread, SetThreadPriority, THREAD_PRIORITY_NORMAL, THREAD_SET_LIMITED_INFORMATION};
-        let newly_wanted = !self.wanted.swap(true, Ordering::AcqRel);
+        self.add_waiter(&mut self.demand.lock().unwrap());
+        self.wanted_now();
+    }
+
+    /// What a new waiter starts besides its count (not under the `demand` lock: `promote` takes
+    /// the queue's).
+    fn wanted_now(&self) {
         let _ = start_normal_workers();
         self.promote(Priority::Foreground);
-        if newly_wanted {
-            let d = self.demand.lock().unwrap();
-            if d.preload_thread == 0 {
-                return;
-            }
-            unsafe {
-                let h = OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, d.preload_thread);
-                if !h.is_null() {
-                    SetThreadPriority(h, THREAD_PRIORITY_NORMAL);
-                    CloseHandle(h);
-                }
+    }
+
+    /// (under the `demand` lock)
+    fn add_waiter(&self, d: &mut Demand) {
+        d.waiters += 1;
+        if d.waiters == 1 {
+            self.wanted.store(true, Ordering::Release);
+            Self::set_priority(d, windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL);
+        }
+    }
+
+    /// A bind that waited for it ran out of its budget and goes on without it: when nobody else
+    /// waits, the build is no longer wanted – back at the lowest priority on a preload worker and
+    /// behind the huge-pipeline gate as an unwanted one (`real::big_compile_turn`): it waits for
+    /// free commit and for the unwanted slots, where a wanted build skips the commit wait and has
+    /// more slots, and many of those at once ran the process out of commit. (A job already
+    /// promoted to `Foreground` keeps its place in the queue.)
+    fn unwant(&self) {
+        let mut d = self.demand.lock().unwrap();
+        d.waiters = d.waiters.saturating_sub(1);
+        if d.waiters == 0 {
+            self.wanted.store(false, Ordering::Release);
+            Self::set_priority(&d, windows_sys::Win32::System::Threading::THREAD_PRIORITY_LOWEST);
+        }
+    }
+
+    /// The wait that ran out of its budget was the one a submit had counted ahead (`want`): that
+    /// one leaves too.
+    fn unwant_ahead(&self) {
+        let ahead = std::mem::take(&mut self.demand.lock().unwrap().ahead);
+        if ahead {
+            self.unwant();
+        }
+    }
+
+    /// The preload worker building it, if one does, at `priority` (under the `demand` lock: the
+    /// worker does not end its build meanwhile).
+    fn set_priority(d: &Demand, priority: windows_sys::Win32::System::Threading::THREAD_PRIORITY) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenThread, SetThreadPriority, THREAD_SET_LIMITED_INFORMATION};
+        if d.preload_thread == 0 {
+            return;
+        }
+        unsafe {
+            let h = OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, d.preload_thread);
+            if !h.is_null() {
+                SetThreadPriority(h, priority);
+                CloseHandle(h);
             }
         }
+    }
+}
+
+impl Build {
+    fn is_compute(&self) -> bool {
+        matches!(self.kind, PipelineKind::Compute | PipelineKind::ConsoleListCompute)
+    }
+
+    /// Nobody has taken it yet: not sent to the workers (a bind wants it: they build it), not
+    /// released, not being built.
+    fn unclaimed(&self) -> bool {
+        !self.sent.load(Ordering::Acquire) && self.untaken()
+    }
+
+    /// Not released and not being built (sent or not).
+    fn untaken(&self) -> bool {
+        !self.orphan.load(Ordering::Acquire) && self.job.lock().unwrap().is_some()
     }
 }
 
@@ -508,15 +694,24 @@ impl Pending {
     }
 
     fn note_use_at(&self, frame: u64) {
+        self.build.used.store(true, Ordering::Relaxed);
         if super::memory_report::enabled() || self.build.recipe.is_some() {
             let _writer = self.build.eviction_timestamp_writer();
             self.build.last_use_frame.fetch_max(frame, Ordering::Relaxed);
         }
-        if self.key != 0 && !self.used.swap(true, Ordering::Relaxed) {
-            used::note(self.key);
-            let on_use = self.on_use.lock().unwrap().take();
-            if let Some(f) = on_use {
-                f();
+        let event = super::pso_manifest::Event::Use {
+            key: self.key,
+            compute: self.compute,
+            ready: self.build.real.load(Ordering::Acquire) != 0,
+            recipe: match self.manifest_recipe.load(Ordering::Acquire) { 0 => None, key => Some(key) },
+        };
+        if self.key != 0 && super::pso_manifest::note_first(&self.used, event) {
+            if self.track_used {
+                used::note(self.key);
+                let on_use = self.on_use.lock().unwrap().take();
+                if let Some(f) = on_use {
+                    f();
+                }
             }
         }
     }
@@ -2783,12 +2978,22 @@ fn forget_in_flight(build: &Arc<Build>) {
     IN_FLIGHT.remove_exact(key, &build, || COALESCING.finished(1));
 }
 
-/// The build is done (`real`: its pipeline, 0 = failed).
 fn complete(build: &Arc<Build>, real: usize) {
+    // (its translation ahead is of no use now: what it holds goes)
+    drop(build.warm.lock().unwrap().take());
     if real == 0 {
         FAILED.fetch_add(1, Ordering::Relaxed);
     } else {
         BUILT.fetch_add(1, Ordering::Relaxed);
+        if build.lazy {
+            LAZY_BUILT.fetch_add(1, Ordering::Relaxed);
+            if !build.used.load(Ordering::Relaxed) {
+                LAZY_AHEAD.fetch_add(1, Ordering::Relaxed);
+            }
+            if build.huge.load(Ordering::Relaxed) {
+                LAZY_HUGE.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         let _writer = build.eviction_timestamp_writer();
         build.completed_frame.store(super::present::presents(), Ordering::Relaxed);
     }
@@ -2973,9 +3178,199 @@ fn rebuild_reserved_pinned(
 }
 static BUILT: AtomicUsize = AtomicUsize::new(0);
 static FAILED: AtomicUsize = AtomicUsize::new(0);
+static LAZY_MADE: AtomicUsize = AtomicUsize::new(0);
+static LAZY_GRAPHICS: AtomicUsize = AtomicUsize::new(0);
+static LAZY_BUILT: AtomicUsize = AtomicUsize::new(0);
+static LAZY_AHEAD: AtomicUsize = AtomicUsize::new(0);
+static LAZY_HUGE: AtomicUsize = AtomicUsize::new(0);
+
+/// What the pipeline line (`stats_line`) shows.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+struct Stats {
+    made: usize,
+    graphics: usize,
+    built: usize,
+    ahead: usize,
+    huge: usize,
+    /// translated ahead (`Backlog`), still in the backlog
+    warmed: usize,
+    backlog: usize,
+    /// binds' waits for pipelines being built: (waits, µs) so far (`api_cost::Call::PipelineWait`)
+    waits: (u64, u64),
+}
+
+fn stats() -> Stats {
+    let l = |a: &AtomicUsize| a.load(Ordering::Relaxed);
+    Stats {
+        made: l(&LAZY_MADE),
+        graphics: l(&LAZY_GRAPHICS),
+        built: l(&LAZY_BUILT),
+        ahead: l(&LAZY_AHEAD),
+        huge: l(&LAZY_HUGE),
+        warmed: l(&WARMED),
+        backlog: l(&BACKLOG),
+        waits: crate::hle::api_cost::totals()[crate::hle::api_cost::Call::PipelineWait as usize],
+    }
+}
+
+/// The pipeline line for `now` when something changed since `last` (written 2 s before): how
+/// many lazy pipelines the title made, how many are built and how many of those before their
+/// first use (a bind did not wait for them), and how long binds stood still waiting for
+/// pipelines in those 2 s (counted when a wait ends).
+fn stats_line(now: &Stats, last: &Stats, huge_kb: usize) -> Option<String> {
+    if now == last {
+        return None;
+    }
+    Some(format!(
+        "D3D12.X: lazy pipelines: {} made ({} graphics), {} built ({} before their first use, {} with {huge_kb} KB of DXIL or more), {} translated ahead, {} in the build-ahead backlog; binds waited {} ms for pipelines being built ({} waits in 2 s)",
+        now.made,
+        now.graphics,
+        now.built,
+        now.ahead,
+        now.huge,
+        now.warmed,
+        now.backlog,
+        (now.waits.1 - last.waits.1) / 1000,
+        now.waits.0 - last.waits.0,
+    ))
+}
+
+/// The pipeline line every 2 s while it changes (`stats_line`), and the line of calls put off to
+/// the submit (`put_off_line`).
+fn start_stats() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    // (a test's pipelines are not the title's)
+    if cfg!(test) {
+        return;
+    }
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("xcl-pso-stats".into()).spawn(|| {
+            let mut last = Stats::default();
+            let mut last_put_off = PutOffStats::default();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let now = stats();
+                if let Some(line) = stats_line(&now, &last, super::real::huge_pso_bytes() >> 10) {
+                    crate::xlog_info!("{line}");
+                }
+                last = now;
+                let now = put_off_stats();
+                if let Some(line) = put_off_line(&now, &last_put_off) {
+                    crate::xlog_info!("{line}");
+                }
+                last_put_off = now;
+            }
+        });
+    });
+}
 static QUEUED_BUILDS: AtomicUsize = AtomicUsize::new(0);
 /// binds waiting right now for a pipeline still being built (`title_held`)
 static HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// What became of a call put off to the submit (`list_x::defer`), for the line of them
+/// (`put_off_line`).
+#[derive(Clone, Copy)]
+pub(super) enum PutOff {
+    /// put off: its list split around it
+    Deferred,
+    /// its pipeline would have been waited for, but the list could not be split (no room for
+    /// more segments, a predicated or bundle list, one that is no title list, `XCL_ALLOC_SWAP=0`):
+    /// waited in the call
+    Refused,
+    /// recorded at a submit with its pipeline built
+    Recorded,
+    /// recorded at a submit, but its pipeline's build failed or ran out of its budget: skipped
+    Skipped,
+    /// not recorded at the submit (no allocator of the list's own, its Reset failed)
+    Dropped,
+}
+
+static PUT_OFF: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
+/// pipelines a put-off call needed (`need_by_submit`)
+static NEEDED_MADE: AtomicUsize = AtomicUsize::new(0);
+/// waits at a submit for the pipelines of its put-off calls: count, µs
+static SUBMIT_WAITS: AtomicU64 = AtomicU64::new(0);
+static SUBMIT_WAIT_US: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn note_put_off(what: PutOff) {
+    PUT_OFF[what as usize].fetch_add(1, Ordering::Relaxed);
+    start_stats();
+}
+
+thread_local! {
+    /// this thread records the put-off calls of a submit (`at_submit`)
+    static AT_SUBMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives this thread records a submit's put-off calls: its waits for their pipelines
+/// are the submit's (`put_off_line`).
+pub(super) struct AtSubmit(bool);
+
+pub(super) fn at_submit() -> AtSubmit {
+    AtSubmit(AT_SUBMIT.with(|a| a.replace(true)))
+}
+
+impl Drop for AtSubmit {
+    fn drop(&mut self) {
+        AT_SUBMIT.with(|a| a.set(self.0));
+    }
+}
+
+pub(super) fn is_at_submit() -> bool {
+    AT_SUBMIT.with(|a| a.get())
+}
+
+/// How many put-off calls came to `what` so far.
+#[cfg(test)]
+pub(super) fn put_off_count(what: PutOff) -> usize {
+    PUT_OFF[what as usize].load(Ordering::Relaxed)
+}
+
+/// What the line of put-off calls (`put_off_line`) shows.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+struct PutOffStats {
+    /// by `PutOff`
+    calls: [usize; 5],
+    needed: usize,
+    /// waits at submits: (count, µs)
+    waits: (u64, u64),
+    /// the most segments a title list's recording had (`title_list::segments_peak`)
+    segments: usize,
+}
+
+fn put_off_stats() -> PutOffStats {
+    PutOffStats {
+        calls: std::array::from_fn(|k| PUT_OFF[k].load(Ordering::Relaxed)),
+        needed: NEEDED_MADE.load(Ordering::Relaxed),
+        waits: (SUBMIT_WAITS.load(Ordering::Relaxed), SUBMIT_WAIT_US.load(Ordering::Relaxed)),
+        segments: super::title_list::segments_peak(),
+    }
+}
+
+/// The line of calls put off to the submit for `now` when it changed since `last` (written 2 s
+/// before) and some call was put off or would have been: how many, what became of them at the
+/// submits, the pipelines they needed, and how long submits stood in their waits for them.
+/// (A thread that waits never builds the pipeline itself here: a foreground worker does.)
+fn put_off_line(now: &PutOffStats, last: &PutOffStats) -> Option<String> {
+    let c = |k: PutOff| now.calls[k as usize];
+    if now == last || c(PutOff::Deferred) + c(PutOff::Refused) == 0 {
+        return None;
+    }
+    Some(format!(
+        "D3D12.X: put-off dispatches: {} put off to the submit ({} in 2 s), {} waited in the call (no split); at submits {} recorded, {} skipped (build failed or late), {} dropped; {} pipelines needed by a submit; submits waited {} ms for them in 2 s ({} waits; {} ms so far); at most {} segments in a recording",
+        c(PutOff::Deferred),
+        c(PutOff::Deferred) - last.calls[PutOff::Deferred as usize],
+        c(PutOff::Refused),
+        c(PutOff::Recorded),
+        c(PutOff::Skipped),
+        c(PutOff::Dropped),
+        now.needed,
+        (now.waits.1 - last.waits.1) / 1000,
+        now.waits.0 - last.waits.0,
+        now.waits.1 / 1000,
+        now.segments,
+    ))
+}
 
 /// The PC calls of the title's threads (`pc_call`): the ones going on, and how long the ones
 /// that ended took since the last frame was shown.
@@ -3580,6 +3975,9 @@ fn drop_unstarted_job(build: &Arc<Build>) {
             build.publish_completed(done);
         }
         drop(job);
+        // (its translation ahead is of no use either, as in `complete`: the backlog may hold
+        // the build a while yet)
+        drop(build.warm.lock().unwrap().take());
         forget_in_flight(build);
     }
 }
@@ -3811,11 +4209,7 @@ fn submit_job(q: &BuildQueue, build: &Arc<Build>, priority: Priority, preload: b
         let on_preload_worker = PRELOAD_WORKER.get();
         let built = build_queued(&queued_build);
         if built && preload && on_preload_worker {
-            static DONE: AtomicUsize = AtomicUsize::new(0);
-            let n = DONE.fetch_add(1, Ordering::Relaxed) + 1;
-            if n.is_power_of_two() {
-                crate::xlog_info!("D3D12.X: {n} pipelines built ahead of their first use");
-            }
+            note_built_ahead();
         }
         queued_build.queued.lock().unwrap().take();
     }))
@@ -3883,8 +4277,17 @@ fn build_queued(build: &Arc<Build>) -> bool {
     }
 }
 
+/// This thread is a preload or backlog worker whose build nobody waits for (yet).
+fn build_is_backlog_only() -> bool {
+    BUILDING.with(|b| b.borrow().as_ref().is_some_and(|build| {
+        build.demand.lock().unwrap().preload_thread != 0 && !build.wanted.load(Ordering::Acquire)
+    }))
+}
+
 /// The caller also drains its batch. Multiple workers can therefore build
 /// different chains without ever waiting for a free worker to start a piece.
+/// A preload or backlog worker's build nobody waits for keeps its pieces on its own thread: helpers
+/// would go to the workers whose builds binds wait for, ahead of them.
 pub(super) fn build_pieces(jobs: Vec<Job>) -> Vec<usize> {
     let count = jobs.len();
     let jobs = Arc::new(Mutex::new(jobs.into_iter().enumerate().collect::<Vec<_>>()));
@@ -3896,8 +4299,11 @@ pub(super) fn build_pieces(jobs: Vec<Job>) -> Vec<usize> {
     };
     // the helpers build for this worker's pipeline: the title waiting for it waits for them too
     let parent = BUILDING.with(|b| b.borrow().clone());
-    let _ = start_normal_workers();
-    for _ in 1..count.min(crate::gpu::recomp::dxc::compile_threads()) {
+    let width = if build_is_backlog_only() { 1 } else { count.min(crate::gpu::recomp::dxc::compile_threads()) };
+    if width > 1 {
+        let _ = start_normal_workers();
+    }
+    for _ in 1..width {
         let (drain, parent) = (drain.clone(), parent.clone());
         let _ = queue().submit(Priority::BoundSoon, Box::new(move || {
             let before = BUILDING.with(|b| b.replace(parent));
@@ -3933,18 +4339,31 @@ pub fn release(p: usize) {
     }
 }
 
-/// `standin` went to the title; `job` builds the real pipeline on a worker.
 pub fn submit(standin: usize, compute: bool, job: Job) {
-    submit_keyed(standin, compute, job, None);
+    submit_eager_with(standin, compute, job, 0, None, 0);
 }
 
-pub(super) fn submit_keyed(
+pub(super) fn submit_eager(
     standin: usize,
     compute: bool,
     job: Job,
+    key: u64,
     compute_key: Option<super::real::compute_build_key::ComputeBuildKey>,
 ) {
-    submit_as(standin, compute, job, None, true, 0, compute_key);
+    submit_eager_with(standin, compute, job, key, compute_key, 0);
+}
+
+/// `submit_eager`, with a compute pipeline's console program for the log (`record`; 0: not known).
+pub(super) fn submit_eager_with(
+    standin: usize,
+    compute: bool,
+    job: Job,
+    key: u64,
+    compute_key: Option<super::real::compute_build_key::ComputeBuildKey>,
+    record: u64,
+) {
+    let key = if super::pso_manifest::enabled() { key } else { 0 };
+    submit_as(standin, compute, job, None, true, key, compute_key, None, record);
 }
 
 /// Lazy pipeline creation (`XCL_LAZY_PSO=0`: off): a title's pipelines with console shaders get
@@ -3958,10 +4377,10 @@ pub fn lazy() -> bool {
 }
 
 /// `submit`, sent to the workers only on its first `resolve` (`lazy`) – or now, at a low
-/// priority, for compute shaders used earlier (`key`, 0 = none; `used`). Graphics callers
-/// supply their recorded descriptor separately via `preload_known_graphics`.
+/// priority, when an earlier run used a pipeline of these shaders (`key`, 0 = none; `used`) –
+/// and built ahead of it by the backlog when no run used them yet (`send_ahead`).
 pub fn submit_lazy(standin: usize, compute: bool, job: Job, key: u64) {
-    submit_lazy_keyed(standin, compute, job, key, None);
+    submit_lazy_keyed_with(standin, compute, job, key, None, None, 0);
 }
 
 pub(super) fn submit_lazy_keyed(
@@ -3971,7 +4390,22 @@ pub(super) fn submit_lazy_keyed(
     key: u64,
     compute_key: Option<super::real::compute_build_key::ComputeBuildKey>,
 ) {
-    submit_as(standin, compute, job, None, false, key, compute_key);
+    submit_lazy_keyed_with(standin, compute, job, key, compute_key, None, 0);
+}
+
+/// `submit_lazy_keyed`, with the pipeline's translation and DXC compile on their own (`warm`): the
+/// backlog does that for every pipeline it holds before the driver builds any of them. `record`:
+/// a compute pipeline's console program, for the log (0: not known).
+pub(super) fn submit_lazy_keyed_with(
+    standin: usize,
+    compute: bool,
+    job: Job,
+    key: u64,
+    compute_key: Option<super::real::compute_build_key::ComputeBuildKey>,
+    warm: Option<Warm>,
+    record: u64,
+) {
+    submit_as(standin, compute, job, None, false, key, compute_key, warm, record);
 }
 
 pub(super) fn submit_recipe_keyed(
@@ -3982,10 +4416,31 @@ pub(super) fn submit_recipe_keyed(
     key: u64,
     compute_key: Option<super::real::compute_build_key::ComputeBuildKey>,
 ) {
-    let job = recipe.initial_job();
-    submit_as(standin, compute, job, Some(recipe), send, key, compute_key);
+    submit_recipe_keyed_with(standin, compute, recipe, send, key, compute_key, None, 0);
 }
 
+/// `submit_recipe_keyed` with a lazy pipeline's translation ahead (`warm`) and a compute
+/// pipeline's console program (`record`), as `submit_lazy_keyed_with` has them.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn submit_recipe_keyed_with(
+    standin: usize,
+    compute: bool,
+    recipe: Recipe,
+    send: bool,
+    key: u64,
+    compute_key: Option<super::real::compute_build_key::ComputeBuildKey>,
+    warm: Option<Warm>,
+    record: u64,
+) {
+    let job = recipe.initial_job();
+    submit_as(standin, compute, job, Some(recipe), send, key, compute_key, warm, record);
+}
+
+/// A lazy pipeline's translation and DXC compile without the driver's: what makes the DXIL
+/// caches (in memory and on disk) hold its shaders, so its build is the driver's compile only.
+pub type Warm = Box<dyn FnOnce() + Send>;
+
+#[allow(clippy::too_many_arguments)]
 fn submit_as(
     standin: usize,
     compute: bool,
@@ -3994,9 +4449,13 @@ fn submit_as(
     send: bool,
     key: u64,
     compute_key: Option<super::real::compute_build_key::ComputeBuildKey>,
+    warm: Option<Warm>,
+    record: u64,
 ) {
     debug_assert!(compute || compute_key.is_none());
     let kind = PipelineKind::submitted(compute, super::console_list::enabled());
+    // (false: an earlier submit of the same compute build made it and decided where it goes)
+    let mut created = true;
     let build = if let Some(compute_key) = compute_key {
         let mut removed = None;
         let mut retired_build = None;
@@ -4023,6 +4482,7 @@ fn submit_as(
             });
             if let Some(build) = active {
                 COALESCING.hit();
+                created = false;
                 build
             } else {
                 // A dead, completed, or orphaned value is removed only when this exact key is
@@ -4032,9 +4492,9 @@ fn submit_as(
                     COALESCING.finished(1);
                 }
                 let compute_key = Arc::new(compute_key);
-                let build = Arc::new(Build::new_keyed_kind(
-                    job, false, Some(compute_key.clone()), recipe, kind,
-                ));
+                let build = Arc::new(
+                    Build::new_keyed_kind(job, false, Some(compute_key.clone()), recipe, kind).with_submit(!send, record, warm),
+                );
                 builds.insert(compute_key, Arc::downgrade(&build));
                 COALESCING.unique();
                 build
@@ -4044,21 +4504,28 @@ fn submit_as(
         drop(retired_build);
         build
     } else {
-        Arc::new(Build::new_keyed_kind(
-            job, false, None, recipe, kind,
-        ))
+        Arc::new(Build::new_keyed_kind(job, false, None, recipe, kind).with_submit(!send, record, warm))
     };
     let p = Arc::new(Pending {
         build: build.clone(),
         driver: AtomicUsize::new(0),
         compute,
         key,
+        manifest_recipe: AtomicU64::new(0),
+        track_used: !send,
         used: Default::default(),
         late: Default::default(),
         spared: Default::default(),
         on_use: Default::default(),
     });
     build.tracked.store(true, Ordering::Release);
+    if !send {
+        LAZY_MADE.fetch_add(1, Ordering::Relaxed);
+        if !compute {
+            LAZY_GRAPHICS.fetch_add(1, Ordering::Relaxed);
+        }
+        start_stats();
+    }
     PENDING.insert(standin, p.clone());
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -4066,37 +4533,13 @@ fn submit_as(
     });
     if send {
         schedule(&build, Priority::BoundSoon, false, None);
-    } else if compute && preload_enabled() {
-        if let Some(rank) = used::rank(key) {
+    } else if compute {
+        if let Some(rank) = used::rank(key).filter(|_| preload_enabled()) {
             schedule(&build, Priority::Preload, true, Some(rank));
-        }
-    }
-}
-
-/// Preload the same graphics state that was bound in a previous run. Several title PSOs can
-/// share a shader-set key while changing depth, blend, targets or input layout.
-pub(super) fn preload_known_graphics(standin: usize, payload: &[u8]) {
-    if !preload_enabled() {
-        return;
-    }
-    static EARLIER: OnceLock<HashMap<Vec<u8>, usize>> = OnceLock::new();
-    let earlier = EARLIER.get_or_init(|| {
-        let history = super::gfx_records::read(&super::gfx_records::path());
-        let mut ranks = HashMap::with_capacity(history.len());
-        for (rank, recipe) in history.into_iter().enumerate() {
-            ranks.entry(recipe).or_insert(rank);
-        }
-        crate::xlog_info!("D3D12.X: runtime graphics preload uses {} exact first-use recipes", ranks.len());
-        ranks
-    });
-    schedule_graphics_from_history(standin, payload, earlier);
-}
-
-fn schedule_graphics_from_history(standin: usize, payload: &[u8], earlier: &HashMap<Vec<u8>, usize>) {
-    if let Some(&rank) = earlier.get(payload) {
-        if let Some(pending) = entry(standin) {
-            debug_assert!(!pending.compute);
-            schedule(&pending.build, Priority::Preload, true, Some(rank));
+        } else if created && key != 0 {
+            // Compute uses a full build key. A graphics shader set alone can match unrelated
+            // PSOs, so graphics preload waits for the recorded descriptor below.
+            send_ahead(&build);
         }
     }
 }
@@ -4107,9 +4550,26 @@ pub type OnUse = Box<dyn FnOnce() + Send>;
 /// What the first use of lazy pipeline `standin` tells besides `used::note`: a graphics one's
 /// description for the next run's preparation (`gfx_records::note`). Told before the title has
 /// the stand-in.
+#[cfg(test)]
 pub(super) fn on_first_use(standin: usize, f: OnUse) {
     if let Some(p) = entry(standin) {
         *p.on_use.lock().unwrap() = Some(f);
+    }
+}
+
+/// Attach the exact graphics recipe before the title can first use the returned stand-in.
+pub(super) fn on_first_use_graphics(standin: usize, payload: Vec<u8>) {
+    if let Some(p) = entry(standin) {
+        if !p.compute && preload_enabled() {
+            static RANKS: OnceLock<HashMap<Vec<u8>, usize>> = OnceLock::new();
+            let ranks = RANKS.get_or_init(|| super::gfx_records::read_history_payloads(&super::gfx_records::path())
+                .unwrap_or_default().into_iter().enumerate().map(|(rank, payload)| (payload, rank)).collect());
+            if let Some(&rank) = ranks.get(&payload) {
+                schedule(&p.build, Priority::Preload, true, Some(rank));
+            }
+        }
+        p.manifest_recipe.store(super::gfx_records::payload_key(&payload), Ordering::Release);
+        *p.on_use.lock().unwrap() = Some(Box::new(move || super::gfx_records::note(payload)));
     }
 }
 
@@ -4118,17 +4578,52 @@ pub(crate) fn shaders_of(key: u64, shaders: Vec<u64>) {
     used::parts(key, shaders);
 }
 
-/// The shaders of the pipelines earlier runs used, each by its own key (`used-shaders.txt`
-/// beside the DXIL cache): what a title's shader preparation translates. Empty before a run
-/// with this list has used a pipeline.
-pub fn earlier_used_shaders() -> std::collections::HashSet<u64> {
-    used::parse(&std::fs::read_to_string(crate::gpu::recomp::dxc::cache_dir().join("used-shaders.txt")).unwrap_or_default())
+/// Whether the active console profile is Xbox Series S (`lockhart`): checks `state::boot()`
+/// first (already folded with `xcl.toml` and `XCL_DEVICE_TYPE` in the host process), then falls
+/// back to `XCL_DEVICE_TYPE` for standalone `xcl shaders --used-only` and preparation workers
+/// where no boot record is loaded.
+pub(crate) fn profile_is_series_s() -> bool {
+    profile_is_series_s_from(
+        crate::state::boot().map(|b| b.config.is_series_s()),
+        std::env::var("XCL_DEVICE_TYPE").ok().as_deref(),
+    )
 }
 
-/// The keys of the pipelines earlier runs used (`used-pipelines.txt` beside the DXIL cache):
-/// what `xcl shaders --precompile --used-only` builds.
+fn profile_is_series_s_from(boot_series_s: Option<bool>, env_device_type: Option<&str>) -> bool {
+    if let Some(series_s) = boot_series_s {
+        return series_s;
+    }
+    env_device_type.and_then(crate::config::parse_device_type) == Some("lockhart")
+}
+
+/// File name for a per-profile usage or replay manifest beside the DXIL cache: Series X
+/// (`anaconda`, default) keeps `{stem}.{ext}` unchanged; Series S (`lockhart`) uses
+/// `{stem}-lockhart.{ext}` so switching profiles does not cross-pollinate startup preparation
+/// or runtime preload lists.
+pub(crate) fn used_file_name(stem: &str, ext: &str, series_s: bool) -> String {
+    if series_s { format!("{stem}-lockhart.{ext}") } else { format!("{stem}.{ext}") }
+}
+
+pub(crate) fn used_pipelines_name() -> String {
+    used_file_name("used-pipelines", "txt", profile_is_series_s())
+}
+
+pub(crate) fn used_shaders_name() -> String {
+    used_file_name("used-shaders", "txt", profile_is_series_s())
+}
+
+/// The shaders of the pipelines earlier runs used, each by its own key (`used-shaders.txt`
+/// or `used-shaders-lockhart.txt` beside the DXIL cache): what a title's shader preparation
+/// translates. Empty before a run with this list has used a pipeline.
+pub fn earlier_used_shaders() -> std::collections::HashSet<u64> {
+    used::parse(&std::fs::read_to_string(crate::gpu::recomp::dxc::cache_dir().join(used_shaders_name())).unwrap_or_default())
+}
+
+/// The keys of the pipelines earlier runs used (`used-pipelines.txt` or
+/// `used-pipelines-lockhart.txt` beside the DXIL cache): what
+/// `xcl shaders --precompile --used-only` builds.
 pub fn earlier_used_keys() -> std::collections::HashSet<u64> {
-    used::parse(&std::fs::read_to_string(crate::gpu::recomp::dxc::cache_dir().join("used-pipelines.txt")).unwrap_or_default())
+    used::parse(&std::fs::read_to_string(crate::gpu::recomp::dxc::cache_dir().join(used_pipelines_name())).unwrap_or_default())
 }
 
 /// Ask the used-pipeline writer to finish without ever joining it unboundedly.
@@ -4196,13 +4691,13 @@ mod used {
                     shaders: Mutex::new((HashSet::new(), None)),
                 };
             }
-            let path = crate::gpu::recomp::dxc::cache_dir().join("used-pipelines.txt");
+            let path = crate::gpu::recomp::dxc::cache_dir().join(super::used_pipelines_name());
             let earlier = parse_ranked(&std::fs::read_to_string(&path).unwrap_or_default());
             if !earlier.is_empty() {
                 crate::xlog_info!("D3D12.X: the pipelines of {} shader sets an earlier run used are built ahead of their first use", earlier.len());
             }
             let now = Journal::file(path.clone(), earlier.keys().copied().collect());
-            let shaders_path = path.with_file_name("used-shaders.txt");
+            let shaders_path = path.with_file_name(super::used_shaders_name());
             let shaders = parse(&std::fs::read_to_string(&shaders_path).unwrap_or_default());
             let shaders_file = std::fs::OpenOptions::new().create(true).append(true).open(&shaders_path).ok();
             Used {
@@ -4277,6 +4772,271 @@ fn preload_enabled() -> bool {
     *ENABLED.get_or_init(|| !std::env::var("XCL_PSO_PRELOAD").is_ok_and(|v| v.trim() == "0"))
 }
 
+/// The workers that build lazy pipelines no earlier run used ahead of their first use
+/// (`XCL_PSO_PRELOAD=0`: off, with main's ranked preload), in the order of `Backlog`, on threads
+/// of their own (`xcl-pso-ahead-*`) beside main's preload band (`xcl-pso-pre-*`: the pipelines of
+/// earlier runs, `used::rank`), at the lowest priority: a pipeline that is bound is not held up
+/// by the ones made ahead (whoever takes `job` first builds it; a bind's wait raises the worker
+/// building it), and the title's own threads are not either.
+struct Preload {
+    list: Mutex<Backlog>,
+    cv: Condvar,
+}
+
+/// The lazy pipelines no earlier run used, to build ahead of their first use, in this order: the
+/// compute ones binds go on without (`spared`); the title's other compute pipelines; then its
+/// graphics pipelines, first translated and compiled by DXC all of them (`Warm`: milliseconds to
+/// seconds each, no driver memory kept, and the disk caches hold them for the next run), then
+/// built by the driver one by one. (Those of earlier runs are main's ranked preload.) A retail
+/// title made its ~2 700 pipelines in its first 6 s and bound some of them for the first time up
+/// to 150 s later: each such bind waited 7 – 15 s for its pipeline, one after another, and no
+/// frame came for 156 s. A compute pipeline is waited for at its first dispatch (or its
+/// dispatches are skipped: `XCL_CS_PSO_WAIT_MS`), and one no earlier run used was built only
+/// then: a retail title's thread spent 57 s in the driver on one. Those are built by one worker
+/// at a time (`compute_out`): a title has ~1 600 of them, some a minute each in the driver, and
+/// with every worker on them the graphics pipelines would wait for all of them and be built at
+/// their first draws instead. A pipeline a bind wants is not taken from here (`unclaimed`): the
+/// workers build it at once, and a huge driver compile ahead of its use gives its turn to any
+/// other and takes no giant slot (`real::big_compile_turn`).
+#[derive(Default)]
+struct Backlog {
+    /// compute pipelines no earlier run used
+    compute: std::collections::VecDeque<Arc<Build>>,
+    /// a worker builds one of `compute` or `spared` (`next` hands out no other until `built`)
+    compute_out: bool,
+    /// compute pipelines binds go on without while they are built (`image_only`), sent here at
+    /// their first bind (`send_spared`): used, so built before `compute` and with no room or cap
+    spared: std::collections::VecDeque<Arc<Build>>,
+    warm: std::collections::VecDeque<Arc<Build>>,
+    cold: std::collections::VecDeque<Arc<Build>>,
+}
+
+/// What a backlog worker does with a pipeline.
+enum Step {
+    /// its build (`ahead`: of a pipeline nobody used yet – counts against `ahead_cap`;
+    /// `new_compute`: in the lane of `Backlog::compute`, `Backlog::built` after it)
+    Build { ahead: bool, new_compute: bool },
+    /// its translation and DXC compile; then back to the backlog for its build
+    Warm(Warm),
+}
+
+impl Backlog {
+    fn push(&mut self, build: Arc<Build>) {
+        if build.is_compute() {
+            self.compute.push_back(build);
+        } else if build.warm.lock().unwrap().is_some() {
+            self.warm.push_back(build);
+        } else {
+            self.cold.push_back(build);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.compute.len() + self.spared.len() + self.warm.len() + self.cold.len()
+    }
+
+    /// The next piece of work. `ahead`: pipelines nobody used yet may be worked on now
+    /// (`XCL_PSO_AHEAD`, free commit: `ahead_room`); `builds`: one more of them may be built by
+    /// the driver (`ahead_cap`). Without them those wait here.
+    fn next(&mut self, ahead: bool, builds: bool) -> Option<(Arc<Build>, Step)> {
+        // (`sent`: its copy in another lane is passed over there)
+        if !self.compute_out {
+            while let Some(build) = self.spared.pop_front() {
+                if build.untaken() {
+                    self.compute_out = true;
+                    return Some((build, Step::Build { ahead: false, new_compute: true }));
+                }
+            }
+        }
+        if ahead && builds && !self.compute_out {
+            while let Some(build) = self.compute.pop_front() {
+                if build.unclaimed() {
+                    self.compute_out = true;
+                    return Some((build, Step::Build { ahead: true, new_compute: true }));
+                }
+            }
+        }
+        if !ahead {
+            return None;
+        }
+        while let Some(build) = self.warm.pop_front() {
+            if !build.unclaimed() {
+                continue;
+            }
+            let warm = build.warm.lock().unwrap().take();
+            match warm {
+                Some(w) => return Some((build, Step::Warm(w))),
+                None => self.cold.push_back(build),
+            }
+        }
+        if !builds {
+            return None;
+        }
+        while let Some(build) = self.cold.pop_front() {
+            if build.unclaimed() {
+                return Some((build, Step::Build { ahead: true, new_compute: false }));
+            }
+        }
+        None
+    }
+
+    /// The build `next` handed out as `Step::Build` is over (built, or taken by a bind).
+    fn built(&mut self, new_compute: bool) {
+        if new_compute {
+            self.compute_out = false;
+        }
+    }
+}
+
+/// Lazy pipelines no earlier run used that the driver builds ahead of their first use
+/// (`XCL_PSO_AHEAD`, default 4096; 0: none, and none translated ahead either – only those of
+/// earlier runs are built ahead then). Each pipeline built keeps ~400 KB in the driver whether
+/// the title uses it or not: a retail game made ~51 000 and used few.
+fn ahead_cap() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| ahead_cap_of(std::env::var("XCL_PSO_AHEAD").ok().as_deref()))
+}
+
+fn ahead_cap_of(v: Option<&str>) -> usize {
+    v.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4096)
+}
+
+/// Commit that must be free for building ahead pipelines no earlier run used: the 6 GB DXC's
+/// compiles keep free for a running title (`dxc::wait_for_memory`) and 2 GB more. Below it they
+/// wait in the backlog (pipelines of an earlier run are built as before).
+const AHEAD_FREE: u64 = 8 << 30;
+
+fn ahead_room() -> bool {
+    ahead_cap() > 0 && super::real::big_compile_commit_free(AHEAD_FREE)
+}
+
+/// pipelines no earlier run used: translated ahead, built ahead by the backlog (`ahead_cap`);
+/// pipelines in the backlog
+static WARMED: AtomicUsize = AtomicUsize::new(0);
+static AHEAD_BUILDS: AtomicUsize = AtomicUsize::new(0);
+static BACKLOG: AtomicUsize = AtomicUsize::new(0);
+
+/// One more pipeline built ahead of its first use (by the backlog, or main's ranked preload):
+/// the log line at powers of two, one count for both.
+fn note_built_ahead() {
+    static DONE: AtomicUsize = AtomicUsize::new(0);
+    let n = DONE.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        crate::xlog_info!("D3D12.X: {n} pipelines built ahead of their first use");
+    }
+}
+
+/// The backlog and its workers, started at the first use (None: `XCL_PSO_PRELOAD=0`).
+fn preload_backlog() -> Option<&'static Preload> {
+    static Q: OnceLock<Option<Preload>> = OnceLock::new();
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let q = Q
+        .get_or_init(|| preload_enabled().then(|| Preload { list: Mutex::new(Backlog::default()), cv: Condvar::new() }))
+        .as_ref()?;
+    STARTED.call_once(|| {
+        let n = (crate::gpu::recomp::dxc::compile_threads() / 4).clamp(2, 4);
+        for _ in 0..n {
+            spawn_backlog_worker(q);
+        }
+    });
+    Some(q)
+}
+
+/// One more worker of the backlog (`preload_backlog`; `build_parks` starts one in a parked one's
+/// place). It builds through `run_build` as a preload worker: a bind's wait raises it.
+fn spawn_backlog_worker(q: &'static Preload) {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let k = NEXT.fetch_add(1, Ordering::Relaxed);
+    let _ = std::thread::Builder::new().name(format!("xcl-pso-ahead-{k}")).stack_size(64 << 20).spawn(move || {
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        }
+        PRELOAD_WORKER.set(true);
+        loop {
+            let (build, step) = {
+                let mut g = q.list.lock().unwrap();
+                loop {
+                    let next = g.next(ahead_room(), AHEAD_BUILDS.load(Ordering::Relaxed) < ahead_cap());
+                    BACKLOG.store(g.len(), Ordering::Relaxed);
+                    if let Some(next) = next {
+                        break next;
+                    }
+                    // (pipelines waiting for free commit are looked at again in a second)
+                    g = q.cv.wait_timeout(g, std::time::Duration::from_secs(1)).unwrap().0;
+                }
+            };
+            let (ahead, new_compute) = match step {
+                Step::Warm(warm) => {
+                    // (a translation that panics loses its warm-up, not this worker)
+                    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(warm)) {
+                        crate::xlog_error!("D3D12.X: panic while translating a pipeline ahead: {}", panic_message(payload.as_ref()));
+                    }
+                    WARMED.fetch_add(1, Ordering::Relaxed);
+                    if build.unclaimed() {
+                        q.list.lock().unwrap().cold.push_back(build);
+                    }
+                    continue;
+                }
+                Step::Build { ahead, new_compute } => (ahead, new_compute),
+            };
+            // (released meanwhile: its job goes; None: a bind's worker took it and builds it)
+            let job = if build.orphan.load(Ordering::Acquire) {
+                drop_unstarted_job(&build);
+                None
+            } else {
+                build.job.lock().unwrap().take()
+            };
+            if let Some(job) = job {
+                if ahead {
+                    AHEAD_BUILDS.fetch_add(1, Ordering::Relaxed);
+                }
+                PRELOAD_STEP.with(|s| s.set(Some(new_compute)));
+                run_build(&build, job);
+                let parked = PRELOAD_STEP.with(|s| s.take()).is_none();
+                note_built_ahead();
+                // (its lane went back and another worker took its place: `build_parks`)
+                if parked {
+                    return;
+                }
+            }
+            q.list.lock().unwrap().built(new_compute);
+        }
+    });
+}
+
+/// A lazy pipeline no earlier run used (called by `submit_as` for a Build it created, `key` != 0,
+/// not known to `used::rank`): to the backlog, built ahead of its first use. Nothing with
+/// `XCL_PSO_AHEAD=0` or without the backlog.
+fn send_ahead(build: &Arc<Build>) {
+    if ahead_cap() == 0 {
+        return;
+    }
+    let Some(q) = preload_backlog() else { return };
+    let mut b = q.list.lock().unwrap();
+    b.push(build.clone());
+    BACKLOG.store(b.len(), Ordering::Relaxed);
+    q.cv.notify_one();
+}
+
+/// The build of a pipeline binds do not wait for (`image_only`) goes to the backlog `q`, in the
+/// lane of new compute pipelines (`Backlog::spared`: one at a time), not to the workers builds a
+/// bind waits for go to: there each of them, unwanted, waited for the one unwanted slot of huge
+/// driver compiles, and with more of them than workers a build a bind waited for stood in the
+/// queue behind them. The caller has set `build.sent` (`resolve_spared`). Without the backlog
+/// (`XCL_PSO_PRELOAD=0`): to those workers.
+fn send_spared(build: &Arc<Build>, q: Option<&Preload>) {
+    let Some(q) = q else {
+        // (`schedule` sends only a build not sent yet)
+        build.sent.store(false, Ordering::Release);
+        schedule(build, Priority::BoundSoon, false, None);
+        return;
+    };
+    let mut b = q.list.lock().unwrap();
+    b.spared.push_back(build.clone());
+    BACKLOG.store(b.len(), Ordering::Relaxed);
+    q.cv.notify_one();
+}
 #[cfg(test)]
 mod used_tests {
     use super::*;
@@ -5207,6 +5967,8 @@ mod used_tests {
             driver: AtomicUsize::new(0),
             compute,
             key: 0,
+            manifest_recipe: AtomicU64::new(0),
+            track_used: true,
             used: AtomicBool::new(false),
             late: AtomicBool::new(false),
             spared: AtomicBool::new(false),
@@ -7345,6 +8107,8 @@ mod used_tests {
         // Ordinary/default resolution bookkeeping does not touch the opt-in candidate journal.
         let pending = Pending {
             build: first_build.clone(), driver: AtomicUsize::new(0), compute: false, key: 0,
+            manifest_recipe: AtomicU64::new(0),
+            track_used: true,
             used: AtomicBool::new(false), late: AtomicBool::new(false), spared: AtomicBool::new(false),
             on_use: Mutex::new(None),
         };
@@ -9308,47 +10072,27 @@ mod used_tests {
         assert_eq!(ranks.get(&0x30), Some(&2));
     }
 
-    /// A lazy compute pipeline an earlier run used is built without a bind; another one is
-    /// built only at its first use, and that use is kept for the next run.
+    /// A lazy pipeline of shaders an earlier run used is built without a bind; another one is
+    /// not kept as used until its first use (the backlog may build it ahead of that: `send_ahead`),
+    /// and that use is kept for the next run.
     #[test]
     fn a_pipeline_an_earlier_run_used_is_built_ahead_of_its_first_use() {
         let (known, unknown) = (0x7E57_7001usize, 0x7E57_7002usize);
         let (known_key, unknown_key) = (0x5EED_0001u64, 0x5EED_0002u64);
         used::earlier_run_used(known_key);
-        submit_lazy(known, true, Box::new(|| 0x4321), known_key);
-        submit_lazy(unknown, true, Box::new(|| 0x4322), unknown_key);
+        submit_lazy(known, false, Box::new(|| 0x4321), known_key);
+        submit_lazy(unknown, false, Box::new(|| 0x4322), unknown_key);
         let start = std::time::Instant::now();
         while is_pending(known) && start.elapsed() < std::time::Duration::from_secs(10) {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(!is_pending(known), "built by the workers that build ahead, with no bind");
         assert_eq!(resolve(known), 0x4321);
-        assert!(is_pending(unknown), "nobody used it and no earlier run did");
-        assert!(!used::noted(unknown_key));
+        assert!(!used::noted(unknown_key), "nobody used it and no earlier run did");
         assert_eq!(resolve_wait(unknown), 0x4322);
         assert!(used::noted(unknown_key) && used::noted(known_key), "a first use is kept for the next run");
         released(known);
         released(unknown);
-    }
-
-    #[test]
-    fn graphics_preload_uses_the_full_recipe_instead_of_the_shader_set() {
-        let (known, sibling) = (0x7E57_7003usize, 0x7E57_7004usize);
-        let key = 0x5EED_0003;
-        used::earlier_run_used(key);
-        let known_recipe = b"same shaders, first graphics state";
-        let sibling_recipe = b"same shaders, other graphics state";
-        let history = HashMap::from([(known_recipe.to_vec(), 0)]);
-        submit_lazy(known, false, Box::new(|| 0x4323), key);
-        submit_lazy(sibling, false, Box::new(|| 0x4324), key);
-        schedule_graphics_from_history(known, known_recipe, &history);
-        schedule_graphics_from_history(sibling, sibling_recipe, &history);
-        assert!(entry(known).unwrap().build.sent.load(Ordering::Acquire));
-        assert!(!entry(sibling).unwrap().build.sent.load(Ordering::Acquire));
-        assert_eq!(resolve_wait(known), 0x4323);
-        assert_eq!(resolve_wait(sibling), 0x4324);
-        released(known);
-        released(sibling);
     }
 
     /// What a pipeline's first use tells (a graphics one's description: `gfx_records`) is told
@@ -9361,15 +10105,24 @@ mod used_tests {
         let t = told.clone();
         on_first_use(standin, Box::new(move || { t.fetch_add(1, Ordering::SeqCst); }));
         assert_eq!(told.load(Ordering::SeqCst), 0, "not at its making");
-        need_by_submit(standin);
-        assert_eq!(told.load(Ordering::SeqCst), 1, "record the recipe before a deferred submit waits");
-        assert!(used::noted(key));
         assert_eq!(resolve_wait(standin), 0x4331);
         assert_eq!(told.load(Ordering::SeqCst), 1);
         assert_eq!(resolve(standin), 0x4331);
         assert_eq!(resolve_wait(standin), 0x4331);
         assert_eq!(told.load(Ordering::SeqCst), 1, "once");
         on_first_use(0x7E57_7012, Box::new(|| unreachable!("no such pipeline")));
+        released(standin);
+    }
+
+    #[test]
+    fn graphics_first_use_carries_the_exact_serialized_recipe_identity() {
+        let standin = 0x7E57_7013usize;
+        let payload = b"canonical graphics recipe".to_vec();
+        submit_lazy(standin, false, Box::new(|| 0x4332), 0x5EED_0013);
+        on_first_use_graphics(standin, payload.clone());
+        let pending = entry(standin).unwrap();
+        assert_eq!(pending.manifest_recipe.load(Ordering::Acquire), super::super::gfx_records::payload_key(&payload));
+        assert!(pending.on_use.lock().unwrap().is_some());
         released(standin);
     }
 
@@ -9529,6 +10282,389 @@ mod used_tests {
         calls.end(5, 9, t_stale);
     }
 
+    /// The pipeline line's counts: lazy pipelines made (graphics among them), built at their
+    /// first use or before it, with a huge program; a bind's wait is counted with its time, and
+    /// one under a second is not logged.
+    #[test]
+    fn lazy_pipelines_and_the_waits_for_them_are_counted() {
+        let before = stats();
+        let (first_use, ahead) = (0x7E57_C001usize, 0x7E57_C002usize);
+        submit_lazy(first_use, true, Box::new(|| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            note_huge();
+            0x6161
+        }), 0);
+        let key = 0x5EED_C002u64;
+        used::earlier_run_used(key);
+        submit_lazy(ahead, false, Box::new(|| 0x6262), key);
+        let start = std::time::Instant::now();
+        while is_pending(ahead) && start.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!is_pending(ahead), "built ahead with no bind");
+        assert_eq!(resolve_wait_for(first_use, None), 0x6161);
+        assert!(!entry(first_use).unwrap().build.warned.load(Ordering::Relaxed), "a short wait is not logged");
+        let after = stats();
+        assert!(after.made >= before.made + 2 && after.graphics > before.graphics, "{before:?} → {after:?}");
+        assert!(after.built >= before.built + 2 && after.ahead > before.ahead && after.huge > before.huge, "{before:?} → {after:?}");
+        assert!(after.waits.0 > before.waits.0 && after.waits.1 >= before.waits.1 + 5000, "{before:?} → {after:?}");
+        released(first_use);
+        released(ahead);
+    }
+
+    /// The line is written when a count changed, with the waits of its 2 s only.
+    #[test]
+    fn the_pipeline_line_comes_when_a_count_changed() {
+        let last = Stats { made: 10, graphics: 8, built: 2, ahead: 1, huge: 0, warmed: 4, backlog: 6, waits: (3, 4_000_000) };
+        assert_eq!(stats_line(&last, &last, 256), None);
+        let now = Stats { built: 3, waits: (5, 6_500_000), ..last };
+        let line = stats_line(&now, &last, 256).unwrap();
+        assert!(line.contains("10 made (8 graphics), 3 built (1 before their first use, 0 with 256 KB of DXIL or more), 4 translated ahead, 6 in the build-ahead backlog"), "{line}");
+        assert!(line.contains("waited 2500 ms for pipelines being built (2 waits in 2 s)"), "{line}");
+    }
+
+    /// A compute pipeline sent to the workers when made (`XCL_LAZY_PSO=0`) carries its console
+    /// program as a lazy one does: a late one is logged by it (`resolve_within`).
+    #[test]
+    fn a_pipeline_sent_to_the_workers_when_made_carries_its_record() {
+        let standin = 0x7E57_C026usize;
+        let (go, finish) = mpsc::channel::<()>();
+        submit_eager_with(standin, true, Box::new(move || {
+            let _ = finish.recv();
+            0x6A6A
+        }), 0, None, 0x5EED_C026);
+        assert_eq!(entry(standin).map(|p| p.build.record), Some(0x5EED_C026));
+        go.send(()).unwrap();
+        assert_eq!(resolve_wait_for(standin, None), 0x6A6A);
+        released(standin);
+    }
+
+    /// A lazy graphics pipeline of shaders no run used yet is translated, then built, with no
+    /// bind – when commit is free.
+    #[test]
+    fn a_lazy_graphics_pipeline_is_translated_then_built_ahead_of_its_first_use() {
+        let standin = 0x7E57_C010usize;
+        let warmed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let w = warmed.clone();
+        let room = ahead_room();
+        submit_lazy_keyed_with(
+            standin,
+            false,
+            Box::new(move || if w.load(Ordering::Acquire) { 0x6464 } else { 1 }),
+            0x5EED_C010,
+            None,
+            Some(Box::new(move || warmed.store(true, Ordering::Release))),
+            0,
+        );
+        let start = std::time::Instant::now();
+        let limit = std::time::Duration::from_secs(if room { 10 } else { 1 });
+        while is_pending(standin) && start.elapsed() < limit {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if room {
+            assert!(!is_pending(standin), "built with no bind");
+            assert_eq!(resolve(standin), 0x6464, "translated before the driver built it");
+        } else {
+            assert!(is_pending(standin), "short of commit: not built ahead");
+        }
+        released(standin);
+    }
+
+    /// A build's warm-up goes when the build is over or will not run (`complete`,
+    /// `drop_unstarted_job`): what the translation ahead holds is of no use then.
+    #[test]
+    fn a_finished_or_dropped_build_lets_its_warm_up_go() {
+        let built = Arc::new(Build::new(Box::new(|| 0), false).with_submit(true, 0, Some(Box::new(|| {}) as Warm)));
+        assert!(built.lazy && built.warm.lock().unwrap().is_some());
+        complete(&built, 0);
+        assert!(built.warm.lock().unwrap().is_none(), "complete drops it");
+        let dropped = Arc::new(Build::new(Box::new(|| 0), false).with_submit(true, 0x5EED_C027, Some(Box::new(|| {}) as Warm)));
+        assert_eq!(dropped.record, 0x5EED_C027);
+        drop_unstarted_job(&dropped);
+        assert!(dropped.warm.lock().unwrap().is_none(), "an unstarted job's goes with it");
+    }
+
+    /// A dispatch is put off to the submit only where it would wait now: not with a pipeline that
+    /// writes only images (its dispatches are left out while it is built) nor with one a bind
+    /// already waited for past its budget. A submit that says it will wait for a pipeline counts
+    /// once among its waiters however often it says so, and leaves when that wait runs out; a
+    /// late or spared pipeline it does not count at all.
+    #[test]
+    fn a_dispatch_is_put_off_only_where_it_would_wait() {
+        let (plain, spared) = (0x7E57_F001usize, 0x7E57_F002usize);
+        let (go, finish) = mpsc::channel::<()>();
+        let finish = Arc::new(Mutex::new(finish));
+        for standin in [plain, spared] {
+            let finish = finish.clone();
+            submit_lazy(standin, true, Box::new(move || {
+                let _ = finish.lock().unwrap().recv_timeout(std::time::Duration::from_secs(10));
+                0x7171
+            }), 0);
+        }
+        image_only(spared);
+        assert!(waits_for(plain));
+        assert!(!waits_for(spared), "its dispatches are left out while it is built");
+        let p = entry(plain).unwrap();
+        want(plain);
+        want(plain);
+        assert_eq!(p.build.demand.lock().unwrap().waiters, 1, "a submit counts once");
+        assert!(p.build.wanted.load(Ordering::Acquire));
+        assert_eq!(resolve_within(&p, plain, std::time::Duration::from_millis(50)), plain);
+        assert_eq!(p.build.demand.lock().unwrap().waiters, 0, "the submit's count leaves with the wait that ran out");
+        assert!(!p.build.wanted.load(Ordering::Acquire), "nobody waits: not wanted");
+        assert!(!waits_for(plain), "late: binds go on without it");
+        // a later submit that puts it off does not wait for it: it does not count
+        want(plain);
+        assert_eq!(p.build.demand.lock().unwrap().waiters, 0, "a late build stays unwanted");
+        assert_eq!(resolve_within(&p, plain, std::time::Duration::from_millis(50)), plain);
+        assert_eq!(p.build.demand.lock().unwrap().waiters, 0);
+        // a submit counted before another thread's wait made it late leaves at its own
+        {
+            let mut d = p.build.demand.lock().unwrap();
+            d.ahead = true;
+            p.build.add_waiter(&mut d);
+        }
+        assert_eq!(resolve_within(&p, plain, std::time::Duration::from_millis(50)), plain);
+        assert_eq!(p.build.demand.lock().unwrap().waiters, 0, "the submit's count leaves with its wait for a late build");
+        want(spared);
+        assert_eq!(entry(spared).unwrap().build.demand.lock().unwrap().waiters, 0, "nobody waits for a spared build");
+        drop(go);
+        let start = std::time::Instant::now();
+        while (is_pending(plain) || is_pending(spared)) && start.elapsed() < std::time::Duration::from_secs(20) {
+            let _ = resolve(spared);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!waits_for(plain) && !waits_for(spared), "built");
+        let _ = released(plain);
+        let _ = released(spared);
+    }
+
+    #[test]
+    fn the_put_off_line_says_what_became_of_the_put_off_dispatches() {
+        let last = PutOffStats::default();
+        assert_eq!(put_off_line(&last, &last), None);
+        let idle = PutOffStats { needed: 5, ..last };
+        assert_eq!(put_off_line(&idle, &last), None, "nothing put off: no line");
+        let now = PutOffStats { calls: [12, 1, 9, 2, 1], needed: 7, waits: (6, 2_500_000), segments: 24 };
+        let before = PutOffStats { calls: [4, 0, 4, 0, 0], waits: (2, 500_000), ..Default::default() };
+        let line = put_off_line(&now, &before).unwrap();
+        assert!(line.contains("12 put off to the submit (8 in 2 s), 1 waited in the call"), "{line}");
+        assert!(line.contains("at submits 9 recorded, 2 skipped (build failed or late), 1 dropped"), "{line}");
+        assert!(line.contains("7 pipelines needed by a submit;"), "{line}");
+        assert!(line.contains("submits waited 2000 ms for them in 2 s (4 waits; 2500 ms so far)"), "{line}");
+        assert!(line.contains("at most 24 segments in a recording"), "{line}");
+        assert_eq!(put_off_line(&now, &now), None, "nothing changed: no line");
+    }
+
+    /// A wait that passes a second is noted on its pipeline (and logged once for it).
+    #[test]
+    fn a_wait_past_a_second_is_noted_on_its_pipeline() {
+        let standin = 0x7E57_C003usize;
+        submit(standin, false, Box::new(|| {
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            0x6363
+        }));
+        let p = entry(standin).unwrap();
+        assert_eq!(resolve_wait_for(standin, None), 0x6363);
+        assert!(p.build.warned.load(Ordering::Relaxed));
+        released(standin);
+    }
+
+    /// A build that takes 600 ms and gives `real`.
+    fn slow(real: usize) -> Job {
+        Box::new(move || {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            real
+        })
+    }
+
+    /// The budget for graphics pipelines is a thread's for a second, not one for each pipeline:
+    /// once it is spent the next pipeline is not waited for at all, it comes back with time
+    /// (half of it in half a second) and never grows past itself. With a budget for each
+    /// pipeline a title's thread stood still that long for every one of hundreds of pipelines
+    /// it used for the first time.
+    #[test]
+    fn the_graphics_budget_is_a_threads_for_a_second() {
+        use std::time::{Duration, Instant};
+        std::thread::spawn(|| {
+            let budget = Duration::from_millis(100);
+            let t0 = Instant::now();
+            assert_eq!(gfx_wait_left(budget, t0), budget, "all of it at first");
+            gfx_wait_spent(Duration::from_millis(100));
+            assert_eq!(gfx_wait_left(budget, t0), Duration::ZERO, "spent: the next pipeline is not waited for");
+            let half = gfx_wait_left(budget, t0 + Duration::from_millis(500));
+            assert!((half.as_secs_f64() - 0.050).abs() < 0.001, "half a second later half of it is back: {half:?}");
+            assert_eq!(gfx_wait_left(budget, t0 + Duration::from_secs(5)), budget, "never more than the budget");
+            gfx_wait_spent(Duration::from_millis(30));
+            let left = gfx_wait_left(budget, t0 + Duration::from_secs(5));
+            assert!((left.as_secs_f64() - 0.070).abs() < 0.001, "what was waited is taken off: {left:?}");
+            gfx_wait_spent(Duration::from_secs(9));
+            assert_eq!(gfx_wait_left(budget, t0 + Duration::from_secs(5)), Duration::ZERO, "a long wait leaves nothing, not a debt");
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// With a budget for graphics pipelines a draw waits no longer than it and later draws of
+    /// that pipeline do not wait; a dispatch waits for its compute pipeline however long it takes.
+    #[test]
+    fn only_a_graphics_pipeline_is_left_after_its_budget() {
+        use std::time::{Duration, Instant};
+        let (gfx, cs) = (0x7E57_C020usize, 0x7E57_C021usize);
+        submit(gfx, false, slow(0x6565));
+        submit(cs, true, slow(0x6666));
+        let budget = Some(Duration::from_millis(30));
+        let t = Instant::now();
+        assert_eq!(resolve_wait_budgets(gfx, None, budget, None), gfx, "not built within the budget: the stand-in");
+        assert!(t.elapsed() < Duration::from_millis(400), "waited {:?}", t.elapsed());
+        let t = Instant::now();
+        assert_eq!(resolve_wait_budgets(gfx, None, budget, None), gfx);
+        assert!(t.elapsed() < Duration::from_millis(20), "a late pipeline is not waited for again ({:?})", t.elapsed());
+        assert_eq!(resolve_wait_budgets(cs, None, budget, None), 0x6666, "a compute pipeline is waited for");
+        let start = Instant::now();
+        while is_pending(gfx) && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(resolve_wait_budgets(gfx, None, budget, None), 0x6565, "built by a worker");
+        let all = Some(Duration::from_secs(5));
+        assert_eq!(budget_for(true, all, budget, None), all, "XCL_PSO_WAIT_MS still holds for compute");
+        assert_eq!(budget_for(false, all, None, None), all);
+        assert_eq!(budget_for(false, all, budget, None), budget);
+        assert_eq!(budget_of(None), None);
+        assert_eq!(budget_of(Some("0")), None, "0: wait until built");
+        assert_eq!(budget_of(Some(" 250 ")), Some(Duration::from_millis(250)));
+        assert_eq!(budget_of(Some("soon")), None);
+        released(gfx);
+        released(cs);
+    }
+
+    /// A build a bind gave up waiting for is no longer wanted (it goes back behind the gate of
+    /// huge driver compiles); it was wanted while the bind waited.
+    #[test]
+    fn a_build_is_no_longer_wanted_once_its_wait_ran_out() {
+        use std::time::{Duration, Instant};
+        let standin = 0x7E57_C022usize;
+        let (started_tx, started) = mpsc::channel();
+        submit(standin, false, Box::new(move || {
+            started_tx.send(()).unwrap();
+            let until = |want: bool| {
+                let t = Instant::now();
+                while build_is_wanted() != want && t.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                build_is_wanted() == want
+            };
+            if until(true) && until(false) { 0x6767 } else { 1 }
+        }));
+        started.recv().unwrap();
+        assert_eq!(resolve_wait_budgets(standin, None, Some(Duration::from_millis(300)), None), standin);
+        let start = Instant::now();
+        while is_pending(standin) && start.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(resolve(standin), 0x6767, "wanted while the bind waited, not after it gave up");
+        released(standin);
+    }
+
+    /// With a budget of compute pipelines (`XCL_CS_PSO_WAIT_MS`) a dispatch waits no longer than
+    /// it and later dispatches of that pipeline do not wait; the bind's thread does not build the
+    /// pipeline, a worker does – also a lazy one nobody sent to the workers yet. Without it a
+    /// compute pipeline is waited for as before.
+    #[test]
+    fn a_compute_pipeline_is_waited_for_no_longer_than_its_own_budget() {
+        use std::time::{Duration, Instant};
+        let standin = 0x7E57_C023usize;
+        let (built_on, on) = mpsc::channel();
+        let (go, finish) = mpsc::channel::<()>();
+        submit_lazy(standin, true, Box::new(move || {
+            let _ = built_on.send(std::thread::current().id());
+            let _ = finish.recv();
+            0x6868
+        }), 0);
+        let cs = Some(Duration::from_millis(30));
+        let t = Instant::now();
+        assert_eq!(resolve_wait_budgets(standin, None, None, cs), standin, "not built within the budget: the stand-in");
+        assert!(t.elapsed() < Duration::from_millis(400), "waited {:?}", t.elapsed());
+        let builder = on.recv_timeout(Duration::from_secs(10)).expect("a worker builds it");
+        assert_ne!(builder, std::thread::current().id(), "the bind's thread does not build it");
+        let t = Instant::now();
+        assert_eq!(resolve_wait_budgets(standin, None, None, cs), standin);
+        assert!(t.elapsed() < Duration::from_millis(20), "a late pipeline is not waited for again ({:?})", t.elapsed());
+        go.send(()).unwrap();
+        let start = Instant::now();
+        while is_pending(standin) && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(resolve_wait_budgets(standin, None, None, cs), 0x6868, "built by a worker");
+        released(standin);
+        let (all, gfx) = (Some(Duration::from_secs(5)), Some(Duration::from_millis(100)));
+        assert_eq!(budget_for(true, None, None, None), None, "unset: a compute pipeline is waited for until it is built");
+        assert_eq!(budget_for(true, None, gfx, None), None, "the graphics budget is not one of compute pipelines");
+        assert_eq!(budget_for(true, all, gfx, None), all, "unset: XCL_PSO_WAIT_MS as before");
+        assert_eq!(budget_for(true, all, gfx, cs), cs, "its own before XCL_PSO_WAIT_MS");
+        assert_eq!(budget_for(true, None, None, cs), cs);
+        assert_eq!(budget_for(false, all, None, cs), all, "not one of graphics pipelines");
+        assert_eq!(budget_for(false, None, gfx, cs), gfx);
+        assert_eq!(budget_for(false, None, None, cs), None);
+    }
+
+    /// A late compute program is logged once, not once for each of its pipelines.
+    #[test]
+    fn a_late_compute_program_is_logged_once() {
+        assert!(first_late(0x5EED_C024));
+        assert!(!first_late(0x5EED_C024), "another pipeline of the same program");
+        assert!(first_late(0x5EED_C025));
+    }
+
+    /// `peek` names the real pipeline once built and, unlike `resolve`, neither notes a use nor
+    /// sends a lazy one to the workers.
+    #[test]
+    fn a_peek_changes_nothing() {
+        let standin = 0x7E57_C0DEusize;
+        let build = Arc::new(Build::new(Box::new(|| 0), false));
+        let p = Arc::new(Pending {
+            build: build.clone(),
+            driver: AtomicUsize::new(0),
+            compute: false,
+            key: 0x5EED_C0DE,
+            manifest_recipe: AtomicU64::new(0),
+            track_used: true,
+            used: Default::default(),
+            late: Default::default(),
+            spared: Default::default(),
+            on_use: Default::default(),
+        });
+        PENDING.insert(standin, p.clone());
+        assert_eq!(peek(standin), standin, "not built");
+        assert!(!build.sent.load(Ordering::Acquire) && !build.used.load(Ordering::Relaxed));
+        build.real.store(0x6A6B, Ordering::Release);
+        assert_eq!(peek(standin), 0x6A6B);
+        assert_eq!(peek(0x7E57_C0DF), 0x7E57_C0DF, "not async");
+        assert!(Arc::ptr_eq(&PENDING.remove(standin).unwrap(), &p));
+    }
+
+    #[test]
+    fn used_manifests_separate_series_s_from_series_x() {
+        assert_eq!(used_file_name("used-pipelines", "txt", false), "used-pipelines.txt");
+        assert_eq!(used_file_name("used-shaders", "txt", false), "used-shaders.txt");
+        assert_eq!(used_file_name("used-graphics-pipelines", "bin", false), "used-graphics-pipelines.bin");
+        assert_eq!(used_file_name("used-pipelines", "txt", true), "used-pipelines-lockhart.txt");
+        assert_eq!(used_file_name("used-shaders", "txt", true), "used-shaders-lockhart.txt");
+        assert_eq!(used_file_name("used-graphics-pipelines", "bin", true), "used-graphics-pipelines-lockhart.bin");
+
+        // Host boot config takes precedence over environment variables.
+        assert!(profile_is_series_s_from(Some(true), Some("anaconda")));
+        assert!(!profile_is_series_s_from(Some(false), Some("lockhart")));
+        // Standalone CLI / preparation workers without a boot record fall back to XCL_DEVICE_TYPE.
+        for raw in ["lockhart", "Series S", "series_s", "xss", "S"] {
+            assert!(profile_is_series_s_from(None, Some(raw)), "{raw}");
+        }
+        for raw in ["anaconda", "Series X", "xsx", "X", "", "unknown"] {
+            assert!(!profile_is_series_s_from(None, Some(raw)), "{raw}");
+        }
+        assert!(!profile_is_series_s_from(None, None));
+    }
+
     #[test]
     fn released_queued_pipeline_drops_job_immediately_before_workers_drain() {
         let _sat = WORKER_SATURATION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -9602,7 +10738,7 @@ mod used_tests {
             let key = 0x5EED_A200u64 + k as u64;
             used::earlier_run_used(key);
             let (tx, g) = (p_tx.clone(), p_gate.clone());
-            submit_lazy(standin, true, Box::new(move || {
+            submit_lazy(standin, false, Box::new(move || {
                 let _ = tx.send(());
                 let mut open = g.0.lock().unwrap();
                 while !*open {
@@ -9620,7 +10756,7 @@ mod used_tests {
         used::earlier_run_used(key_p);
         let (ran_p, dropped_p) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (ran_job, flag_p) = (ran_p.clone(), DropFlag(dropped_p.clone()));
-        submit_lazy(target_p, true, Box::new(move || {
+        submit_lazy(target_p, false, Box::new(move || {
             let _keep = &flag_p;
             ran_job.store(true, Ordering::Release);
             0xA2FF
@@ -9684,71 +10820,231 @@ fn resolve_pending(p: &Pending, pso: usize) -> usize {
     p.note_use();
     match p.build.real.load(Ordering::Acquire) {
         0 => {
-            // a lazy one is wanted now: to the workers
+            // a lazy one is wanted now: to the workers (one binds do not wait for to the
+            // backlog's lane, as `resolve_spared` sends it: a bind no longer waits for a compute
+            // pipeline, its dispatch does)
             let stand = p.stand(pso);
-            schedule(&p.build, Priority::BoundSoon, false, None);
-            p.build.promote(Priority::Foreground);
+            if p.spared.load(Ordering::Acquire) {
+                if !p.build.sent.swap(true, Ordering::AcqRel) {
+                    send_spared(&p.build, preload_backlog());
+                }
+            } else {
+                schedule(&p.build, Priority::BoundSoon, false, None);
+                p.build.promote(Priority::Foreground);
+            }
             stand
         }
         r => r,
     }
 }
 
+/// `resolve` with no side effects (for a report): the real pipeline behind `pso` once built,
+/// else `pso` itself – no use noted, nothing sent to the workers.
+pub(super) fn peek(pso: usize) -> usize {
+    entry(pso).map(|p| p.build.real.load(Ordering::Acquire)).filter(|&r| r != 0).unwrap_or(pso)
+}
+
 /// `resolve`, waiting for a pipeline still being built on a foreground worker.
 pub fn resolve_wait(pso: usize) -> usize {
-    resolve_wait_for(pso, wait_budget())
+    resolve_wait_budgets(pso, wait_budget(), gfx_wait_budget(), cs_wait_budget())
 }
 
 /// The pipeline to bind and whether that exact choice was a stand-in for an unfinished build.
 /// The answer stays true if a successful build ends after this bind chose its stand-in.
 pub fn resolve_wait_bound(pso: usize) -> (usize, bool) {
-    resolve_wait_bound_for(pso, wait_budget())
+    let Some(p) = entry(pso) else { return (pso, false) };
+    let bound = resolve_wait_budgets(pso, wait_budget(), gfx_wait_budget(), cs_wait_budget());
+    (bound, p.bound_unbuilt(pso, bound))
+}
+
+/// `resolve_wait_bound` with one `budget` for the pipeline (None: until it is built).
+#[cfg(test)]
+fn resolve_wait_bound_for(pso: usize, budget: Option<std::time::Duration>) -> (usize, bool) {
+    let Some(p) = entry(pso) else { return (pso, false) };
+    let bound = resolve_wait_for(pso, budget);
+    (bound, p.bound_unbuilt(pso, bound))
+}
+
+/// `resolve_wait` with the budget of every pipeline (`XCL_PSO_WAIT_MS`), the one of graphics
+/// pipelines (`XCL_GFX_PSO_WAIT_MS`) and the one of compute pipelines (`XCL_CS_PSO_WAIT_MS`).
+fn resolve_wait_budgets(pso: usize, all: Option<std::time::Duration>, gfx: Option<std::time::Duration>, cs: Option<std::time::Duration>) -> usize {
+    let Some(compute) = entry(pso).map(|p| p.compute) else { return resolve_wait_for(pso, None) };
+    match gfx.filter(|_| !compute) {
+        // the graphics budget is a thread's for a second, not one for each pipeline
+        Some(budget) => {
+            let start = std::time::Instant::now();
+            let r = resolve_wait_for(pso, Some(gfx_wait_left(budget, start)));
+            gfx_wait_spent(start.elapsed());
+            r
+        }
+        None => resolve_wait_for(pso, budget_for(compute, all, gfx, cs)),
+    }
+}
+
+thread_local! {
+    /// What this thread may still wait for graphics pipelines (`gfx_wait_left`): the
+    /// milliseconds left, and when they were last counted.
+    static GFX_WAIT: std::cell::Cell<(f64, Option<std::time::Instant>)> = const { std::cell::Cell::new((0.0, None)) };
+}
+
+/// How long this thread may wait for a graphics pipeline at `now`, with `budget` to spend in a
+/// second: what is left of it (it fills again at `budget` a second, to `budget` at most).
+///
+/// The budget is not one for each pipeline: the first frames of a title's world bind hundreds
+/// of pipelines never used before, one draw after another on one thread. With 500 ms for each,
+/// a retail title's thread stood still 500 ms more than 500 times in a row on a cold cache and
+/// showed no frame for minutes, although every one of those pipelines was being built
+/// meanwhile. With a share of the thread's time instead, the wait is spent on the first ones
+/// (and on any that is built within milliseconds: a pipeline made from a kept blob), the
+/// thread goes on, and the rest draw once they are built.
+fn gfx_wait_left(budget: std::time::Duration, now: std::time::Instant) -> std::time::Duration {
+    GFX_WAIT.with(|w| {
+        let (left, at) = w.get();
+        let full = budget.as_secs_f64() * 1000.0;
+        let left = match at {
+            None => full,
+            Some(at) => (left + now.saturating_duration_since(at).as_secs_f64() * full).min(full),
+        };
+        w.set((left, Some(now)));
+        std::time::Duration::from_secs_f64(left / 1000.0)
+    })
+}
+
+/// This thread waited `waited` for a graphics pipeline (`gfx_wait_left`).
+fn gfx_wait_spent(waited: std::time::Duration) {
+    GFX_WAIT.with(|w| {
+        let (left, at) = w.get();
+        w.set(((left - waited.as_secs_f64() * 1000.0).max(0.0), at));
+    })
+}
+
+/// How long a bind waits for a pipeline of this kind: a compute one by `cs` if there is one, else
+/// by `all` (a skipped dispatch leaves out data for later work: `cs_wait_budget`), a graphics one
+/// by `gfx` if there is one.
+fn budget_for(compute: bool, all: Option<std::time::Duration>, gfx: Option<std::time::Duration>, cs: Option<std::time::Duration>) -> Option<std::time::Duration> {
+    if compute { cs.or(all) } else { gfx.or(all) }
 }
 
 /// `resolve_wait`, waiting at most `budget` (None: until the pipeline is built).
 fn resolve_wait_for(pso: usize, budget: Option<std::time::Duration>) -> usize {
-    let Some(p) = entry(pso) else { return pso };
+    let Some(p) = entry(pso) else {
+        super::pso_manifest::note_ready_compute(pso);
+        return pso;
+    };
     p.note_use();
     resolve_wait_pending(&p, pso, budget)
-}
-
-fn resolve_wait_bound_for(pso: usize, budget: Option<std::time::Duration>) -> (usize, bool) {
-    let Some(p) = entry(pso) else { return (pso, false) };
-    p.note_use();
-    let bound = resolve_wait_pending(&p, pso, budget);
-    (bound, p.bound_unbuilt(pso, bound))
 }
 
 fn resolve_wait_pending(p: &Arc<Pending>, pso: usize, budget: Option<std::time::Duration>) -> usize {
     if let real @ 1.. = p.build.real.load(Ordering::Acquire) {
         return real;
     }
-    let bound = if p.spared.load(Ordering::Acquire) {
-        resolve_spared(p, pso)
-    } else {
-        // (the title's thread is held from here until the pipeline is built or the budget is over)
-        let waiting = !*p.build.done.lock().unwrap();
-        let _held = waiting.then(Held::new);
-        let _stall = waiting.then(|| crate::stall::span(crate::stall::StallKind::PipelineWait)).flatten();
-        if let Some(budget) = budget {
-            resolve_within(p, pso, budget)
-        } else {
-            // Mark it wanted before an unsent build is queued: the worker and its DXC/driver
-            // admission see demand from their first instruction. An already queued build is
-            // promoted by `want`.
-            p.build.want();
-            schedule(&p.build, Priority::Foreground, false, None);
-            let mut done = p.build.done.lock().unwrap();
-            while !*done {
-                done = p.build.cv.wait(done).unwrap();
+    if p.spared.load(Ordering::Acquire) {
+        return resolve_spared(p, pso);
+    }
+    if let Some(budget) = budget {
+        return resolve_within(p, pso, budget);
+    }
+    if *p.build.done.lock().unwrap() {
+        return built_or(p, pso);
+    }
+    // (the title's thread is held from here until the pipeline is built)
+    let _stall = crate::stall::span(crate::stall::StallKind::PipelineWait);
+    let mut wait = Wait::new(p);
+    // Mark it wanted before an unsent build is queued: the worker and its DXC/driver
+    // admission see demand from their first instruction. An already queued build is
+    // promoted by `want`.
+    p.build.want();
+    schedule(&p.build, Priority::Foreground, false, None);
+    wait.until_done(None);
+    built_or(p, pso)
+}
+
+/// `p`'s real pipeline once built, else `pso` (its stand-in).
+fn built_or(p: &Pending, pso: usize) -> usize {
+    match p.build.real.load(Ordering::Acquire) {
+        0 => p.stand(pso),
+        r => r,
+    }
+}
+
+/// A wait of one of the title's threads for a pipeline still being built: the title is held
+/// (`title_held`), the time is counted (`api_cost::Call::PipelineWait`, the pipeline line), and
+/// the first wait for a pipeline that passes 1 s is logged with the thread and the pipeline's
+/// kind – a draw or dispatch of the title stands still meanwhile.
+struct Wait<'a> {
+    p: &'a Pending,
+    start: std::time::Instant,
+    /// this wait logged that it passed 1 s
+    logged: bool,
+    _held: Held,
+    _cost: crate::hle::api_cost::Timer,
+}
+
+/// A wait this long is logged (once a build).
+const LONG_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl<'a> Wait<'a> {
+    fn new(p: &'a Pending) -> Wait<'a> {
+        Wait { p, start: std::time::Instant::now(), logged: false, _held: Held::new(), _cost: crate::hle::api_cost::time(crate::hle::api_cost::Call::PipelineWait) }
+    }
+
+    fn kind(&self) -> &'static str {
+        if self.p.compute { "compute" } else { "graphics" }
+    }
+
+    /// Until the pipeline is built (true) or `budget` from the start of the wait is over
+    /// (false; None: no budget).
+    fn until_done(&mut self, budget: Option<std::time::Duration>) -> bool {
+        let build = &self.p.build;
+        loop {
+            let waited = self.start.elapsed();
+            if waited >= LONG_WAIT && !build.warned.swap(true, Ordering::Relaxed) {
+                self.logged = true;
+                crate::xlog_warn!(
+                    "D3D12.X: thread {} has waited {} ms for a {} pipeline still being built (its draw or dispatch stands still)",
+                    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+                    waited.as_millis(),
+                    self.kind()
+                );
             }
-            match p.build.real.load(Ordering::Acquire) {
-                0 => p.stand(pso),
-                r => r,
+            let mut step = budget.map(|b| b.saturating_sub(waited));
+            if !build.warned.load(Ordering::Relaxed) {
+                let to_long = LONG_WAIT.saturating_sub(waited);
+                step = Some(step.map_or(to_long, |s| s.min(to_long)));
+            }
+            let done = build.done.lock().unwrap();
+            let done = match step {
+                None => build.cv.wait_while(done, |d| !*d).unwrap(),
+                Some(s) => build.cv.wait_timeout_while(done, s, |d| !*d).unwrap().0,
+            };
+            if *done {
+                return true;
+            }
+            drop(done);
+            if budget.is_some_and(|b| self.start.elapsed() >= b) {
+                return false;
             }
         }
-    };
-    bound
+    }
+}
+
+impl Drop for Wait<'_> {
+    fn drop(&mut self) {
+        let waited = self.start.elapsed();
+        if is_at_submit() {
+            SUBMIT_WAITS.fetch_add(1, Ordering::Relaxed);
+            SUBMIT_WAIT_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+        }
+        if self.logged || (waited >= LONG_WAIT && !self.p.build.warned.swap(true, Ordering::Relaxed)) {
+            crate::xlog_warn!(
+                "D3D12.X: thread {} waited {} ms for a {} pipeline being built",
+                unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+                waited.as_millis(),
+                self.kind()
+            );
+        }
+    }
 }
 
 /// How long a bind waits for a pipeline still being built (`XCL_PSO_WAIT_MS`; unset or 0: until
@@ -9756,7 +11052,7 @@ fn resolve_wait_pending(p: &Arc<Pending>, pso: usize, budget: Option<std::time::
 /// biggest translated programs; the waiting title thread remains held for that time.
 fn wait_budget() -> Option<std::time::Duration> {
     static B: OnceLock<Option<std::time::Duration>> = OnceLock::new();
-    *B.get_or_init(|| std::env::var("XCL_PSO_WAIT_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&ms| ms > 0).map(std::time::Duration::from_millis))
+    *B.get_or_init(|| budget_of(std::env::var("XCL_PSO_WAIT_MS").ok().as_deref()))
 }
 
 /// Whether binds have an explicit time bound. A dispatch is then recorded immediately instead of
@@ -9765,34 +11061,89 @@ pub(super) fn waits_bounded() -> bool {
     wait_budget().is_some()
 }
 
+/// How long a thread's draws wait in a second for graphics pipelines still being built
+/// (`XCL_GFX_PSO_WAIT_MS`; unset or 0: as `wait_budget`, for each pipeline; `gfx_wait_left` has
+/// why it is a share of the thread's time). A draw past it goes on with the stand-in, which draws
+/// nothing, and so do the later draws of that pipeline until it is built. On a retail title the
+/// draws of its world waited 7 – 15 s each for pipelines built one after another: no frame for
+/// 156 s. Off by default: on a cold cache a logo and UI text drawn once and kept were missing
+/// when draws did not wait.
+fn gfx_wait_budget() -> Option<std::time::Duration> {
+    static B: OnceLock<Option<std::time::Duration>> = OnceLock::new();
+    *B.get_or_init(|| budget_of(std::env::var("XCL_GFX_PSO_WAIT_MS").ok().as_deref()))
+}
+
+/// How long a bind waits for a compute pipeline still being built (`XCL_CS_PSO_WAIT_MS`; unset
+/// or 0: as `wait_budget`). The bind's thread never builds the pipeline itself: the build goes to
+/// the workers (`resolve_within`; a huge driver compile also waits for free commit at the gate
+/// once nobody waits), and past the budget the pipeline's dispatches are skipped until it is
+/// built – what they compute is missing or old meanwhile, the counts of later ExecuteIndirects
+/// among it (`indirect_guard` zeroes only counts out of range). A retail title's thread spent
+/// 57 s in the driver's compiler on one program no earlier run had used, and another of its
+/// threads waited for it all that time: no frame for 57 s.
+fn cs_wait_budget() -> Option<std::time::Duration> {
+    static B: OnceLock<Option<std::time::Duration>> = OnceLock::new();
+    *B.get_or_init(|| budget_of(std::env::var("XCL_CS_PSO_WAIT_MS").ok().as_deref()))
+}
+
+/// A compute pipeline's dispatches go on without it while it is built (`XCL_CS_PSO_WAIT_MS`):
+/// what builds one on a title's thread hands it to a thread of its own instead
+/// (`real::dispatch_chain::whole_ready`).
+pub(super) fn cs_goes_on() -> bool {
+    cs_wait_budget().is_some()
+}
+
+/// A budget in milliseconds from the environment (unset, 0 or not a number: none).
+fn budget_of(v: Option<&str>) -> Option<std::time::Duration> {
+    v.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&ms| ms > 0).map(std::time::Duration::from_millis)
+}
+
 /// `resolve_wait` for at most `budget`: the build goes to the workers (not this thread), and a
 /// pipeline not built by then is `late` – it and later binds of it get the stand-in (their
-/// dispatches are skipped) until a worker has built it.
+/// draws and dispatches are skipped) until a worker has built it. Its build is no longer wanted
+/// (`Build::unwant`), but it was used: it goes before the builds ahead of first use.
 fn resolve_within(p: &Arc<Pending>, pso: usize, budget: std::time::Duration) -> usize {
-    let built = |p: &Pending| match p.build.real.load(Ordering::Acquire) {
-        0 => p.stand(pso),
-        r => r,
-    };
     if *p.build.done.lock().unwrap() {
-        return built(p);
+        return built_or(p, pso);
     }
     schedule(&p.build, Priority::BoundSoon, false, None);
     if p.late.load(Ordering::Acquire) {
+        // (a submit that counted itself ahead, `want`, before another wait made it late: it
+        // waits no more either)
+        p.build.unwant_ahead();
         return p.stand(pso);
     }
+    // (the title's thread is held from here until the pipeline is built or the budget is over)
+    let _stall = crate::stall::span(crate::stall::StallKind::PipelineWait);
+    let mut wait = Wait::new(p);
     p.build.want();
-    let (done, _) = p.build.cv.wait_timeout_while(p.build.done.lock().unwrap(), budget, |d| !*d).unwrap();
-    if *done {
-        return built(p);
+    if wait.until_done(Some(budget)) {
+        return built_or(p, pso);
     }
-    drop(done);
+    drop(wait);
     p.late.store(true, Ordering::Release);
+    p.build.late.store(true, Ordering::Release);
+    p.build.unwant();
+    p.build.unwant_ahead();
+    if p.compute && p.build.record != 0 && cs_wait_budget().is_some() {
+        if first_late(p.build.record) {
+            crate::xlog_warn!("D3D12.X: compute pipeline of record {:016x} not built after {} ms: its dispatches are skipped until it is", p.build.record, budget.as_millis());
+        }
+        return p.stand(pso);
+    }
     static N: AtomicUsize = AtomicUsize::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
     if n < 16 || n.is_power_of_two() {
         crate::xlog_warn!("D3D12.X: a pipeline still being built after {} ms: its binds go on without it until it is built ({} so far)", budget.as_millis(), n + 1);
     }
     p.stand(pso)
+}
+
+/// The first late compute pipeline of console program `record` (`resolve_within`): its line is
+/// written once a program, which a title makes with several root signatures.
+fn first_late(record: u64) -> bool {
+    static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+    SEEN.lock().unwrap().get_or_insert_with(Default::default).insert(record)
 }
 
 /// `XCL_PSO_IMAGE_SKIP=1`: a bind does not wait for a big compute program that writes nothing
@@ -9822,7 +11173,10 @@ pub fn image_only(standin: usize) {
 fn resolve_spared(p: &Arc<Pending>, pso: usize) -> usize {
     match p.build.real.load(Ordering::Acquire) {
         0 => {
-            schedule(&p.build, Priority::BoundSoon, false, None);
+            if !p.build.sent.swap(true, Ordering::AcqRel) {
+                send_spared(&p.build, preload_backlog());
+            }
+            p.build.late.store(true, Ordering::Release);
             if !*p.build.done.lock().unwrap() && !p.late.swap(true, Ordering::AcqRel) {
                 static N: AtomicUsize = AtomicUsize::new(0);
                 let n = N.fetch_add(1, Ordering::Relaxed);
@@ -9841,10 +11195,13 @@ pub fn resolve_for_bind(pso: usize) -> usize {
     match entry(pso) {
         Some(p) if p.compute => {
             p.note_use();
-            resolve_wait_pending(&p, pso, wait_budget())
+            resolve_wait_pending(&p, pso, budget_for(true, wait_budget(), None, cs_wait_budget()))
         }
         Some(p) => resolve_pending(&p, pso),
-        None => pso,
+        None => {
+            super::pso_manifest::note_ready_compute(pso);
+            pso
+        }
     }
 }
 
@@ -10639,6 +11996,8 @@ fn pipeline_resolution_for_kind_test(
         driver: AtomicUsize::new(0),
         compute,
         key: 0,
+        manifest_recipe: AtomicU64::new(0),
+        track_used: true,
         used: AtomicBool::new(false),
         late: AtomicBool::new(false),
         spared: AtomicBool::new(false),
@@ -11059,33 +12418,429 @@ pub fn released(pso: usize) -> usize {
     released
 }
 
+/// Whether a draw or dispatch with `pso` now has the pipeline it stands for: not a stand-in, or
+/// one whose build succeeded (`put_off_line`'s skipped ones are those that had not).
+pub(super) fn has_real(pso: usize) -> bool {
+    entry(pso).is_none_or(|p| p.build.real.load(Ordering::Acquire) != 0)
+}
+
 /// `pso` is a stand-in whose real pipeline is still being built.
 pub fn is_pending(pso: usize) -> bool {
     entry(pso).is_some_and(|p| !*p.build.done.lock().unwrap())
 }
 
+/// `pso` is a stand-in whose real pipeline is being built or was built, and `resolved`, what a
+/// `resolve_wait` gave for it, is the stand-in (`pso` itself, or the driver pipeline a shared
+/// stand-in binds: `shared`): the bind has the stand-in, also when the build finished since (a
+/// failed build's stand-in is what draws for good). (`Pending::bound_unbuilt`, as
+/// `resolve_wait_bound` answers it.)
+pub fn gave_standin(pso: usize, resolved: usize) -> bool {
+    entry(pso).is_some_and(|p| p.bound_unbuilt(pso, resolved))
+}
+
+/// Whether a dispatch with `pso` would wait for its build now (`resolve_wait`): a pipeline still
+/// being built that binds do not go on without – not one whose dispatches are left out while it
+/// is built (`image_only`) or that a bind already waited for past its budget (`late`). Those go
+/// on as they did, in the call, and their builds keep their place (not before the workers'
+/// queue: `need_by_submit`).
+pub fn waits_for(pso: usize) -> bool {
+    entry(pso).is_some_and(|p| !p.spared.load(Ordering::Acquire) && !p.late.load(Ordering::Acquire) && !*p.build.done.lock().unwrap())
+}
+
+/// A submit is about to wait for `pso` (one of its next put-off calls): it counts among the
+/// build's waiters (`Build::want`) once, however often the submit says so, and leaves with
+/// the wait for it when that runs out of its budget (`resolve_within`). Not for a pipeline the
+/// submit will not wait for (late, or spared): nothing would take that count back, and its build
+/// would stay wanted – ahead of the commit gate – until it is built.
+pub fn want(pso: usize) {
+    if let Some(p) = entry(pso) {
+        want_ahead(&p);
+    }
+}
+
+/// (`want`) Whether this call counted the submit among the waiters.
+fn want_ahead(p: &Pending) -> bool {
+    {
+        // (under the lock: a wait that makes it late takes `ahead` back after it, `resolve_within`)
+        let mut d = p.build.demand.lock().unwrap();
+        if p.late.load(Ordering::Acquire) || p.spared.load(Ordering::Acquire) || std::mem::replace(&mut d.ahead, true) {
+            return false;
+        }
+        p.build.add_waiter(&mut d);
+    }
+    p.build.wanted_now();
+    true
+}
+
 /// A call with `pso` was put off to the submit, which will wait for it: its shared build is
-/// wanted from record time and goes before the workers' queue.
+/// wanted from record time (counted once, as `want`) and goes before the workers' queue.
 pub fn need_by_submit(pso: usize) {
     let Some(p) = entry(pso) else { return };
     need_pending_by_submit(&p);
 }
 
 fn need_pending_by_submit(p: &Arc<Pending>) {
-    // A recorded draw or dispatch already needs this pipeline. Keep its recipe for the
-    // next launch even if the deferred list never replays before the title is closed.
-    p.note_use();
     if p.build.by_submit.load(Ordering::Acquire) {
         return;
     }
-    p.build.want();
+    want_ahead(p);
     schedule(&p.build, Priority::BoundSoon, false, None);
     // True means all record-time demand work above is complete. Concurrent first callers may
     // repeat the idempotent promotion/schedule, but no caller observes publication too early.
-    p.build.by_submit.store(true, Ordering::Release);
+    if !p.build.by_submit.swap(true, Ordering::AcqRel) {
+        NEEDED_MADE.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// What stand-in `pso` is (being) built from, for a diagnostic line (`dred::mark_pipeline`: a
+/// pipeline bound with no label of its own). None: not a stand-in.
+pub fn describe(pso: usize) -> Option<String> {
+    let p = entry(pso)?;
+    let state = if p.build.real.load(Ordering::Acquire) != 0 { "" } else { ", not built yet" };
+    Some(match (p.compute, p.build.record) {
+        (true, 0) => format!("a compute pipeline {pso:#x}{state}"),
+        (true, record) => format!("cs {record:016x}{state}"),
+        (false, _) => format!("a graphics pipeline {pso:#x} (shaders {:016x}){state}", p.key),
+    })
 }
 
 /// (built in the background, failed, still building)
 pub fn counts() -> (usize, usize, usize) {
     (BUILT.load(Ordering::Relaxed), FAILED.load(Ordering::Relaxed), QUEUED_BUILDS.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod backlog_tests {
+    use super::*;
+
+    /// A graphics pipeline for the backlog (`warm`: with its translation on its own), never built;
+    /// `key` is its `record` (what `drain` returns).
+    fn pending(key: u64, warm: bool) -> Arc<Build> {
+        Arc::new(Build::new_keyed_kind(Box::new(|| 0), false, None, None, PipelineKind::Graphics)
+            .with_submit(true, key, warm.then(|| Box::new(|| {}) as Warm)))
+    }
+
+    /// A compute pipeline for the backlog, never built.
+    fn pending_compute(key: u64) -> Arc<Build> {
+        Arc::new(Build::new_keyed_kind(Box::new(|| 0), false, None, None, PipelineKind::Compute)
+            .with_submit(true, key, None))
+    }
+
+    /// A backlog worker's build nobody waits for builds the pieces of its dispatch chain itself:
+    /// none of them goes to the workers whose builds binds wait for.
+    #[test]
+    fn a_build_ahead_keeps_its_pieces_on_its_own_thread() {
+        let p = pending_compute(0x5EED_C1A1);
+        p.demand.lock().unwrap().preload_thread = 1;
+        let before = BUILDING.with(|b| b.replace(Some(p.clone())));
+        let here = std::thread::current().id();
+        let jobs: Vec<Job> = (0..6)
+            .map(|_| {
+                Box::new(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    usize::from(std::thread::current().id() == here)
+                }) as Job
+            })
+            .collect();
+        let on_here = build_pieces(jobs);
+        BUILDING.with(|b| *b.borrow_mut() = before);
+        assert_eq!(on_here, vec![1; 6], "every piece on the backlog worker's thread");
+    }
+
+    /// A piece whose build panics fails (0), on the caller's thread or a helper's, and the
+    /// caller still gets every other piece.
+    #[test]
+    fn a_piece_that_panics_fails_and_the_others_are_built() {
+        let jobs: Vec<Job> = (0..8usize)
+            .map(|i| {
+                Box::new(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    if i % 2 == 1 {
+                        panic!("piece {i}");
+                    }
+                    i + 1
+                }) as Job
+            })
+            .collect();
+        assert_eq!(build_pieces(jobs), [1, 0, 3, 0, 5, 0, 7, 0]);
+    }
+
+    /// Work from the backlog as its workers do (a translated one goes back for its build): the
+    /// record and step of each piece, in order.
+    fn drain(b: &mut Backlog, ahead: bool, builds: bool) -> Vec<(u64, &'static str)> {
+        let mut done = Vec::new();
+        while let Some((p, step)) = b.next(ahead, builds) {
+            match step {
+                Step::Warm(w) => {
+                    w();
+                    done.push((p.record, "warm"));
+                    b.cold.push_back(p);
+                }
+                Step::Build { ahead, new_compute } => {
+                    p.job.lock().unwrap().take();
+                    done.push((p.record, if ahead { "build ahead" } else { "build" }));
+                    b.built(new_compute);
+                }
+            }
+        }
+        done
+    }
+
+    /// Every pipeline is translated before the driver builds any of them; one a bind wants is
+    /// left to the workers.
+    #[test]
+    fn the_backlog_translates_every_new_pipeline_before_building_it() {
+        let mut b = Backlog::default();
+        let wanted = pending(4, true);
+        wanted.sent.store(true, Ordering::Release);
+        b.push(pending(2, true));
+        b.push(wanted);
+        b.push(pending(5, false));
+        b.push(pending(3, true));
+        assert_eq!(drain(&mut b, true, true), [(2, "warm"), (3, "warm"), (5, "build ahead"), (2, "build ahead"), (3, "build ahead")]);
+        assert_eq!(b.len(), 0);
+    }
+
+    /// Switched off or short of commit (`ahead` false), nothing is worked on; past the cap
+    /// (`builds` false) the pipelines are translated but not built. They wait.
+    #[test]
+    fn nothing_is_built_ahead_when_switched_off_or_short_of_commit() {
+        let mut b = Backlog::default();
+        b.push(pending(1, true));
+        b.push(pending(2, false));
+        assert!(drain(&mut b, false, true).is_empty());
+        assert_eq!(b.len(), 2, "they wait");
+        assert_eq!(drain(&mut b, true, false), [(1, "warm")]);
+        assert_eq!(b.len(), 2);
+        assert_eq!(drain(&mut b, true, true), [(2, "build ahead"), (1, "build ahead")]);
+        assert_eq!(ahead_cap_of(None), 4096);
+        assert_eq!(ahead_cap_of(Some(" 0 ")), 0, "XCL_PSO_AHEAD=0: off");
+        assert_eq!(ahead_cap_of(Some("100")), 100);
+        assert_eq!(ahead_cap_of(Some("lots")), 4096);
+    }
+
+    /// Compute pipelines have a lane of their own, before the graphics ones; they are built only
+    /// with room (`ahead`) and under the cap (`builds`), and one a bind wants is left to the
+    /// workers.
+    #[test]
+    fn new_compute_pipelines_are_built_before_graphics_ones() {
+        let mut b = Backlog::default();
+        let wanted = pending_compute(6);
+        wanted.sent.store(true, Ordering::Release);
+        b.push(pending(1, true));
+        b.push(pending_compute(3));
+        b.push(wanted);
+        b.push(pending_compute(5));
+        assert_eq!(drain(&mut b, true, true), [(3, "build ahead"), (5, "build ahead"), (1, "warm"), (1, "build ahead")]);
+        assert_eq!(b.len(), 0);
+        b.push(pending_compute(3));
+        b.push(pending(2, false));
+        assert!(drain(&mut b, false, true).is_empty());
+        assert_eq!(b.len(), 2, "short of commit: they wait");
+        assert!(drain(&mut b, true, false).is_empty());
+        assert_eq!(b.len(), 2, "past the cap: they wait");
+        assert_eq!(drain(&mut b, true, true), [(3, "build ahead"), (2, "build ahead")]);
+    }
+
+    /// While a worker builds a new compute pipeline, the other workers get the graphics ones, not
+    /// the next new compute one.
+    #[test]
+    fn one_worker_at_a_time_builds_new_compute_pipelines() {
+        let mut b = Backlog::default();
+        b.push(pending_compute(3));
+        b.push(pending_compute(4));
+        b.push(pending(1, false));
+        let take = |b: &mut Backlog| b.next(true, true).map(|(p, step)| (p.record, matches!(step, Step::Build { new_compute: true, .. })));
+        assert_eq!(take(&mut b), Some((3, true)));
+        assert_eq!(take(&mut b), Some((1, false)), "a graphics one while the new compute one is built");
+        assert_eq!(take(&mut b), None, "the next new compute one waits for the one being built");
+        b.built(false);
+        assert_eq!(take(&mut b), None);
+        b.built(true);
+        assert_eq!(take(&mut b), Some((4, true)));
+    }
+
+    /// A pipeline binds go on without (`image_only`) goes to the backlog at its first bind, not to
+    /// the workers builds a bind waits for go to, and is built in the lane of new compute ones:
+    /// before them and one at a time with them, also short of commit and past the cap. Its place
+    /// in a lane from when it was made is passed over.
+    #[test]
+    fn a_pipeline_binds_go_on_without_is_built_by_the_backlog_one_at_a_time() {
+        let q = Preload { list: Mutex::new(Backlog::default()), cv: Condvar::new() };
+        let spared = pending_compute(7);
+        {
+            let mut b = q.list.lock().unwrap();
+            b.push(pending_compute(3));
+            b.push(spared.clone());
+            b.push(pending(2, false));
+        }
+        // (as `resolve_spared` does)
+        spared.sent.store(true, Ordering::Release);
+        send_spared(&spared, Some(&q));
+        let mut b = q.list.lock().unwrap();
+        let mut take = |ahead: bool| {
+            b.next(ahead, ahead).map(|(p, step)| {
+                p.job.lock().unwrap().take();
+                let Step::Build { ahead, new_compute } = step else { panic!("{} was not built", p.record) };
+                (p.record, ahead, new_compute)
+            })
+        };
+        assert_eq!(take(false), Some((7, false, true)), "short of commit and past the cap it is built, in the new compute lane");
+        assert_eq!(take(true), Some((2, true, false)), "a graphics one while it is built");
+        assert_eq!(take(true), None, "the next new compute one waits for it");
+        b.built(true);
+        assert_eq!(b.next(true, true).map(|(p, _)| p.record), Some(3));
+        b.built(true);
+        assert!(b.next(true, true).is_none(), "its place from when it was made is passed over");
+        assert_eq!(b.len(), 0);
+    }
+
+    /// Bound under a wait budget, a pipeline binds go on without is built by a backlog worker,
+    /// not by the workers builds a bind waits for go to.
+    #[test]
+    fn a_pipeline_binds_go_on_without_is_not_built_by_the_workers_binds_wait_for() {
+        if preload_backlog().is_none() {
+            crate::gpu::recomp::runner::skip_test("no backlog (XCL_PSO_PRELOAD=0)");
+            return;
+        }
+        let standin = 0x7E57_B0A3usize;
+        let (tx, rx) = mpsc::channel();
+        submit_lazy(standin, true, Box::new(move || {
+            let _ = tx.send(std::thread::current().name().map(str::to_owned));
+            0x5C5C
+        }), 0);
+        image_only(standin);
+        assert_eq!(resolve_wait_for(standin, Some(std::time::Duration::from_millis(30))), standin, "still being built: the stand-in");
+        let on = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("a worker builds it");
+        assert!(on.as_deref().is_some_and(|n| n.starts_with("xcl-pso-ahead-")), "built on {on:?}");
+        let start = std::time::Instant::now();
+        while is_pending(standin) && start.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(resolve_wait_for(standin, None), 0x5C5C);
+        let _ = released(standin);
+    }
+
+    /// A lazy compute pipeline of shaders no run used yet is built with no bind – when commit is
+    /// free.
+    #[test]
+    fn a_lazy_compute_pipeline_of_new_shaders_is_built_ahead_of_its_first_use() {
+        let standin = 0x7E57_C011usize;
+        let room = ahead_room() && preload_backlog().is_some();
+        submit_lazy(standin, true, Box::new(|| 0x6969), 0x5EED_C011);
+        let start = std::time::Instant::now();
+        let limit = std::time::Duration::from_secs(if room { 10 } else { 1 });
+        while is_pending(standin) && start.elapsed() < limit {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if room {
+            assert!(!is_pending(standin), "built with no bind");
+            assert_eq!(resolve(standin), 0x6969);
+        } else {
+            assert!(is_pending(standin), "short of commit: not built ahead");
+        }
+        released(standin);
+    }
+
+    /// The names of the backlog's workers alive now (`spawn_backlog_worker`).
+    fn preload_workers() -> Vec<String> {
+        use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+        let mut names = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            assert_ne!(snap, INVALID_HANDLE_VALUE, "no thread snapshot");
+            let mut te: THREADENTRY32 = std::mem::zeroed();
+            te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+            let mut ok = Thread32First(snap, &mut te) != 0;
+            while ok {
+                let h = if te.th32OwnerProcessID == GetCurrentProcessId() { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, te.th32ThreadID) } else { std::ptr::null_mut() };
+                if !h.is_null() {
+                    let mut p: *mut u16 = std::ptr::null_mut();
+                    if GetThreadDescription(h, &mut p) >= 0 && !p.is_null() {
+                        let n = (0..).take_while(|&i| *p.add(i) != 0).count();
+                        let name = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+                        LocalFree(p.cast());
+                        if name.starts_with("xcl-pso-ahead-") {
+                            names.push(name);
+                        }
+                    }
+                    CloseHandle(h);
+                }
+                ok = Thread32Next(snap, &mut te) != 0;
+            }
+            CloseHandle(snap);
+        }
+        names
+    }
+
+    /// A giant build ahead on a backlog worker waits for its pipeline's first use
+    /// (`real::huge_compile_turn`) and does not stop the lane of new compute pipelines meanwhile:
+    /// the next one is built while it waits, by the worker that took the waiting one's place
+    /// (`build_parks`). Once a bind waits for it, it gets the giant slot and is built; its thread
+    /// then ends without giving the lane back a second time (it holds another worker's build), and
+    /// as many workers are left as before. Without that a pipeline the title never uses held the
+    /// lane for good.
+    #[test]
+    fn a_parked_giant_build_ahead_leaves_the_lane_of_new_compute_pipelines_to_the_next() {
+        use std::time::{Duration, Instant};
+        let until = |done: &dyn Fn() -> bool, limit: Duration| {
+            let start = Instant::now();
+            while !done() && start.elapsed() < limit {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done()
+        };
+        if preload_backlog().is_none() || !ahead_room() {
+            crate::gpu::recomp::runner::skip_test("no build ahead (XCL_PSO_PRELOAD=0, XCL_PSO_AHEAD=0 or short of commit)");
+            return;
+        }
+        // (as `preload_backlog` starts them; a thread names itself once it runs)
+        let workers = (crate::gpu::recomp::dxc::compile_threads() / 4).clamp(2, 4);
+        assert!(until(&|| preload_workers().len() == workers, Duration::from_secs(10)), "the backlog's workers: {:?}", preload_workers());
+        let (giant, next, holder, last) = (0x7E57_C030usize, 0x7E57_C031usize, 0x7E57_C032usize, 0x7E57_C033usize);
+        // the giant build: its worker's name, then its turn at the giant slot
+        let (on_tx, on) = mpsc::channel();
+        let (through_tx, through) = mpsc::channel();
+        submit_lazy(giant, true, Box::new(move || {
+            let _ = on_tx.send(std::thread::current().name().map(str::to_owned));
+            let slot = super::super::real::huge_compile_turn(super::super::real::GIANT_DRIVER_COMPILE);
+            let _ = through_tx.send(());
+            drop(slot);
+            0x6B6B
+        }), 0x5EED_C030);
+        let parked = on.recv_timeout(Duration::from_secs(10)).expect("a backlog worker builds it ahead").unwrap_or_default();
+        assert!(parked.starts_with("xcl-pso-ahead-"), "built on {parked:?}");
+        submit_lazy(next, true, Box::new(|| 0x6C6C), 0x5EED_C031);
+        assert!(until(&|| !is_pending(next), Duration::from_secs(10)), "the next new compute pipeline is not built while the giant one waits");
+        assert!(is_pending(giant), "nobody used the giant one: it is not built");
+        assert!(through.try_recv().is_err(), "a giant build ahead took its turn");
+        assert!(until(&|| preload_workers().len() == workers + 1, Duration::from_secs(10)), "another worker took the waiting one's place: {:?}", preload_workers());
+        // a new compute build the lane holds when the giant build ends
+        let (held_tx, held) = mpsc::channel();
+        let (go, finish) = mpsc::channel::<()>();
+        submit_lazy(holder, true, Box::new(move || {
+            let _ = held_tx.send(());
+            let _ = finish.recv_timeout(Duration::from_secs(20));
+            0x6D6D
+        }), 0x5EED_C032);
+        held.recv_timeout(Duration::from_secs(10)).expect("the lane's next build starts");
+        assert_eq!(resolve_wait_for(giant, None), 0x6B6B, "wanted, the giant build is made");
+        assert!(through.try_recv().is_ok(), "it went through the giant slot");
+        assert!(until(&|| !preload_workers().contains(&parked), Duration::from_secs(10)), "the waiting worker's thread did not end");
+        assert_eq!(preload_workers().len(), workers, "as many workers as before: {:?}", preload_workers());
+        // the lane is still the holder's: the giant build's end did not give it back again
+        submit_lazy(last, true, Box::new(|| 0x6E6E), 0x5EED_C033);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(is_pending(last), "a second new compute build went while one was out");
+        go.send(()).unwrap();
+        assert!(until(&|| !is_pending(last), Duration::from_secs(10)), "the lane went back after the holder's build");
+        assert_eq!(resolve(next), 0x6C6C);
+        assert_eq!(resolve(holder), 0x6D6D);
+        assert_eq!(resolve(last), 0x6E6E);
+        for standin in [giant, next, holder, last] {
+            released(standin);
+        }
+    }
 }

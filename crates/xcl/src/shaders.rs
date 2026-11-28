@@ -16,6 +16,7 @@ use crate::hle::d3d12x::gfx_records;
 pub(crate) mod pso_corpus;
 pub(crate) mod pipeline_library;
 pub(crate) mod history_compute;
+mod milestone;
 mod warm_blobs;
 mod warm_pack;
 mod warm_library;
@@ -23,20 +24,28 @@ mod pack_mapping;
 mod workers;
 pub(crate) mod warm_replay;
 
-pub(crate) fn warm_settings_key() -> u64 { warm_settings(std::env::vars_os()) }
+pub(crate) fn warm_settings_key() -> u64 {
+    warm_settings(std::env::vars_os(), crate::state::boot().map(|boot| boot.config.is_series_s()))
+}
 
 // Driver and cache directory are keyed separately. Worker PIDs, title paths, scheduling
 // and observation settings do not affect the recipe the driver validates.
-fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> u64 {
+fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>, boot_series_s: Option<bool>) -> u64 {
     let mut settings = Vec::new();
+    let mut series_s = false;
     for (name, value) in vars {
         let name = name.to_string_lossy().to_ascii_uppercase();
         if !name.starts_with("XCL_") { continue; }
+        if name == "XCL_DEVICE_TYPE" {
+            series_s = crate::config::parse_device_type(&value.to_string_lossy()) == Some("lockhart");
+            continue;
+        }
         if matches!(name.as_str(),
             "XCL_HOST" | "XCL_DATA_ROOT" | "XCL_ADAPTER" | "XCL_DXIL_CACHE" | "XCL_UMA_MB" |
             "XCL_PRECOMPILE_PARENT" | "XCL_PREPARATION_PARENT" | "XCL_PREPARATION_MENU" |
             "XCL_PRECOMPILE_SLICE" | "XCL_PRECOMPILE_COMPUTE_RECORDS" |
             "XCL_DXC_THREADS" | "XCL_PIPELINE_THREADS" | "XCL_PREPARE_WORKERS" | "XCL_PIPELINE_LIBRARY_OUT" | "XCL_PREPARE" |
+            "XCL_PREPARE_HISTORY_PRESENT" | "XCL_PREPARE_HISTORY_SECONDS" | "XCL_HISTORY_COMPUTE_LIBRARY" | "XCL_PSO_MANIFEST" |
             "XCL_PREPARE_GRAPHICS" | "XCL_GFX_VARIANT_PRELOAD" | "XCL_PREPARE_ALL_LIVE" | "XCL_PREPARE_COMPUTE_MIN_KIB" |
             "XCL_PREPARE_WORKER_STALL_SECONDS" | "XCL_RUN_SECONDS" | "XCL_PRESS_AT" |
             "XCL_PRESS_AFTER_POLL" | "XCL_CONTROLLER_TEST_FILE" | "XCL_ACTIVITY" | "XCL_SKIP_BINK" | "XCL_FRAME_DUMP" |
@@ -46,6 +55,9 @@ fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::O
         }
         settings.push((name, value));
     }
+    if boot_series_s.unwrap_or(series_s) {
+        settings.push(("XCL_DEVICE_TYPE".into(), "lockhart".into()));
+    }
     settings.sort();
     warm_blobs::digest(&settings)
 }
@@ -53,11 +65,14 @@ fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::O
 #[cfg(test)]
 #[test]
 fn warm_settings_ignore_worker_identity_but_keep_backend_changes() {
-    let key = |entries: &[(&str, &str)]| warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())));
+    let key = |entries: &[(&str, &str)]| warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())), None);
     let offline = key(&[("XCL_DIRECT_DXIL", "1")]);
     let worker = key(&[("XCL_PRECOMPILE_PARENT", "812"), ("XCL_PRECOMPILE_COMPUTE_RECORDS", "worker.bin"),
         ("XCL_DXC_THREADS", "2"), ("XCL_PREPARE_COMPUTE_MIN_KIB", "56"), ("xcl_direct_dxil", "1")]);
     assert_eq!(offline, worker);
+    assert_eq!(offline, key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_DEVICE_TYPE", "anaconda")]));
+    assert_eq!(key(&[("XCL_DEVICE_TYPE", "xss")]), warm_settings([], Some(true)));
+    assert_ne!(key(&[("XCL_DEVICE_TYPE", "lockhart")]), key(&[]));
     assert_eq!(offline, key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_GPU_COMPUTE_TIMES", "4,190")]));
     assert_eq!(offline, key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_RESUBMIT_WAIT_MS", "1000")]));
     assert_eq!(offline, key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_SMALL_TEXTURES", "1")]));
@@ -853,7 +868,9 @@ struct ShadersOptions {
     recomp: bool,
     iface: bool,
     example: Option<String>,
-    windows: u32,
+    /// `--windows`; None: the runtime's count for `--precompile` / `--export-hlsl` /
+    /// `--measure-pso` (`configured_runtime_windows`), 4 for `--direct`
+    windows: Option<u32>,
     split: Option<bool>,
     export_hlsl: Option<PathBuf>,
     min_kb: usize,
@@ -868,6 +885,8 @@ struct ShadersOptions {
     pipelines: bool,
     used_only: bool,
     records: Option<PathBuf>,
+    pso_manifest: Option<PathBuf>,
+    through_present: Option<u64>,
     /// `--graphics-records`: the path is a job file of `graphics_in_workers` (`graphics_worker`)
     graphics_records: bool,
     direct: bool,
@@ -892,7 +911,7 @@ fn parse_args(args: &[String]) -> Result<ShadersOptions, String> {
         recomp: false,
         iface: false,
         example: None,
-        windows: 4,
+        windows: None,
         split: None,
         export_hlsl: None,
         min_kb: 1024,
@@ -907,6 +926,8 @@ fn parse_args(args: &[String]) -> Result<ShadersOptions, String> {
         pipelines: false,
         used_only: false,
         records: None,
+        pso_manifest: None,
+        through_present: None,
         graphics_records: false,
         direct: false,
         sample: 200,
@@ -932,7 +953,7 @@ fn parse_args(args: &[String]) -> Result<ShadersOptions, String> {
             "--example" => opts.example = Some(p.value("--example")?.to_string()),
             "--windows" => {
                 let w = p.parse_usize("--windows")?;
-                opts.windows = u32::try_from(w).map_err(|_| format!("invalid value for --windows: {w}"))?;
+                opts.windows = Some(u32::try_from(w).map_err(|_| format!("invalid value for --windows: {w}"))?);
             }
             "--split" => opts.split = Some(p.parse_bool_01("--split")?),
             "--export-hlsl" => opts.export_hlsl = Some(PathBuf::from(p.value("--export-hlsl")?)),
@@ -948,6 +969,14 @@ fn parse_args(args: &[String]) -> Result<ShadersOptions, String> {
             "--pipelines" => opts.pipelines = true,
             "--used-only" | "--used" => opts.used_only = true,
             "--records" => opts.records = Some(PathBuf::from(p.value("--records")?)),
+            "--pso-manifest" => opts.pso_manifest = Some(PathBuf::from(p.value("--pso-manifest")?)),
+            "--through-present" => {
+                let n = p.parse_u64("--through-present")?;
+                if n == 0 {
+                    return Err("--through-present needs a positive present count".into());
+                }
+                opts.through_present = Some(n);
+            }
             "--graphics-records" => opts.graphics_records = true,
             "--direct" => opts.direct = true,
             "--sample" => opts.sample = p.parse_usize("--sample")?,
@@ -1006,6 +1035,31 @@ pub fn run(path: &Path, args: &[String]) -> i32 {
             return 2;
         }
     };
+    let milestone = match (&opts.pso_manifest, opts.through_present) {
+        (Some(manifest), Some(present)) => {
+            let compatible = opts.precompile
+                && opts.pipelines
+                && opts.only.as_deref().is_none_or(|stage| stage.eq_ignore_ascii_case("cs"))
+                && !opts.used_only
+                && opts.records.is_none()
+                && opts.limit == usize::MAX
+                && opts.export_hlsl.is_none()
+                && opts.measure_pso.is_none()
+                && !opts.direct
+                && !opts.prepare_corpus
+                && !opts.graphics_records;
+            if !compatible {
+                eprintln!("use --precompile --pipelines --pso-manifest FILE --through-present N for a compute milestone");
+                return 2;
+            }
+            Some((manifest.as_path(), present))
+        }
+        (None, None) => None,
+        _ => {
+            eprintln!("--pso-manifest and --through-present must be used together");
+            return 2;
+        }
+    };
     if opts.prepare_corpus {
         if opts.split.is_some() || opts.limit != usize::MAX || opts.only.is_some() || opts.used_only {
             eprintln!("xcl shaders: --prepare-corpus requires all staged recipes and their recorded memory configuration");
@@ -1021,7 +1075,18 @@ pub fn run(path: &Path, args: &[String]) -> i32 {
             Err(e) => { eprintln!("xcl shaders: {e}"); 2 }
         };
     }
-    let runtime_windows = || runtime_windows(opts.windows);
+    // the runtime's memory windows: as many as a run has (`XCL_UMA_WINDOWS`) unless `--windows`
+    // says, as its shaders take them (`runtime_windows`), as `--precompile`
+    let runtime_windows = {
+        let windows = opts.windows.map_or_else(crate::gpu::uma::configured_runtime_windows, |w| w as usize);
+        let heap = windows > 1 && recomp::pso::heap_windows();
+        if !recomp::valid_window_count(windows, heap) {
+            eprintln!("xcl shaders: --windows {windows}: 1 to 4, or 8 or 16 with XCL_HEAP_WINDOWS=1");
+            return 2;
+        }
+        let windows = windows as u32;
+        move || runtime_windows(windows)
+    };
     if opts.graphics_records {
         return graphics_worker(path, runtime_windows(), opts.threads);
     }
@@ -1052,7 +1117,7 @@ pub fn run(path: &Path, args: &[String]) -> i32 {
             let records = pack::scan(&data, 0x40);
             let what = format!("RPF9 package {:.1} MB, {} shader records", data.len() as f64 / 1048576.0, records.len());
             (Input::Pack { data, records }, what)
-        } else if opts.export_hlsl.is_some() || opts.measure_pso.is_some() {
+        } else if opts.export_hlsl.is_some() || opts.measure_pso.is_some() || milestone.is_some() {
             // one shader file: the record to export or measure
             (Input::Files(vec![path.to_path_buf()]), "single file".to_string())
         } else {
@@ -1061,6 +1126,12 @@ pub fn run(path: &Path, args: &[String]) -> i32 {
             return print(path, "single file", a, top, json, t0, compile);
         }
     };
+    if let Some((manifest, cutoff)) = milestone {
+        return match milestone::run(&input, manifest, cutoff, runtime_windows(), opts.split) {
+            Ok(()) => 0,
+            Err(e) => { eprintln!("xcl shaders: {e}"); 2 }
+        };
+    }
     if let Some(dir) = &opts.export_hlsl {
         return export_hlsl(
             &input,
@@ -2551,6 +2622,8 @@ pub(crate) struct LaunchPreparation {
     pub adapter: String,
     pub history_only: bool,
     pub(crate) graphics_history: Option<PathBuf>,
+    /// Standalone preparation has a title configuration but no boot record.
+    pub(crate) series_s: Option<bool>,
     pub done: AtomicUsize,
     pub total: AtomicUsize,
     pub cancel: std::sync::atomic::AtomicBool,
@@ -2564,6 +2637,14 @@ pub(crate) struct LaunchPreparation {
 }
 
 impl LaunchPreparation {
+    fn series_s(&self) -> bool {
+        self.series_s.unwrap_or_else(crate::hle::d3d12x::pso_async::profile_is_series_s)
+    }
+
+    fn shared_history(&self, stem: &str, ext: &str) -> PathBuf {
+        crate::gpu::recomp::dxc::cache_dir().join(crate::hle::d3d12x::pso_async::used_file_name(stem, ext, self.series_s()))
+    }
+
     pub(crate) fn begin_corpus(&self, total: usize) {
         self.done.store(0, Ordering::Relaxed);
         self.total.store(total, Ordering::Relaxed);
@@ -2613,11 +2694,15 @@ pub fn warm(target: &Path, all: bool) -> i32 {
     let result = (|| {
         let (root, _, title) = crate::launcher::resolve_location(target)?;
         let data = crate::launcher::data_root().join(title);
-        let config = crate::config::Config::load_or_create(&data.join("xcl.toml"))?;
+        let mut config = crate::config::Config::load_or_create(&data.join("xcl.toml"))?;
+        if let Ok(raw) = std::env::var("XCL_DEVICE_TYPE") { config.apply_device_type_override(&raw); }
+        let series_s = config.is_series_s();
+        let graphics = crate::hle::d3d12x::pso_async::used_file_name("used-graphics-pipelines", "bin", series_s);
         let preparation = LaunchPreparation {
             adapter: config.d3d12_adapter,
             history_only: !all,
-            graphics_history: Some(data.join("cache").join("used-graphics-pipelines.bin")),
+            graphics_history: Some(data.join("cache").join(graphics)),
+            series_s: Some(series_s),
             ..Default::default()
         };
         prepare_for_launch(&root, &preparation)
@@ -2645,6 +2730,25 @@ pub(crate) fn prepare_for_launch(root: &Path, progress: &LaunchPreparation) -> R
         }
     }
     let corpus = pso_corpus::discover(root)?;
+    let cutoff = std::env::var("XCL_PREPARE_HISTORY_PRESENT").ok();
+    let seconds = std::env::var("XCL_PREPARE_HISTORY_SECONDS").ok();
+    if let Some(options) = milestone::launch_options(cutoff.as_deref(), seconds.as_deref())?.filter(|_| corpus.is_none()) {
+        let inputs = title_inputs(root)?;
+        if inputs.is_empty() { return Err("No shader records are available for history preparation".into()) }
+        let mut windows = crate::gpu::uma::configured_runtime_windows() as u32;
+        if windows > 1 && recomp::pso::heap_windows() { windows |= recomp::HEAP_WINDOWS; }
+        let manifest = crate::gpu::recomp::dxc::cache_dir().join("pso-manifest.txt");
+        let selected = milestone::history_selection(&manifest, options.cutoff)?;
+        progress.done.store(0, Ordering::Relaxed);
+        progress.total.store(selected.compute.len() + selected.graphics.len(), Ordering::Relaxed);
+        progress.workers.store(1, Ordering::Relaxed);
+        let began = std::time::Instant::now();
+        let mut timing = milestone::HistoryTiming::new(began, options.budget);
+        milestone::prepare_launch(&inputs, selected.compute, &options, windows, &progress.adapter, progress, began, &mut timing)?;
+        prepare_history_graphics(&inputs, selected.graphics, windows, &progress.adapter, progress, began, options.budget, &mut timing)?;
+        timing.finish();
+        return Ok(());
+    }
     prepare_title_inputs(root, progress, corpus.as_ref())?;
     if let Some(corpus) = corpus {
         corpus.prepare(progress)?;
@@ -2653,7 +2757,7 @@ pub(crate) fn prepare_for_launch(root: &Path, progress: &LaunchPreparation) -> R
     Ok(())
 }
 
-fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Option<&pso_corpus::Corpus>) -> Result<(), String> {
+fn title_inputs(root: &Path) -> Result<Vec<Input>, String> {
     let mut inputs = Vec::new();
     let pack = root.join("shaders.rpf");
     if pack.try_exists().map_err(|e| e.to_string())? {
@@ -2669,6 +2773,12 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
         loose_inputs(&loose, &mut files).map_err(|e| format!("Reading {}: {e}", loose.display()))?;
         if !files.is_empty() { inputs.push(Input::Files(files)); }
     }
+    Ok(inputs)
+}
+
+fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Option<&pso_corpus::Corpus>) -> Result<(), String> {
+    let inputs = title_inputs(root)?;
+    let pack = root.join("shaders.rpf");
     progress.total.store(inputs.iter().map(Input::len).sum(), Ordering::Relaxed);
     let mut windows = crate::gpu::uma::configured_runtime_windows() as u32;
     if windows > 1 && recomp::pso::heap_windows() { windows |= recomp::HEAP_WINDOWS; }
@@ -2676,7 +2786,7 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
     let history = progress.history_only && corpus.is_none();
     let extra_compute = history.then(compute_preload_source_floor).flatten();
     let used = history.then(|| {
-        let mut used = crate::hle::d3d12x::pso_async::earlier_used_keys();
+        let mut used = parse_pipeline_keys(&std::fs::read_to_string(progress.shared_history("used-pipelines", "txt")).unwrap_or_default());
         let indirect = crate::hle::d3d12x::real::earlier_indirect_split_records();
         let previous = used.len();
         // Indirect use also happens after the compute shell's first-use callback. Include
@@ -2821,62 +2931,6 @@ fn progress_count(line: &str) -> Option<usize> {
     d.parse().ok()
 }
 
-/// A pipeline one process builds: a file beside the driver blob it will write (`<blob>.claim`),
-/// made when the build starts and gone when it ends. A second process that finds it leaves the
-/// pipeline to the first. One left behind by a process that died is taken over after `STALE`.
-struct WorkerClaim(PathBuf);
-
-impl WorkerClaim {
-    const STALE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
-
-    /// None: another process has it.
-    fn take(blob: &std::path::Path) -> Option<WorkerClaim> {
-        let mut name = blob.as_os_str().to_owned();
-        name.push(".claim");
-        let path = PathBuf::from(name);
-        let make = || std::fs::OpenOptions::new().write(true).create_new(true).open(&path);
-        match make() {
-            Ok(_) => Some(WorkerClaim(path)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let old = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Self::STALE);
-                (old && std::fs::remove_file(&path).is_ok() && make().is_ok()).then(|| WorkerClaim(path))
-            }
-            // (the folder cannot be written: nothing is shared through it either)
-            Err(_) => Some(WorkerClaim(PathBuf::new())),
-        }
-    }
-}
-
-impl Drop for WorkerClaim {
-    fn drop(&mut self) {
-        if !self.0.as_os_str().is_empty() {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-}
-
-#[cfg(test)]
-mod claim_tests {
-    use super::WorkerClaim;
-
-    /// The first process to ask builds a pipeline, a second one leaves it, and it is free again
-    /// when the first is done.
-    #[test]
-    fn a_pipeline_is_claimed_by_one_builder_at_a_time() {
-        let dir = std::env::temp_dir().join(format!("xcl-claim-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let blob = dir.join("0123.pso");
-        let first = WorkerClaim::take(&blob).expect("free");
-        assert!(dir.join("0123.pso.claim").exists());
-        assert!(WorkerClaim::take(&blob).is_none(), "claimed");
-        assert!(WorkerClaim::take(&dir.join("4567.pso")).is_some(), "another pipeline is free");
-        drop(first);
-        assert!(!dir.join("0123.pso.claim").exists());
-        assert!(WorkerClaim::take(&blob).is_some(), "free again");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
 /// Workers visit only the compute records the parent identified while translating the pack.
 fn pipelines_in_workers(pack: &Path, windows: u32, workers: usize, indices: &[usize], progress: &LaunchPreparation) -> Result<(), String> {
     use std::io::Write;
@@ -2893,11 +2947,9 @@ fn pipelines_in_workers(pack: &Path, windows: u32, workers: usize, indices: &[us
     let t0 = std::time::Instant::now();
     crate::xlog_info!("Shader preparation: {} compute records in {workers} worker processes", indices.len());
     let summaries = in_workers(workers, indices.len(), progress, |i| {
-        let mut c = worker_command(&me);
+        let mut c = pipeline_worker_command(&me, pack, windows, &format!("{i}/{workers}"), progress.series_s());
         c.env(COMPUTE_RECORDS, &list.0);
-        c.arg("shaders").arg(pack).args(["--precompile", "--pipelines", "--windows"]).arg((windows & !recomp::HEAP_WINDOWS).to_string());
         if std::env::var_os("XCL_ADAPTER").is_none() && !progress.adapter.is_empty() { c.env("XCL_ADAPTER", &progress.adapter); }
-        c.env("XCL_PRECOMPILE_SLICE", format!("{i}/{workers}"));
         c
     })?;
     for (index, summary) in summaries.into_iter().enumerate() {
@@ -2907,13 +2959,22 @@ fn pipelines_in_workers(pack: &Path, windows: u32, workers: usize, indices: &[us
     Ok(())
 }
 
+/// Each worker consumes its slice of the parent's selected indices with the same console profile.
+fn pipeline_worker_command(me: &Path, pack: &Path, windows: u32, slice: &str, series_s: bool) -> std::process::Command {
+    let mut c = worker_command(me);
+    c.arg("shaders").arg(pack).args(["--precompile", "--pipelines", "--windows"]).arg((windows & !recomp::HEAP_WINDOWS).to_string());
+    c.env("XCL_PRECOMPILE_SLICE", slice);
+    c.env("XCL_DEVICE_TYPE", if series_s { "lockhart" } else { "anaconda" });
+    c
+}
+
 /// A preparation worker: this program, not a host and not a launcher's child, a builder that
 /// ends when this process does.
 fn worker_command(me: &Path) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut c = std::process::Command::new(me);
-    for gone in ["XCL_HOST", "XCL_PREPARATION_PARENT", "XCL_PREPARATION_MENU", "XCL_RUN_SECONDS", COMPUTE_RECORDS] { c.env_remove(gone); }
+    for gone in ["XCL_HOST", "XCL_PREPARATION_PARENT", "XCL_PREPARATION_MENU", "XCL_RUN_SECONDS", "XCL_PSO_MANIFEST", COMPUTE_RECORDS] { c.env_remove(gone); }
     c.env("XCL_PRECOMPILE_PARENT", std::process::id().to_string());
     if std::env::var_os("XCL_DXC_THREADS").is_none() { c.env("XCL_DXC_THREADS", "2"); }
     if std::env::var_os("XCL_PIPELINE_THREADS").is_none() { c.env("XCL_PIPELINE_THREADS", "1"); }
@@ -2941,10 +3002,88 @@ fn in_workers(workers: usize, records: usize, progress: &LaunchPreparation, comm
 /// one process, and a driver that ends a worker ends no title. Their shaders come from the title's
 /// shader files (`inputs`) by key, as those of `used-shaders.txt`; each worker gets a file of its
 /// part (`gfx_records`' format, with the shaders it needs). A worker must confirm every recipe.
+fn exact_graphics_records(
+    recipe_ids: &[u64], payloads: impl IntoIterator<Item = Vec<u8>>,
+) -> Result<Vec<GraphicsHistoryRecord>, String> {
+    let wanted: HashSet<_> = recipe_ids.iter().copied().collect();
+    let mut found = HashMap::new();
+    for payload in payloads {
+        let id = gfx_records::payload_key(&payload);
+        if !wanted.contains(&id) || found.contains_key(&id) { continue; }
+        let entry = gfx_records::decode(&payload).ok_or_else(|| format!("Unrecognized graphics history recipe {id:016x}"))?;
+        if let Some(record) = GraphicsHistoryRecord::from_entry(entry) { found.insert(id, record); }
+    }
+    let missing: Vec<_> = recipe_ids.iter().filter(|id| !found.contains_key(id)).map(|id| format!("{id:016x}")).collect();
+    if !missing.is_empty() {
+        return Err(format!("Missing exact graphics history recipes ({}): {}", missing.len(), missing.join(", ")));
+    }
+    Ok(recipe_ids.iter().map(|id| found.remove(id).unwrap()).collect())
+}
+
+fn prepare_history_graphics(
+    inputs: &[Input], recipe_ids: Vec<u64>, windows: u32, adapter: &str,
+    progress: &LaunchPreparation, began: std::time::Instant, budget: std::time::Duration,
+    timing: &mut milestone::HistoryTiming,
+) -> Result<(), String> {
+    if recipe_ids.is_empty() || began.elapsed() >= budget { return Ok(()) }
+    let mut payloads = Vec::new();
+    let local = progress.graphics_history.clone().unwrap_or_else(gfx_records::path);
+    let shared = progress.shared_history("used-graphics-pipelines", "bin");
+    let paths = std::iter::once(&local).chain((shared != local).then_some(&shared));
+    for path in paths {
+        if !path.try_exists().map_err(|e| e.to_string())? { continue; }
+        payloads.extend(gfx_records::read_history_payloads(path)?);
+    }
+    let records = exact_graphics_records(&recipe_ids, payloads)?;
+    let shader_keys: HashSet<_> = records.iter().flat_map(|record| record.identity().1.iter().copied())
+        .filter(|key| *key != 0).collect();
+    let shaders = shaders_by_key(inputs, shader_keys, progress);
+    let (ready, missing) = buildable(records.iter(), &shaders);
+    if missing != 0 || ready.len() != records.len() {
+        return Err(format!("{missing} exact graphics history recipes have missing or mismatched shaders"));
+    }
+    recomp::pso::set_title_windows(windows);
+    recomp::dxc::set_memory_reserve(2);
+    let cache_before = crate::hle::d3d12x::real::driver_cache_stats();
+    let pipelines = Pipelines::for_adapter(adapter)?;
+    let device = crate::hle::d3d12x::real::prepare_device(pipelines.dev.clone());
+    let mut confirmed = 0usize;
+    for (recipe_id, record) in recipe_ids.iter().copied().zip(&records) {
+        if progress.cancel.load(Ordering::Relaxed) { return Err("Pipeline preparation cancelled".into()) }
+        if began.elapsed() >= budget { break }
+        let code = |key| shaders.get(&key).map(Vec::as_slice);
+        let kind = if matches!(record, GraphicsHistoryRecord::Mesh(_)) { "mesh" } else { "graphics" };
+        let started = std::time::Instant::now();
+        let ok = unsafe { match record {
+            GraphicsHistoryRecord::Legacy(record) => {
+                let desc = record.desc(record.shaders.map(code));
+                crate::hle::d3d12x::real::prepare_graphics(device, &desc, record.depth_bounds)
+            }
+            GraphicsHistoryRecord::Mesh(record) =>
+                crate::hle::d3d12x::real::replay_mesh_record(device, record, record.shaders.map(code)).is_ok(),
+        }};
+        timing.record(kind, recipe_id, started.elapsed());
+        if !ok { return Err(format!("Graphics history recipe {:016x} failed", record.identity().0)) }
+        confirmed += 1;
+        progress.done.fetch_add(1, Ordering::Relaxed);
+    }
+    crate::xlog_info!(
+        "History preparation: {confirmed} of {} exact graphics pipelines confirmed through the launch milestone in {:.1} s",
+        records.len(), began.elapsed().as_secs_f64()
+    );
+    let cache_after = crate::hle::d3d12x::real::driver_cache_stats();
+    crate::xlog_info!(
+        "History preparation graphics cache outcomes: {} driver-blob hits, {} rejected blobs, {} new blobs",
+        cache_after.0.saturating_sub(cache_before.0), cache_after.1.saturating_sub(cache_before.1),
+        cache_after.2.saturating_sub(cache_before.2)
+    );
+    Ok(())
+}
+
 fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress: &LaunchPreparation, staged_graphics: Option<&Path>) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let path = progress.graphics_history.clone().unwrap_or_else(gfx_records::path);
-    let legacy = gfx_records::shared_history_path();
+    let legacy = progress.shared_history("used-graphics-pipelines", "bin");
     let mut local = if path.try_exists().map_err(|e| e.to_string())? { gfx_records::read_history_payloads(&path)? } else { Vec::new() };
     if staged_graphics.is_none() && path != legacy && gfx_records::variant_preload_enabled() {
         let known: HashSet<_> = local.iter().map(Vec::as_slice).collect();
@@ -3024,6 +3163,7 @@ fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress:
     let result = in_workers(workers, buildable.len(), progress, |i| {
         let mut c = worker_command(&me);
         c.arg("shaders").arg(&jobs[i].0).args(["--graphics-records", "--windows"]).arg((windows & !recomp::HEAP_WINDOWS).to_string());
+        c.env("XCL_DEVICE_TYPE", if progress.series_s() { "lockhart" } else { "anaconda" });
         // (the title's adapter: its blobs are the ones it takes)
         if std::env::var_os("XCL_ADAPTER").is_none() && !progress.adapter.is_empty() { c.env("XCL_ADAPTER", &progress.adapter); }
         c
@@ -3524,7 +3664,7 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                         // as `pso` translates: with the title's memory windows (`console_translation`,
                         // `translate_mesh`)
                         let split = if matches!(mode, recomp::Mode::Vertex(_) | recomp::Mode::Pixel(_)) { graphics_split } else { split };
-                        let opt = recomp::Options { mode: mode.clone(), wave64: recomp::fssm_wave64(f, code), split_wave64: split, mem_windows: windows, ..Default::default() };
+                        let opt = recomp::Options { mode: mode.clone(), wave64: recomp::fssm_wave64(f, code), split_wave64: split, mem_windows: windows, rodata: f.rodata(p), ..Default::default() };
                         let t = match recomp::translate(code, &opt) {
                             Ok(t) if t.complete() => t,
                             Ok(_) => {
@@ -4063,6 +4203,27 @@ mod tests {
     }
 
     #[test]
+    fn exact_graphics_history_selection_preserves_manifest_order() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_GRAPHICS_PIPELINE_STATE_DESC;
+        let payload = |mask| unsafe {
+            gfx_records::encode(
+                7, [7, 0, 0, 0, 0],
+                &D3D12_GRAPHICS_PIPELINE_STATE_DESC { SampleMask: mask, ..Default::default() },
+            )
+        };
+        let first = payload(1);
+        let second = payload(2);
+        let ids = [gfx_records::payload_key(&second), gfx_records::payload_key(&first)];
+        let selected = exact_graphics_records(&ids, vec![first, second, vec![0xff]]).unwrap();
+        assert_eq!(selected.iter().map(|record| match record {
+            GraphicsHistoryRecord::Legacy(record) => record.desc([None; 5]).SampleMask,
+            GraphicsHistoryRecord::Mesh(_) => 0,
+        }).collect::<Vec<_>>(), [2, 1]);
+        let Err(error) = exact_graphics_records(&[3], Vec::new()) else { panic!("missing recipe accepted") };
+        assert!(error.contains("0000000000000003"));
+    }
+
+    #[test]
     fn staged_history_defers_exact_recipes_and_supplies_sources_for_other_variants() {
         use crate::hle::d3d12x::real::shader_key;
         use windows::Win32::Graphics::Direct3D12::D3D12_GRAPHICS_PIPELINE_STATE_DESC;
@@ -4168,6 +4329,20 @@ mod tests {
         assert!(!super::used_indirect_split(&b, &indirect));
     }
 
+    #[test]
+    fn pipeline_worker_command_forwards_console_profile() {
+        let dev_env = |series_s| {
+            let cmd = super::pipeline_worker_command(Path::new("xcl.exe"), Path::new("shaders.rpf"), 4, "0/2", series_s);
+            assert!(cmd.get_envs().any(|(k, v)| k == std::ffi::OsStr::new("XCL_PRECOMPILE_SLICE") && v == Some(std::ffi::OsStr::new("0/2"))));
+            assert!(!cmd.get_args().any(|a| a == std::ffi::OsStr::new("--used-only")));
+            cmd.get_envs()
+                .find_map(|(k, v)| (k == std::ffi::OsStr::new("XCL_DEVICE_TYPE")).then(|| v.map(|s| s.to_string_lossy().into_owned())))
+                .flatten()
+        };
+        assert_eq!(dev_env(true).as_deref(), Some("lockhart"));
+        assert_eq!(dev_env(false).as_deref(), Some("anaconda"));
+    }
+
     use super::*;
     use crate::gpu::xbox::tests::{fssm, sample, CODE};
 
@@ -4207,7 +4382,7 @@ mod tests {
         }
     }
 
-    fn compute_sample() -> Vec<u8> {
+    pub(super) fn compute_sample() -> Vec<u8> {
         let mut compute = fssm(&CODE, &[(6, 3)]);
         for offset in [0x13C, 0x140, 0x144] {
             compute[offset..offset + 4].copy_from_slice(&1u32.to_le_bytes());
@@ -4246,6 +4421,7 @@ mod tests {
         assert_eq!(precompile_slice(false, Some("1/2")), Some((1, 2)));
         let command = worker_command(Path::new("xcl.exe"));
         assert!(command.get_envs().any(|(key, value)| key == COMPUTE_RECORDS && value.is_none()));
+        assert!(command.get_envs().any(|(key, value)| key == "XCL_PSO_MANIFEST" && value.is_none()));
     }
 
     #[test]
@@ -4455,7 +4631,7 @@ fn direct_sweep(input: &Input, opts: &ShadersOptions, t0: std::time::Instant) ->
     let seed = opts.seed;
     let validate = opts.validate;
     let compare = opts.compare;
-    let windows = opts.windows;
+    let windows = opts.windows.unwrap_or(4);
     let split = opts.split.unwrap_or(true);
     // records hold one or more programs: sample records, stop at `want` programs
     let order = coverage::sample_indices(input.len(), want, seed);
@@ -4526,9 +4702,9 @@ fn direct_sweep(input: &Input, opts: &ShadersOptions, t0: std::time::Instant) ->
                         let t = std::time::Instant::now();
                         let r = {
                             let (tx, rx) = std::sync::mpsc::channel();
-                            let (c, m) = (code.to_vec(), mode.clone());
+                            let (c, m, rodata) = (code.to_vec(), mode.clone(), f.rodata(p));
                             std::thread::spawn(move || {
-                                let _ = tx.send(coverage::translate_mode(&c, &m, o, validate));
+                                let _ = tx.send(coverage::translate_mode(&c, &m, o, validate, &rodata));
                             });
                             rx.recv_timeout(timeout).unwrap_or_else(|_| Err(format!("timeout: over {} s", timeout.as_secs())))
                         };
@@ -4570,7 +4746,7 @@ fn direct_sweep(input: &Input, opts: &ShadersOptions, t0: std::time::Instant) ->
                                     recomp::Mode::Pixel(_) => "ps_6_6",
                                     _ => "cs_6_6",
                                 };
-                                let opt = recomp::Options { mode: mode.clone(), wave64, split_wave64: wave64 && split, mem_windows: windows, ..Default::default() };
+                                let opt = recomp::Options { mode: mode.clone(), wave64, split_wave64: wave64 && split, mem_windows: windows, rodata: f.rodata(p), ..Default::default() };
                                 let t = recomp::translate(code, &opt).ok().filter(|t| t.complete())?;
                                 dump("hlsl", t.hlsl.as_bytes());
                                 let d = recomp::dxc::compile(&t.hlsl, "main", profile, &[]).ok()?;

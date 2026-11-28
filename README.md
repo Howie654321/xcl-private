@@ -44,7 +44,7 @@ XCL is a compatibility layer that runs Xbox Series X|S (GDK) games you own on a 
 | **Unicorn Overlord**<br><sub>`SEGAofAmericaInc.Pa253b0c1Y` 1.0.0.6</sub> | ✅&nbsp;playable | fully playable | – |
 | **Fortnite**<br><sub>`436609B6.FortniteClient` 2.0.1461.7919</sub> | ✅&nbsp;works | works fully, as far as the game allows without its online services | the game itself is online-only (multiplayer servers) |
 | **XDefiant**<br><sub>`Ubisoft.XDefiant-Game` 1.0.0.186</sub> | ✅&nbsp;works | works fully, as far as the game allows without its servers | the game's own servers have been shut down |
-| **A newer retail game** | 🚧&nbsp;**≈&nbsp;60&nbsp;%**<br><sub>estimate</sub> | starts in ~4 s, runs at a steady 30 fps without a crash, shows its menus and goes on past the first one to its settings; fits a 32 GB machine (~15 GB committed in the menus). With the NVIDIA integration branch ([#2057](https://github.com/xcl-dev/xcl/pull/2057)) it goes on into its 3D world: **~5 fps there** on an RTX 5090 (14 fps on average over a whole 5-minute run, its menus and loading included) | not playable yet: the picture of the world is incomplete (its minimap and other mesh pipelines are refused), and it does not keep running there for long |
+| **A newer retail game** | 🚧&nbsp;**≈&nbsp;60&nbsp;%**<br><sub>estimate</sub> | starts in ~4 s, runs at a steady 30 fps without a crash, shows its menus and goes on past the first one to its settings; fits a 32 GB machine (~15 GB committed in the menus). With the NVIDIA integration work now merged into `main` ([#3203](https://github.com/xcl-dev/xcl/pull/3203), formerly [#2057](https://github.com/xcl-dev/xcl/pull/2057)) it goes on into its 3D world: **~5 fps there** on an RTX 5090 (14 fps on average over a whole 5-minute run, its menus and loading included) | not playable yet: the picture of the world is incomplete (its minimap and other mesh pipelines are refused), and it does not keep running there for long |
 
 ## Highlights
 
@@ -149,10 +149,10 @@ A gamepad is recommended ([Controls](#controls)). The game folder is never modif
 |---|---|---|---|
 | **Shader recompiler** | ✅ | RDNA2 → HLSL → DXIL: VS, PS, CS, mesh (NGG), GS; atomics, LDS, scratch, images, samplers incl. static ones, wave ops, ray-tracing instructions; structured control flow; parallel DXC, disk cache | 26 698 / 26 698 programs of the retail pack; 0 DXC errors on random samples; per-instruction GPU tests |
 | **Pipelines** | ✅ | PSOs from console shaders: VS+PS, CS, MS+PS, VS+GS+PS; root signature with the shaders' static samplers; non-blocking creation – a pipeline whose shaders are not compiled yet gets a stand-in at once and is built in the background | GPU tests drawing the game's own VS / PS pairs, also built in the background |
-| **D3D12.X compute** | ✅ | console device slots, console descriptor heaps (T# / V# / S#), buffers at their console addresses, compute command lists recorded in the console format and replayed (tables, barriers, clears, copies) | the game's BVH builder and FSR 4 record and run through XCL |
+| **D3D12.X compute** | ✅ | console device slots, console descriptor heaps (T# / V# / S#), buffers at their console addresses, compute command lists recorded in the console format and replayed (tables, barriers with console flag translation, clears, copies) | the game's BVH builder and FSR 4 record and run through XCL |
 | **D3D12.X graphics** | ✅ | device, resources and heaps (also placed in title memory), pipelines; the title's graphics command lists – draws, indirect draws, graphics root arguments, barriers, copies, clears – and command lists recorded by console code, replayed; `PresentX` and frame pacing into an XCL window | Minecraft Preview plays its worlds (millions of draws, none skipped); Fortnite and XDefiant draw their screens |
 | **Textures** | ✅ | GFX10 tiling (all 14 2D swizzle modes, the 6 3D thick modes, linear), mip chains with mip tail, arrays, cubes and 3D textures → PC textures; supported GPU-written title subresources copy back before their writer queue's title fence becomes visible | 912 / 912 entries detiled in the tested retail archive; GPU upload bit exact in test fixtures |
-| **Ray tracing** | ✅ | BLAS / TLAS built on the GPU by the game's own XboxBvhBuilder; RDNA2 BVH node format; BVH intersection instructions emulated in shaders | GPU traversal = brute force reference; the game's builder output checked on the GPU |
+| **Ray tracing** | ✅ | BLAS / TLAS built on the GPU by the game's own XboxBvhBuilder; RDNA2 BVH node format; BVH intersection instructions emulated in shaders, with misses for nodes outside mapped memory windows | GPU traversal = brute force reference; the game's builder output checked on the GPU |
 | **Upscaling** | ✅ | the game's AMD FSR 4 console DLL (`amd_fidelityfx_upscaler_xbox.dll`): context, the 29 pipelines in the console driver's own container (FSPX) translated, a frame's 20 passes recorded and run on the GPU | end-to-end with the real DLL: a 1280×720 → 1920×1080 frame on an RX 9070, the input's gradient in the output |
 
 Far-jump address calculations are resolved to fixed targets only when branches enter at the start of the calculation.
@@ -231,7 +231,7 @@ next to `xcl.exe`, directly next to `xcl.exe`, in `%LOCALAPPDATA%\XCL\D3D12\`, o
   and point `XCL_DXC_DIR` at its `bin\x64`. A Windows SDK may hold an older one (the same `10.0.26100.0`
   folder has DXC 1.7.2308 or 1.8.2502, depending on the SDK's revision). DXC 1.7's DXIL was 2–2.7 times the
   size of 1.9's for translated compute programs and took an NVIDIA driver 1.4–2.2 times as long to build
-  pipelines from ([#156](https://github.com/ivall/xcl/issues/156)). `xcl run` prints the DXC it loaded, and
+  pipelines from ([#156](https://github.com/xcl-dev/xcl/issues/156)). `xcl run` prints the DXC it loaded, and
   `report.json` has it under `dxc`. A compute program with many memory-window accesses is compiled
   as two libraries, the program and its accessors, and linked, which is much faster for DXC
   (`XCL_LINK_MEM=0` turns it off); the linker needs DXC 1.8 or newer. With an older one the first
@@ -246,9 +246,8 @@ next to `xcl.exe`, directly next to `xcl.exe`, in `%LOCALAPPDATA%\XCL\D3D12\`, o
   missing-lane reads can still differ. With `XCL_DIRECT_DXIL=1` and `XCL_PER_LANE=1`, compute groups
   made up of complete native waves can use the per-lane form for branches on whole-wave masks;
   split-wave64 programs that access LDS stay on the HLSL path to preserve instruction order
-  between their two hardware wave32 halves. Direct DXIL compute supports 2-D and 3-D thread groups,
-  with the same console thread numbering as the HLSL path.
-  Test results on other GPUs: [#42](https://github.com/ivall/xcl/issues/42).
+  between their two hardware wave32 halves.
+  Test results on other GPUs: [#42](https://github.com/xcl-dev/xcl/issues/42).
 
 ```powershell
 cargo build --release --workspace          # target\release\xcl.exe
@@ -264,6 +263,14 @@ xcl shaders D:\data\shaders.rpf --measure-pso HEX --repeat 3         # cold driv
 xcl rpf D:\data\shaders.rpf --extract NAME --out folder
 ```
 
+Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. Add
+`-Pipelines` to warm the GPU driver's compute-pipeline cache too (slower and GPU/driver-specific):
+
+```powershell
+.\scripts\precompile-shaders.ps1 -Package 'D:\data\shaders.rpf'
+.\scripts\precompile-shaders.ps1 -Package 'D:\data\shaders.rpf' -Pipelines
+```
+
 <details>
 <summary><b>Switches, caches, logs and the files XCL writes</b></summary>
 
@@ -273,24 +280,17 @@ xcl rpf D:\data\shaders.rpf --extract NAME --out folder
   With presentation disabled, preparation runs without a window. A staged corpus still gates
   launch when the null renderer is selected. For an unstaged title set `XCL_PREPARE=0`
   to skip startup preparation, or `XCL_PREPARE_GRAPHICS=0` to skip optional graphics history.
-  Set `shader_preparation = "used"` in the title's `xcl.toml` (or `XCL_PREPARE=used`) to
-  warm the compute pipelines matched to earlier runs and replay recorded graphics pipelines.
-  Missing history or a failed optional replay leaves those pipelines to normal runtime compilation.
-  `XCL_GFX_VARIANT_PRELOAD=1` also records exact graphics siblings for the next startup replay.
-  `XCL_PREPARE=1` requests the complete pass, and staged corpora still require full preparation.
-  `xcl warm <game folder>` runs the same preparation against the installed title's history
-  without starting the game. Add `--all` to build the complete shader pack and its native compute
-  pipelines ahead of Play. Graphics PSOs are built from recorded recipes in either mode.
-  Pipeline workers share a read-only mapping of the shader pack. A worker that exits with an
-  error or stops reporting completed records ends the preparation pass and reports the problem.
-  Compute workers visit only compute records identified by the first pass, and log driver
-  compiles, cache hits, and write failures. A reusable whole compute pipeline lets ordinary
-  startup leave its alternate dispatch chain for runtime. A staged corpus still builds all
-  variants. Warm packs reuse verified standalone vertex and pixel translations and raw stages.
-  The progress deadline defaults to 900 seconds per worker and can be set in seconds with
-  `XCL_PREPARE_WORKER_STALL_SECONDS`.
-  Compute shader cache entries follow the current direct DXIL routing policy and translator.
-  A policy change rechecks previously translated compute shaders and can reuse DXC's HLSL cache.
+  Set `shader_preparation = "used"` or `XCL_PREPARE=used` to prepare compute shaders and
+  exact graphics recipes recorded by earlier runs. `XCL_GFX_VARIANT_PRELOAD=1` also records
+  related exact graphics recipes. On adapters that support native pipeline libraries, large
+  whole compute PSOs are retained for later launches. `XCL_HISTORY_COMPUTE_LIBRARY=0` disables
+  that library and leaves shader preparation and individual driver blobs available.
+  Under Series S (`lockhart`) the usage manifests and graphics history use `-lockhart` file names.
+  `XCL_PREPARE_HISTORY_PRESENT=N` instead prepares at most 500 compute and exact graphics/mesh
+  pipelines used through present `N` in the previous `XCL_PSO_MANIFEST=1` recording. Graphics
+  recipes need a recording made by a build that writes their exact identity; older recordings
+  still select compute pipelines. XCL checks the time budget between pipelines
+  (`XCL_PREPARE_HISTORY_SECONDS`, 15 by default); one driver call cannot be interrupted.
   Native recipes validated on this adapter and driver reuse their verified blobs across
   rebuilds. Compute verification also survives changes to the preparation worker count.
   Changes to translation, pipeline layout, settings or cache files trigger validation. During
@@ -321,6 +321,9 @@ xcl rpf D:\data\shaders.rpf --extract NAME --out folder
   builds its direct-dispatch pieces and whole fallback, and additionally saves both its pieces and
   whole fallback under the indirect root; other split programs do not pay for those potentially
   long driver compiles.
+- With a v1 PSO manifest recorded by `XCL_PSO_MANIFEST=1`, `--through-present N` builds the
+  compute pipelines first used up to that recorded present, in first-use order. A missing cutoff
+  or unmatched compute key stops the pass before any build. Graphics PSOs require additional state.
 - **`--pipelines` size cap**: a compute program whose DXIL is over 8 MiB and that has no saved
   blob is left to the runtime instead of being compiled in the pass — those compiles take tens
   of minutes and gigabytes and stopped the pass on the biggest programs. `XCL_PIPELINE_MAX_KB`
@@ -354,6 +357,10 @@ xcl rpf D:\data\shaders.rpf --extract NAME --out folder
     watchdog for a GPU queue wait (5000 ms). A value that is not a number above 0 keeps the
     default. Expiry stops the title before later GPU work is submitted; it never treats elapsed
     time as proof that the waited-for work completed.
+- Retired two-pass mesh buffers from tracked command lists can be reused once all GPU
+  submissions that used them complete, even while the title still holds the command allocator.
+- Direct two-pass mesh draws can reuse one smaller record buffer across several slices when
+  the memory cap is tight. Each slice keeps the draw's original mesh group IDs.
 - Translated shaders are reused across XCL rebuilds when the translator sources and DXC
   toolchain are unchanged; `XCL_TRANSLATED_CACHE=0` disables that disk cache.
   Loading a cached shader without split pieces reuses the file buffer, avoiding a second
@@ -366,7 +373,10 @@ xcl rpf D:\data\shaders.rpf --extract NAME --out folder
   `XCL_DIRECT_SPLIT_INSTRUCTIONS` sets the target instructions per piece (default 12500,
   zero disables splitting). Loops stay in one piece. A strongly connected component over the
   target gets its own piece, up to four times the target. Larger components and indirect
-  dispatches use the whole pipeline.
+  dispatches use the whole pipeline. A chained dispatch runs in slabs of groups that share one
+  scratch buffer of at most `XCL_SPLIT_SCRATCH_MB` (default 256); the chains of one recording
+  share it, and `XCL_SPLIT_SCRATCH_TOTAL_MB` (default 384) bounds what all recordings not yet
+  reset hold together (past it a dispatch runs in smaller slabs).
 - Huge pipelines (translated DXIL of `XCL_HUGE_PSO_BYTES` or more, default 262144) built on the
   background `xcl-pso*` workers take turns in the driver's compiler: `XCL_HUGE_PSO_CONCURRENCY`
   at once (default 1, maximum 64). Pipelines of 4 MiB or more use a separate one-wide lane so
@@ -382,20 +392,27 @@ xcl rpf D:\data\shaders.rpf --extract NAME --out folder
   On AMD, cold 128–256 KiB compute pipelines use a separate lane (three background / four
   wanted at once on hosts with at least 32 GiB RAM, two / three below that), configurable with
   `XCL_MEDIUM_PSO_CONCURRENCY` and `XCL_MEDIUM_PSO_WANTED_CONCURRENCY`.
+- A loop in a translated compute program run by a Dispatch (not ExecuteIndirect) is ended
+  after its dispatch's share of passes for each entry (between 1024 and 65 536 a thread, fewer the
+  more threads the dispatch has; the direct DXIL translator ends the thread's program there), so
+  one that runs away does not hold the GPU past the time Windows gives it. The direct
+  translator's compact form (programs of 20 000 instructions and more) and `XCL_PER_LANE` keep
+  only the thread's 65 536 passes in all. `XCL_DISPATCH_LOOP_BUDGET=0` leaves every loop the
+  thread's 65 536 passes, as before (to compare).
 - With `XCL_DRED=1`, a D3D12 device removal logs GPU breadcrumbs in `xcl.log`.
   XCL examines up to 4,096 command lists and reports up to 64 unfinished lists, starting with
   those on which the GPU completed at least one operation. For each, it names the translated
   pipeline bound at the last operation DRED saw complete and those bound after it, by their
   console shaders' hashes (`cs`, `vs` / `ps`, `ms` / `ps`, `vs` / `gs` / `ps`).
-- XCL waits up to 2,000 ms for the last tracked execution of the same native command recording
-  on the same queue before submitting it again. `XCL_RESUBMIT_WAIT_MS` sets the limit (0 disables the wait).
 - `XCL_TEXTURE_LEVEL_PAGES=1` gives sampled title textures backing as their mip levels stream in.
   Zero-filled mip uploads in a batch share one staging span and still clear any mapped tiles.
-- `XCL_SMALL_TEXTURES=1` packs eligible small sampled textures that fall back from shared
-  pages into up to 64 MiB of heaps. Each texture takes a fresh range sized by the D3D12 device.
-- `XCL_DSTORAGE_PARALLEL_DECOMPRESS=1` enables experimental parallel CPU decompression for
-  file-backed zlib requests with virtual destinations. Defaults are four workers and a shared 32 MiB
-  staging budget (`XCL_DSTORAGE_WORKERS`, `XCL_DSTORAGE_MEMORY_BUDGET_MIB`). Requests retire in queue order.
+- `XCL_DSTORAGE_PARALLEL_DECOMPRESS=1` enables parallel CPU decompression for file-backed zlib
+  requests with virtual destinations. Defaults: four workers and a shared 32 MiB staging budget
+  (`XCL_DSTORAGE_WORKERS`, `XCL_DSTORAGE_MEMORY_BUDGET_MIB`). Requests retire in queue order.
+- The queue's page mappings (`CopyPageMappingsBatchX`: a title maps the pages its texture streaming
+  fills into its GPU views) are applied: a GPU-view page shows the physical page mapped into it.
+  `XCL_PAGE_MAPPINGS=0` turns them off (the call is ignored and a GPU-view page shows its CPU view at
+  the same offset, as before).
 - Every run writes `report.json` (called stubs, unknown D3D12.X slots and interfaces, XGameRuntime
   classes asked for, shader statistics, audio formats, crash).
   `d3d12.presents` counts presentations, not visible content. With `XCL_FRAME_DUMP=N` (`N > 1`),
@@ -404,6 +421,17 @@ xcl rpf D:\data\shaders.rpf --extract NAME --out folder
   (decoded 8-bit R+G+B > 30). The field is `null` until a frame is sampled; `non_dark_samples` is
   `null` if its format cannot be decoded. Intermediate render-target dumps do not update it.
   Sampling uses every fourth pixel in each direction (`XCL_FRAME_DUMP_FULL=1`: every pixel).
+  `XCL_DUMP_TARGETS=<draws>[,<frames>]` logs, for the first frames with that many draws and dispatches,
+  each render target and the depth buffer drawn into (draws ran / stand-in / PC / skipped) and dumps
+  the eight drawn into most (`target<k>_<n>.bmp`); `XCL_DUMP_AFTER_S=<s>` waits `s` seconds first.
+  `XCL_CAPTURE_FRAME=<draws>[,<s>]` writes the command stream of the first frame with that many draws
+  and dispatches (`s` seconds after the first present at the earliest) to `capture_<frame>/` next to
+  the log: `frame.jsonl` (every submit, barrier, copy, clear, draw and dispatch in the order the GPU got
+  them, with render targets and root arguments), `resources.jsonl`, `pipelines.jsonl`, the pipelines'
+  shaders translated again and `summary.txt`. Every frame is recorded until then, which costs time.
+  `XCL_GPU_TIMES=<frames>[,<s>]` times every draw and dispatch of the next `frames` busy frames (from
+  `s` seconds after the first present) with GPU timestamps and logs the 60 programs that took the
+  most GPU time per frame (`D3D12.X: GPU times:` lines); the times are coarse, fine for ranking.
   A coarse sample can miss detail; a non-dark sample does not establish correct rendering or gameplay.
   With `XCL_STALL_TRACE=1`, `report.json` also contains versioned aggregate counts, total/max time and
   log2-nanosecond histograms for coarse runtime stalls, plus a bounded list of the newest spans of at

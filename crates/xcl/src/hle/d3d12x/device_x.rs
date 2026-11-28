@@ -38,6 +38,9 @@ const IID_GRAPHICS_COMMAND_LIST: GUID = GUID::from_u128(0x5b160d0f_ac1b_4185_8ba
 const IID_PIPELINE_STATE: GUID = GUID::from_u128(0x765a30f3_f624_4c6f_a828_ace948622445);
 /// D3D12_INDIRECT_ARGUMENT_TYPE of the console's DispatchX
 const XBOX_ARG_DISPATCH_X: u32 = 105;
+/// D3D12_INDIRECT_ARGUMENT_TYPE of the console's DispatchMesh (a UE5 title's mesh dispatch
+/// signature: this one argument, stride 16)
+const XBOX_ARG_DISPATCH_MESH_X: u32 = 107;
 
 fn guid_bytes(g: &GUID) -> (u32, u16, u16, [u8; 8]) {
     (g.data1, g.data2, g.data3, g.data4)
@@ -128,6 +131,7 @@ unsafe fn create_list(this: *mut c_void, node: u32, ty: u32, alloc: usize, pso: 
     // console's shape (`title_list`)
     if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() && !super::console_list::enabled() {
         *ppv = super::title_list::wrap(*ppv);
+        super::capture::list_begin(*ppv as usize, pso);
     }
     hr
 }
@@ -762,28 +766,7 @@ pub(super) unsafe fn strip_unsupported_uav_for_device(device: *mut c_void, mut d
 /// `pc_resource_desc` further validated against `device`'s `D3D12_FEATURE_FORMAT_SUPPORT` so
 /// `GetResourceAllocationInfo` never sees `ALLOW_UNORDERED_ACCESS` on an unsupported format.
 pub(super) unsafe fn pc_resource_desc_for_device(device: *mut c_void, x: &[u8; 0x38]) -> [u8; 0x38] {
-    static SRGB_UAV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let enable_srgb_uav = *SRGB_UAV.get_or_init(|| std::env::var("XCL_SRGB_UAV").as_deref() == Ok("1"));
-    pc_resource_desc_with_srgb_uav(device, x, enable_srgb_uav)
-}
-
-unsafe fn pc_resource_desc_with_srgb_uav(device: *mut c_void, x: &[u8; 0x38], enable_srgb_uav: bool) -> [u8; 0x38] {
-    let mut desc = *x;
-    if enable_srgb_uav && promote_srgb_uav(&desc) && device_format_supports_uav(device, 28) {
-        // A typeless RGBA8 allocation permits both sRGB color views and linear UAVs.
-        desc[0x20..0x24].copy_from_slice(&27u32.to_le_bytes());
-    }
-    strip_unsupported_uav_for_device(device, pc_resource_desc(&desc))
-}
-
-fn promote_srgb_uav(desc: &[u8; 0x38]) -> bool {
-    let field = |at: usize| u32::from_le_bytes(desc[at..at + 4].try_into().unwrap());
-    field(0) == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32
-        && field(0x20) == 29 && field(0x24) == 1 && field(0x30) & 6 == 4
-}
-
-pub(super) fn srgb_uav_promoted(console: &[u8; 0x38], pc: &[u8; 0x38]) -> bool {
-    promote_srgb_uav(console) && pc[0x20..0x24] == 27u32.to_le_bytes()
+    strip_unsupported_uav_for_device(device, pc_resource_desc(x))
 }
 
 /// the console resource desc (0x38 bytes, D3D12_RESOURCE_DESC) as a PC one: its tile layouts
@@ -1181,13 +1164,16 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
     if desc.is_null() || ppv.is_null() || !crate::gpu::shader::readable(desc as usize, 0x38) {
         return E_INVALIDARG;
     }
+    let mut cost = crate::hle::api_cost::time(crate::hle::api_cost::Call::PlacedTexture);
     // the PC's reserved resource and tile mappings for it can take long where the console's
     // placement takes no time (`pso_async::title_held`)
     let _in_pc = super::pso_async::pc_call();
     let x: [u8; 0x38] = (desc as *const [u8; 0x38]).read_unaligned();
     let d = pc_resource_desc_for_device(this, &x);
     let buffer = u32::from_le_bytes(d[0..4].try_into().unwrap()) == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32;
-    let title_state = state;
+    if buffer {
+        cost.call = crate::hle::api_cost::Call::PlacedBuffer;
+    }
     note_alias(va as usize, &x);
     // console-only state bits (Unicorn Overlord's 4K display target: 0x100000) are not the
     // PC's: the PC refused the resource (E_INVALIDARG) and the title threw
@@ -1195,7 +1181,6 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
     let mut clear_buf = [0u8; 24];
     let pc_format = u32::from_le_bytes(d[0x20..0x24].try_into().unwrap());
     let clear = pc_clear_for_desc(clear, pc_format, &mut clear_buf);
-    let srgb_uav = srgb_uav_promoted(&x, &d);
     if buffer {
         if let Some(hr) = real::place_at_title_address(this, va as usize, &d, state, clear, riid, ppv) {
             return hr;
@@ -1211,37 +1196,33 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
         state
     };
     // render targets, depth buffers, UAV textures: in video memory, aliased by address (`vram`);
-    // sampled textures: try shared pages, then a small fallback heap, then a committed resource.
+    // sampled textures: on the same shared 64 KiB pages when tiled resources allow, else committed
     let flags = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap());
     let mut placed_hr = None;
-    let mut packed = false;
     if !buffer {
         let pc = std::ptr::read_unaligned(d.as_ptr() as *const D3D12_RESOURCE_DESC);
         let console_bytes = crate::hle::xg::Texture::new(&x).ok().map(|t| t.size()).filter(|&s| s != u64::MAX && s != 0);
         if super::vram::gpu_owned(flags) {
             if let Some(hr) = super::vram::place(this, va as usize, &pc, state, clear, console_bytes, riid, ppv) {
                 if hr >= 0 && !(*ppv).is_null() {
-                    super::enhanced_depth::created(*ppv as usize, &x, &d);
-                    super::depth_probe::created(*ppv as usize, Some(va as usize), &x, &d, title_state, state);
-                    if srgb_uav { real::note_srgb_uav_resource(*ppv as usize); }
                     if super::title_textures::register_gpu_owned(this, *ppv, va as usize, &x, D3D12_RESOURCE_STATES(state as i32)).is_err() {
                         if let Some(bytes) = console_bytes {
                             super::title_textures::retire_overlapping(va as usize, bytes as usize);
                         }
                     }
                     real::note_title_address(*ppv as usize, va as usize);
+                    super::depth_uav::note_created(*ppv, &x, Some(va as usize), state);
+                    super::lut3d::created("CreatePlacedResourceX (GPU-owned: on the title's pages / an arena)", *ppv, Some(&x), Some(va as usize), false, state);
                 }
                 return hr;
             }
         } else {
             placed_hr = super::vram::place_pages(this, va as usize, &pc, state, clear, console_bytes, riid, ppv);
-            if placed_hr.is_none() {
-                placed_hr = super::small_textures::place(this, pc, state, clear, riid, ppv);
-                packed = placed_hr.is_some();
-            }
         }
     }
-    let hr = match placed_hr {
+    // (a small one the shared pages do not take: on a 4 KiB placement, `XCL_SMALL_TEXTURES=1`)
+    let small_hr = if placed_hr.is_none() && !buffer { super::small_tex::place(this, &std::ptr::read_unaligned(d.as_ptr() as *const D3D12_RESOURCE_DESC), state, clear, riid, ppv) } else { None };
+    let hr = match placed_hr.or(small_hr) {
         Some(hr) => hr,
         None => {
             let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -1249,13 +1230,12 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
         }
     };
     if hr >= 0 && !buffer && !(*ppv).is_null() {
-        super::enhanced_depth::created(*ppv as usize, &x, &d);
-        super::depth_probe::created(*ppv as usize, Some(va as usize), &x, &d, title_state, state);
-        if srgb_uav { real::note_srgb_uav_resource(*ppv as usize); }
         static M: AtomicU64 = AtomicU64::new(0);
-        match super::title_textures::register(this, *ppv, va as usize, &x, D3D12_RESOURCE_STATES(state as i32), packed) {
+        match super::title_textures::register(this, *ppv, va as usize, &x, D3D12_RESOURCE_STATES(state as i32)) {
             Ok(()) => {
                 real::note_title_address(*ppv as usize, va as usize);
+                super::depth_uav::note_created(*ppv, &x, Some(va as usize), state);
+                super::lut3d::created(if placed_hr.is_some() { "CreatePlacedResourceX (sampled: on shared pages)" } else if small_hr.is_some() { "CreatePlacedResourceX (sampled: 4 KiB placement)" } else { "CreatePlacedResourceX (sampled: committed)" }, *ppv, Some(&x), Some(va as usize), true, state);
                 return hr;
             }
             Err(e) if once(&M, 4) => {
@@ -1271,6 +1251,10 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
     }
     if hr >= 0 && !(*ppv).is_null() {
         real::note_title_address(*ppv as usize, va as usize);
+        if !buffer {
+            super::depth_uav::note_created(*ppv, &x, Some(va as usize), state);
+            super::lut3d::created("CreatePlacedResourceX (a resource of its own: not kept in step)", *ppv, Some(&x), Some(va as usize), false, state);
+        }
     }
     if hr < 0 || once(&N, 4) {
         let w = |o: usize| u32::from_le_bytes(x[o..o + 4].try_into().unwrap());
@@ -1340,8 +1324,32 @@ pub(super) unsafe extern "system" fn get_copyable_footprints_x(
     }
 }
 
-/// device #41 CreateCommandSignature(desc, root signature, riid, signature): the console's
-/// DispatchX argument (105) is a PC Dispatch; the root signature only goes with arguments
+/// The PC argument type of a console one: DispatchX (105) is a PC Dispatch, DispatchMeshX (107)
+/// a PC DispatchMesh (the PC refuses both console types: debug layer 743, "Unexpected
+/// parameter type"); the others are the PC's own.
+fn pc_argument_type(t: u32) -> u32 {
+    match t {
+        XBOX_ARG_DISPATCH_X => D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32,
+        XBOX_ARG_DISPATCH_MESH_X => D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH.0 as u32,
+        t => t,
+    }
+}
+
+fn indirect_arg_bytes(arg: &[u32; 4]) -> u32 {
+    match arg[0] {
+        0 => 16,
+        1 => 20,
+        2 | 10 => 12,
+        3 | 4 => 16,
+        5 => arg[3].saturating_mul(4),
+        6..=8 => 8,
+        9 => 108,
+        _ => 0,
+    }
+}
+
+/// device #41 CreateCommandSignature(desc, root signature, riid, signature): console argument
+/// types become the PC's (`pc_argument_type`); the root signature only goes with arguments
 /// that need one (constants, CBV / SRV / UAV)
 pub(super) unsafe extern "system" fn create_command_signature_x(this: *mut c_void, desc: *const u8, root: usize, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
     if desc.is_null() || ppv.is_null() {
@@ -1353,14 +1361,42 @@ pub(super) unsafe extern "system" fn create_command_signature_x(this: *mut c_voi
     let args = u64::from_le_bytes(pc[8..16].try_into().unwrap()) as *const [u32; 4];
     let mut list: Vec<[u32; 4]> = if args.is_null() || n > 64 { Vec::new() } else { (0..n).map(|i| args.add(i).read_unaligned()).collect() };
     for a in list.iter_mut() {
-        if a[0] == XBOX_ARG_DISPATCH_X {
-            a[0] = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32;
-        }
+        a[0] = pc_argument_type(a[0]);
     }
     let needs_root = list.iter().any(|a| (5..=8).contains(&a[0]));
     pc[8..16].copy_from_slice(&(if list.is_empty() { 0 } else { list.as_ptr() as u64 }).to_le_bytes());
     let hr = real::dev_create_command_signature(this, pc.as_ptr() as usize, if needs_root { root } else { 0 }, riid, ppv);
+    if hr < 0 {
+        crate::xlog_warn!(
+            "D3D12.X: CreateCommandSignature stride {} node mask {:#x} root {root:#x} arguments {:?} → {hr:#x}",
+            u32::from_le_bytes(pc[0..4].try_into().unwrap()),
+            u32::from_le_bytes(pc[16..20].try_into().unwrap()),
+            list
+        );
+    }
+    if hr >= 0 && !ppv.is_null() {
+        // noted at every creation, so a signature made at a freed one's address does not keep
+        // its companion
+        super::bind::forget_dispatch_mesh_signature(*ppv as usize);
+        // (a signature that changes root arguments gets no companion; it is noted as one in
+        // `IndirectSignatureInfo` below)
+        if let Some(idx) = list.iter().position(|a| a[0] == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH.0 as u32).filter(|_| !needs_root) {
+            let offset: u32 = list[..idx].iter().map(indirect_arg_bytes).sum();
+            let byte_stride = u32::from_le_bytes(pc[0..4].try_into().unwrap());
+            let mut dispatch_list = list.clone();
+            dispatch_list[idx][0] = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32;
+            let mut dpc = pc;
+            dpc[8..16].copy_from_slice(&(dispatch_list.as_ptr() as u64).to_le_bytes());
+            let mut companion: *mut c_void = std::ptr::null_mut();
+            let hr2 = real::dev_create_command_signature(this, dpc.as_ptr() as usize, 0, riid, &mut companion);
+            if hr2 >= 0 && !companion.is_null() {
+                super::bind::note_dispatch_mesh_signature(*ppv as usize, companion as usize, byte_stride, offset);
+            }
+        }
+    }
     if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
+        // (noted at every creation, so a signature made at a freed one's address does not keep
+        // the old one's kind)
         let dispatches = list.iter().any(|a| a[0] == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32);
         let stride = u32::from_le_bytes(pc[..4].try_into().unwrap());
         let dispatch_only = list.len() == 1 && dispatches
@@ -1368,6 +1404,10 @@ pub(super) unsafe extern "system" fn create_command_signature_x(this: *mut c_voi
         super::bind::note_indirect_signature(*ppv as usize, super::bind::IndirectSignatureInfo::new(
             dispatches, needs_root, dispatch_only.then_some(stride),
         ));
+        super::indirect_guard::note_signature(*ppv as usize, &list.iter().map(|a| a[0] as i32).collect::<Vec<_>>());
+        if super::capture::enabled() {
+            super::capture::note_signature(*ppv as usize, u32::from_le_bytes(pc[0..4].try_into().unwrap()), &list.iter().map(|a| a[0] as i32).collect::<Vec<_>>());
+        }
     }
     hr
 }
@@ -1382,6 +1422,15 @@ mod tests {
             assert_eq!(alloc, 0x1000);
             0x2000
         }), 0x2000);
+    }
+
+    #[test]
+    fn console_indirect_argument_types_become_pc_ones() {
+        assert_eq!(pc_argument_type(105), D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32);
+        assert_eq!(pc_argument_type(107), D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH.0 as u32);
+        for t in 0..=10 {
+            assert_eq!(pc_argument_type(t), t, "PC type {t} stays");
+        }
     }
 
     #[test]
@@ -1500,31 +1549,6 @@ mod tests {
         assert_eq!(pc_shader_view_format(26, 67), 26);
         assert_eq!(pc_shader_view_format(67, 67), 67, "a sampled-only R9G9B9E5 texture that stayed one");
         assert_eq!((pc_target_format(86), pc_target_format(67), pc_target_format(118), pc_view_format(117)), (28, 26, 45, 10));
-    }
-
-    #[test]
-    fn rgba8_srgb_uav_uses_typeless_storage_and_keeps_the_color_format() {
-        let mut desc = [0u8; 0x38];
-        desc[0] = D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u8;
-        desc[0x20] = 29;
-        desc[0x24] = 1;
-        desc[0x30] = 5;
-        let translated = |d| unsafe { pc_resource_desc_with_srgb_uav(std::ptr::null_mut(), d, true) };
-        let pc = translated(&desc);
-        assert!(srgb_uav_promoted(&desc, &pc));
-        assert_eq!((pc[0x20], pc[0x30]), (27, 5));
-        assert_eq!(pc_clear_format(27, 29), 29);
-        assert_eq!(pc_shader_view_format(27, 29), 29);
-        assert_eq!(pc_shader_view_format(27, pc_uav_linear_format(29)), 28);
-        desc[0x24] = 2;
-        let msaa = translated(&desc);
-        assert!(!srgb_uav_promoted(&desc, &msaa));
-        assert_eq!((msaa[0x20], msaa[0x30]), (29, 1));
-        desc[0x24] = 1;
-        desc[0x30] = 1;
-        let rtv_only = translated(&desc);
-        assert!(!srgb_uav_promoted(&desc, &rtv_only));
-        assert_eq!((rtv_only[0x20], rtv_only[0x30]), (29, 1));
     }
 
     #[test]

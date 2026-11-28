@@ -1,0 +1,143 @@
+# Publishes a live machine-readable testing queue (`queue.json`) onto the orphan `testing-feed`
+# branch for contributors and external sync bots. Contains ONLY non-draft, mergeable, gate-passing
+# PRs on `main` that still need testing; PRs drop out automatically once merged, closed,
+# conflicted, or approved by two independent `merge-check` verdicts.
+name: Testing feed
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  pull_request_target:
+    types: [closed, reopened, ready_for_review, converted_to_draft]
+  issue_comment:
+    types: [created, edited]
+  workflow_run:
+    workflows: ["CI", "PR checks"]
+    types: [completed]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sync_labels:
+        description: Also sync managed labels on gate-passing PRs during this run
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  checks: read
+
+concurrency:
+  group: testing-feed
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.event_name != 'issue_comment' ||
+      (github.event.issue.pull_request != null &&
+       startsWith(github.event.comment.body, 'merge-check'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout default branch scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/triage_pr.py
+
+      - name: Fetch existing testing-feed branch (for LLM cache & diffing)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          work=/tmp/feed-branch
+          rm -rf "$work"
+          mkdir -p "$work"
+          cd "$work"
+          git init -q
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --exit-code --heads origin testing-feed >/dev/null 2>&1; then
+            git fetch -q --depth=1 origin testing-feed
+            git checkout -q -B testing-feed FETCH_HEAD
+          else
+            git checkout -q --orphan testing-feed
+          fi
+
+      - name: Build queue.json (with optional cached Claude Haiku 5.5 triage)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_MODEL: claude-haiku-5-5
+          MAX_LLM_CALLS_PER_RUN: "20"
+          REPO: ${{ github.repository }}
+          SYNC_LABELS: ${{ github.event.inputs.sync_labels == 'true' }}
+        run: |
+          extra=()
+          if [ "$SYNC_LABELS" = "true" ]; then
+            extra=(--sync-labels)
+          fi
+          python3 scripts/triage_pr.py build-feed \
+            --repo "$REPO" \
+            --out /tmp/queue.json \
+            --llm-cache /tmp/feed-branch/llm-cache.json \
+            --llm-cache-out /tmp/llm-cache.json \
+            "${extra[@]}"
+
+      - name: Publish queue.json to orphan testing-feed branch
+        run: |
+          set -euo pipefail
+          cd /tmp/feed-branch
+
+          # Compare ignoring generated_at and per-run call count so we only push on real changes.
+          changed=true
+          if [ -f queue.json ]; then
+            if python3 -c '
+          import json, sys
+          def norm(p):
+              d = json.load(open(p))
+              d.pop("generated_at", None)
+              if isinstance(d.get("counts"), dict):
+                  d["counts"].pop("llm_calls_this_run", None)
+              return d
+          q_same = norm("queue.json") == norm("/tmp/queue.json")
+          c_same = True
+          try:
+              c_same = json.load(open("llm-cache.json")) == json.load(open("/tmp/llm-cache.json"))
+          except Exception:
+              c_same = False
+          sys.exit(0 if (q_same and c_same) else 1)
+          '; then
+              changed=false
+            fi
+          fi
+
+          if [ "$changed" = "false" ]; then
+            echo "queue.json and llm-cache.json unchanged; skipping push."
+            exit 0
+          fi
+
+          cp /tmp/queue.json queue.json
+          cp /tmp/llm-cache.json llm-cache.json
+          cat > README.md <<'EOF'
+          # XCL Live Testing Queue (`testing-feed`)
+
+          Auto-generated every 5 minutes and on PR/check events by `.github/workflows/testing-feed.yml`.
+          Consume directly at:
+          `https://raw.githubusercontent.com/xcl-dev/xcl/testing-feed/queue.json`
+          (or uncached via GitHub API: `https://api.github.com/repos/xcl-dev/xcl/contents/queue.json?ref=testing-feed` with `Accept: application/vnd.github.raw+json`).
+
+          - `items`: open, non-draft, mergeable, CI-green, PR-check-green PRs on `main` still needing testing/merge-checks.
+          - `ready_to_merge`: gate-passing PRs with 2+ independent `safe to merge` checks on their current head.
+          - `llm-cache.json`: per-commit (`<pr>:<head_sha>`) cache when optional `ANTHROPIC_API_KEY` triage is enabled.
+          - PRs disappear from `items` automatically when merged, closed, conflicted, draft, or ready to merge.
+          EOF
+
+          git add queue.json llm-cache.json README.md
+          git commit -q -m "Update testing-feed queue.json"
+          git push -q origin testing-feed
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

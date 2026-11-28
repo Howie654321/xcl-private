@@ -14,8 +14,11 @@
 //! the inner one is a real query (Fortnite nests its per-object queries in a dummy outer one).
 //!
 //! Console GPU addresses in unified memory are the title's own addresses; memory operations
-//! go to that window's buffer (`real::uma_window_buffer`), which is in COMMON between them.
+//! go to that window's buffer (`real::uma_window_buffer_gpu`), which is in COMMON between them.
 //! An index buffer at such an address is given to the PC as the window buffer's GPU address.
+//! An address in a GPU view of the title's memory (a view window) has its tiles asked for first
+//! (`view_want`); what the lists write there is read back to its CPU view, and the CPU reads its
+//! values there (`cpu_at`): the CPU cannot touch the GPU view.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
@@ -103,6 +106,11 @@ unsafe fn list_type(list: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
 /// any other
 pub(super) fn tracked_list_type(list: *mut c_void) -> Option<D3D12_COMMAND_LIST_TYPE> {
     LISTS.lock().unwrap().as_ref()?.get(&(list as usize))?.list_type
+}
+
+/// A compute pipeline (a built one) on `list`, past the hook of a title's SetPipelineState.
+pub(super) unsafe fn set_compute_pipeline(list: *mut c_void, pso: *mut c_void) {
+    pc::<unsafe extern "system" fn(*mut c_void, *mut c_void)>(list, PC_SET_PIPELINE_STATE)(list, pso);
 }
 
 pub(super) unsafe fn transition(list: *mut c_void, res: usize, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
@@ -236,6 +244,7 @@ pub(super) fn note_dropped_draw(list: *mut c_void) {
 /// matching AMD PM4 `WAIT_REG_MEM` semantics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingWait {
+    /// where the CPU has the value (`cpu_at`: the CPU view of an address in a GPU view)
     va: u64,
     width: u8, // 4 or 8
     comparison: u32,
@@ -340,6 +349,8 @@ impl PendingWait {
                 Duration::from_millis(1)
             };
             std::thread::sleep(step);
+            // a value a list wrote into a sparse window reaches this memory with its copy back
+            super::sparse::settle_readbacks();
             if self.is_satisfied() {
                 return true;
             }
@@ -392,15 +403,41 @@ pub(super) fn rect_list_state(list: *mut c_void) -> Option<Vec<(u32, (u64, u32, 
 }
 
 /// `pc_va` for other modules.
-pub(super) fn pc_va_of(va: u64) -> u64 {
+pub fn pc_va_of(va: u64) -> u64 {
     pc_va(va)
 }
 
+/// Where the CPU has the value at GPU address `va`: the CPU view of an address in a GPU view (the
+/// title's CPU writes and reads it there; the CPU cannot touch the GPU view), else `va`. Waits
+/// read their value there, and a write and a wait meet in one `SyncCell` whichever view each
+/// names. One compare for an address outside the view windows.
+pub fn cpu_at(va: u64) -> u64 {
+    cpu_at_in(super::bind::view_span(), va)
+}
+
+/// `cpu_at` with the view windows `span` (`bind::view_span`).
+fn cpu_at_in(span: (u64, u64), va: u64) -> u64 {
+    if super::bind::in_span(span, va) {
+        super::view_want::cpu(va)
+    } else {
+        va
+    }
+}
+
+/// A GPU write at `va` reaches the CPU's view only when read back after the submit (`note_write`):
+/// a window the GPU has a copy of (`Uma::is_gpu_copy`), or a GPU view, whose tiles are read
+/// back to its CPU view (`sparse::readback_after_execute`).
+fn read_back(va: u64) -> bool {
+    crate::gpu::uma::get().is_some_and(|u| u.is_gpu_copy(va as usize) || u.is_view(va as usize))
+}
+
 /// `XCL_TRACE_FRAME`: the fixed-function state a list last set (topology, first viewport and
-/// scissor, render targets) as text.
+/// scissor, render targets) as text, and what the bound DSV names (`XCL_DUMP_TARGETS` keeps that).
 pub(super) fn state_summary(list: *mut c_void) -> String {
     let mut out = String::new();
+    let mut dsv = None;
     with_bindings(list, |b| {
+        dsv = b.render_targets.as_ref().and_then(|rt| rt.dsv);
         let vp = b.viewports.first().map(|v| (v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth));
         let sc = b.scissors.first().map(|r| (r.left, r.top, r.right, r.bottom));
         out = format!(
@@ -413,6 +450,16 @@ pub(super) fn state_summary(list: *mut c_void) -> String {
             b.render_targets.as_ref().and_then(|rt| rt.dsv).map_or(String::new(), |d| format!(", DSV {d:#x}"))
         );
     });
+    // (after the bindings' lock: the map has its own; the resource is taken with a reference of
+    // its own there, since another CreateDepthStencilView at the handle releases the map's)
+    if let Some(x) = dsv.and_then(super::present::rtv_resource).and_then(|r| unsafe { super::present::view_resource(r) }) {
+        let d = unsafe { x.GetDesc() };
+        // flags: the resource's; the view's (1 read-only depth, 2 read-only stencil) when `depth_uav` keeps the DSV
+        out += &format!(" names {:#x} {}x{} PC format {} flags {:#x}", x.as_raw() as usize, d.Width, d.Height, d.Format.0, d.Flags.0);
+        if let Some(f) = dsv.and_then(super::depth_uav::dsv_flags) {
+            out += &format!(", view flags {f:#x}");
+        }
+    }
     out
 }
 
@@ -523,6 +570,17 @@ fn with_bindings(list: *mut c_void, f: impl FnOnce(&mut Bindings)) {
     f(&mut g.get_or_insert_with(HashMap::new).entry(list as usize).or_default().bindings);
 }
 
+/// (tests) The view heaps XCL counts as bound on `list`; forgetting the list with `forget`.
+#[cfg(test)]
+pub(super) fn bound_heaps(list: *mut c_void, forget: bool) -> Vec<usize> {
+    let mut heaps = Vec::new();
+    with_bindings(list, |b| heaps = b.heaps.clone());
+    if forget {
+        LISTS.lock().unwrap().as_mut().map(|m| m.remove(&(list as usize)));
+    }
+    heaps
+}
+
 const PC_IA_SET_PRIMITIVE_TOPOLOGY: usize = 20;
 const PC_RS_SET_VIEWPORTS: usize = 21;
 const PC_RS_SET_SCISSOR_RECTS: usize = 22;
@@ -554,6 +612,13 @@ pub(super) unsafe extern "system" fn ia_set_topology_x(this: *mut c_void, t: u32
             crate::xlog_warn!("D3D12.X: IASetPrimitiveTopology({t}) – a console topology the PC does not have{}", if t == RECT_LIST { ": rect lists are drawn as triangle lists, completed by a GS in rect list pipelines" } else { "" });
         }
     }
+    if super::bind::queue_topology(this, t) {
+        return;
+    }
+    apply_topology(this, t);
+}
+
+pub(super) unsafe fn apply_topology(this: *mut c_void, t: u32) {
     let rect = t == RECT_LIST;
     let t = if t == RECT_LIST { windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32 } else { t };
     with_bindings(this, |b| {
@@ -565,6 +630,10 @@ pub(super) unsafe extern "system" fn ia_set_topology_x(this: *mut c_void, t: u32
 
 /// console #21 RSSetViewports (PC #21)
 pub(super) unsafe extern "system" fn rs_set_viewports_x(this: *mut c_void, n: u32, v: *const D3D12_VIEWPORT) {
+    let _c = super::capture::op(this, || {
+        let vs = if v.is_null() { &[][..] } else { std::slice::from_raw_parts(v, n as usize) };
+        Some(super::capture::Op::Viewports(vs.iter().map(|v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth]).collect()))
+    });
     if !v.is_null() {
         let vs = std::slice::from_raw_parts(v, n as usize).to_vec();
         with_bindings(this, |b| b.viewports = vs);
@@ -574,11 +643,35 @@ pub(super) unsafe extern "system" fn rs_set_viewports_x(this: *mut c_void, n: u3
 
 /// console #22 RSSetScissorRects (PC #22)
 pub(super) unsafe extern "system" fn rs_set_scissors_x(this: *mut c_void, n: u32, r: *const windows::Win32::Foundation::RECT) {
-    if !r.is_null() {
-        let rs = std::slice::from_raw_parts(r, n as usize).to_vec();
-        with_bindings(this, |b| b.scissors = rs);
+    let _c = super::capture::op(this, || {
+        let rs = if r.is_null() { &[][..] } else { std::slice::from_raw_parts(r, n as usize) };
+        Some(super::capture::Op::Scissors(rs.iter().map(|r| [r.left, r.top, r.right, r.bottom]).collect()))
+    });
+    if !r.is_null() && n > 0 {
+        let rs = std::slice::from_raw_parts(r, n as usize);
+        let rects: Vec<[i32; 4]> = rs.iter().map(|r| [r.left, r.top, r.right, r.bottom]).collect();
+        if super::bind::queue_scissors(this, rects) {
+            return;
+        }
+        with_bindings(this, |b| b.scissors = rs.to_vec());
+    } else if r.is_null() || n == 0 {
+        if super::bind::queue_scissors(this, Vec::new()) {
+            return;
+        }
     }
     pc::<unsafe extern "system" fn(*mut c_void, u32, *const windows::Win32::Foundation::RECT)>(this, PC_RS_SET_SCISSOR_RECTS)(this, n, r)
+}
+
+pub(super) unsafe fn apply_scissors(this: *mut c_void, rects: &[[i32; 4]]) {
+    let rs: Vec<windows::Win32::Foundation::RECT> = rects
+        .iter()
+        .map(|&[left, top, right, bottom]| windows::Win32::Foundation::RECT { left, top, right, bottom })
+        .collect();
+    if !rs.is_empty() {
+        with_bindings(this, |b| b.scissors = rs.clone());
+    }
+    let ptr = if rs.is_empty() { std::ptr::null() } else { rs.as_ptr() };
+    pc::<unsafe extern "system" fn(*mut c_void, u32, *const windows::Win32::Foundation::RECT)>(this, PC_RS_SET_SCISSOR_RECTS)(this, rs.len() as u32, ptr)
 }
 
 /// console #23 OMSetBlendFactor (PC #23)
@@ -590,6 +683,13 @@ pub(super) unsafe extern "system" fn om_set_blend_factor_x(this: *mut c_void, f:
 
 /// console #24 OMSetStencilRef (PC #24)
 pub(super) unsafe extern "system" fn om_set_stencil_ref_x(this: *mut c_void, r: u32) {
+    if super::bind::queue_stencil_ref(this, r) {
+        return;
+    }
+    apply_stencil_ref(this, r);
+}
+
+pub(super) unsafe fn apply_stencil_ref(this: *mut c_void, r: u32) {
     with_bindings(this, |b| b.stencil = Some(r));
     pc::<unsafe extern "system" fn(*mut c_void, u32)>(this, PC_OM_SET_STENCIL_REF)(this, r)
 }
@@ -603,6 +703,24 @@ pub(super) unsafe fn note_render_targets(this: *mut c_void, n: u32, rtvs: *const
     let handles = if read_count == 0 { Vec::new() } else { std::slice::from_raw_parts(rtvs, read_count).to_vec() };
     let d = dsv.as_ref().copied();
     with_bindings(this, |b| b.render_targets = Some(RenderTargets { num_targets, handles, single, dsv: d }));
+}
+
+/// The render target views bound on `list` (each one of a single descriptor range too).
+pub(super) unsafe fn bound_render_targets(list: *mut c_void) -> Vec<usize> {
+    static INC: AtomicU32 = AtomicU32::new(0);
+    let Some(rt) = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(list as usize))).and_then(|s| s.bindings.render_targets.clone()) else {
+        return Vec::new();
+    };
+    if rt.single == 0 || rt.num_targets <= 1 {
+        return rt.handles;
+    }
+    let Some(&base) = rt.handles.first() else { return Vec::new() };
+    let mut inc = INC.load(Ordering::Relaxed) as usize;
+    if inc == 0 {
+        inc = device_of(list).map_or(0, |d| d.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize);
+        INC.store(inc as u32, Ordering::Relaxed);
+    }
+    (0..rt.num_targets as usize).map(|i| base + i * inc).collect()
 }
 
 /// Set again what `b` holds (after KickoffX's Reset or a deferred mid-list split).
@@ -803,6 +921,10 @@ struct ListState {
     texture_transitions: Vec<super::title_textures::Transition>,
     /// A translated draw/dispatch in this physical segment successfully bound the shared view heap.
     uses_shared_view_heap: bool,
+    /// Bottom-of-pipe immediates into a window the GPU has a copy of: (address, value, bytes).
+    /// XCL knows what the GPU writes there, so the CPU's view gets the value from XCL once the
+    /// submission is done on the GPU (`sparse::readback_after_execute`), without a copy back.
+    sparse_imm: Vec<(usize, u64, u8)>,
     /// Non-timestamp 64-bit `(va, value)` writes recorded by `Write64BitValue{Bottom,Top}OfPipeX`
     /// so `ExecuteCommandLists` / `KickoffX` can signal per-address GPU fences for cross-queue
     /// `Wait64BitValueX` without blocking the submitter thread on the CPU.
@@ -825,6 +947,8 @@ struct ListState {
     deferred: Option<Deferred>,
     /// on a title list's first segment: the allocator its deferred segments record on (the title's may be recording another list by the submit)
     own_alloc: Option<ID3D12CommandAllocator>,
+    /// depth buffers whose depth plane and twin hold the same on this recording (`depth_uav::plan_barriers`)
+    depth_in_step: Vec<u64>,
 }
 
 /// A `Dispatch` or a dispatching `ExecuteIndirect` put off to the submit, with its arguments.
@@ -891,20 +1015,38 @@ impl ListState {
         }
         self.written_ranges.insert(producer, va, size);
         self.segment_write_producers.insert(producer, va, size);
-        if producer == WriteProducer::InSegmentGpu && crate::gpu::uma::get().is_some_and(|u| u.is_sparse(va as usize)) {
-            if self.sparse_writes.is_empty() {
+        if producer == WriteProducer::InSegmentGpu && read_back(va) {
+            if !self.has_sparse() {
                 SPARSE_WRITE_LISTS.fetch_add(1, Ordering::AcqRel);
             }
             self.sparse_writes.push((va as usize, size as usize));
+            super::sparse::will_write(va as usize, size as usize);
         }
     }
 
-    fn clear_sparse_writes(&mut self) -> Vec<(usize, usize)> {
-        if self.sparse_writes.is_empty() {
-            return Vec::new();
+    fn has_sparse(&self) -> bool {
+        !self.sparse_writes.is_empty() || !self.sparse_imm.is_empty()
+    }
+
+    /// `note_write` for an immediate of `bytes` (4 or 8) into a window the GPU has a copy of
+    fn note_imm(&mut self, va: u64, value: u64, bytes: u8) {
+        // (a GPU write of the segment: later waits in it are ordered after it, as `note_write`'s)
+        let size = (bytes & 0x7f) as u64;
+        self.written_ranges.insert(WriteProducer::InSegmentGpu, va, size);
+        self.segment_write_producers.insert(WriteProducer::InSegmentGpu, va, size);
+        if !self.has_sparse() {
+            SPARSE_WRITE_LISTS.fetch_add(1, Ordering::AcqRel);
+        }
+        self.sparse_imm.push((va as usize, value, bytes));
+        super::sparse::will_write(va as usize, (bytes & 0x7f) as usize);
+    }
+
+    fn clear_sparse_writes(&mut self) -> (Vec<(usize, usize)>, Vec<(usize, u64, u8)>) {
+        if !self.has_sparse() {
+            return (Vec::new(), Vec::new());
         }
         SPARSE_WRITE_LISTS.fetch_sub(1, Ordering::AcqRel);
-        std::mem::take(&mut self.sparse_writes)
+        (std::mem::take(&mut self.sparse_writes), std::mem::take(&mut self.sparse_imm))
     }
 
     fn push_write64_signal(&mut self, va: u64, value: u64) {
@@ -1146,7 +1288,8 @@ pub(super) fn clear_texture_transitions(list: usize) {
 
 struct KickoffEffects {
     waits: Vec<PendingWait>,
-    sparse_writes: Vec<(usize, usize)>,
+    /// GPU writes and immediates into windows read back after the submit (`ListState::clear_sparse_writes`)
+    sparse_writes: (Vec<(usize, usize)>, Vec<(usize, u64, u8)>),
     texture_writes: Vec<super::title_textures::GpuWrite>,
     texture_transitions: Vec<super::title_textures::Transition>,
     uses_shared_view_heap: bool,
@@ -1287,6 +1430,13 @@ struct QueueInfo {
 
 static LISTS: Mutex<Option<HashMap<usize, ListState>>> = Mutex::new(None);
 static POISONED_EVER: AtomicBool = AtomicBool::new(false);
+
+/// `f` with what is kept of every list.
+fn every_list(mut f: impl FnMut(&mut ListState)) {
+    if let Some(m) = LISTS.lock().unwrap().as_mut() {
+        m.values_mut().for_each(&mut f);
+    }
+}
 static LIVE_QUEUES: Mutex<Vec<QueueInfo>> = Mutex::new(Vec::new());
 static NEXT_QUEUE_ID: AtomicU64 = AtomicU64::new(0);
 /// Number of lists with recorded sparse-window memory writes (fast-path guard for post-execute readback).
@@ -1305,6 +1455,8 @@ pub(super) struct SegmentEffects {
     write_producers: RecordedWriteProducers,
     write64_signals: Vec<(u64, u64)>,
     sparse_writes: Vec<(usize, usize)>,
+    /// Immediates into windows the GPU has a copy of: the CPU's view gets them from XCL.
+    sparse_imm: Vec<(usize, u64, u8)>,
     texture_writes: Vec<super::title_textures::GpuWrite>,
     texture_transitions: Vec<super::title_textures::Transition>,
     uses_shared_view_heap: bool,
@@ -1345,6 +1497,7 @@ impl SubmissionPlan {
                         write_producers: s.segment_write_producers.clone(),
                         write64_signals: s.write64_signals.clone(),
                         sparse_writes: s.sparse_writes.clone(),
+                        sparse_imm: s.sparse_imm.clone(),
                         texture_writes: s.texture_writes.clone(),
                         texture_transitions: s.texture_transitions.clone(),
                         uses_shared_view_heap: s.uses_shared_view_heap,
@@ -1434,7 +1587,6 @@ impl<'a> SubmissionChunk<'a> {
         for trace in self.traces.iter().flatten() {
             mark_trace(trace, ListEvent::Executed);
         }
-        super::depth_probe::submitted(queue, self.lists);
         submit_segment_effects(queue, self.effects, self.needs_cpu_completion)
     }
 }
@@ -1456,40 +1608,13 @@ pub(super) unsafe fn submit_title_chunk<'a>(
         return false;
     }
     let track_gpu_completion = super::real::gpu_timing_on();
-    // Both gate callbacks borrow this cell. Creating marker lists belongs in preparation;
-    // the execution callback only issues native ExecuteCommandLists calls in the queue turn.
-    let measurement = std::cell::Cell::new(None);
-    let prepare = || {
-        prepare();
-        measurement.set(super::compute_times::prepare_submit(queue, lists));
-    };
-    let execute = || {
-        let mut markers = measurement.take();
-        if let Some(markers) = &mut markers {
-            markers.begin(queue);
-        }
-        execute();
-        if let Some(markers) = &markers {
-            markers.end(queue);
-        }
-        measurement.set(markers);
-    };
-    let publish_timing = |measurement: Option<super::compute_times::Submission>, receipt: Option<super::alloc_pool::SubmissionReceipt>| {
-        if track_gpu_completion {
-            match &receipt {
-                Some(receipt) => super::real::note_gpu_completion_receipt(receipt.clone(), lists.len(), queue as usize),
-                None => super::real::note_gpu_completion_receipt_failure(),
-            }
-        }
-        if let Some(measurement) = measurement {
-            measurement.complete(queue, receipt);
-        }
-    };
     if !protect_shared_view && !protect_native_generations {
         let submitted = gate.submit(queue, lists, prepare, execute);
-        let measurement = measurement.into_inner();
-        if submitted && (track_gpu_completion || measurement.is_some()) {
-            publish_timing(measurement, super::alloc_pool::try_timing_receipt(queue));
+        if submitted && track_gpu_completion {
+            match super::alloc_pool::try_timing_receipt(queue) {
+                Some(receipt) => super::real::note_gpu_completion_receipt(receipt, lists.len(), queue as usize),
+                None => super::real::note_gpu_completion_receipt_failure(),
+            }
         }
         return submitted;
     }
@@ -1505,14 +1630,13 @@ pub(super) unsafe fn submit_title_chunk<'a>(
         },
         execute,
     );
-    let measurement = measurement.into_inner();
-    if track_gpu_completion || measurement.is_some() {
+    if track_gpu_completion {
         match &submitted {
             super::alloc_pool::ReceiptedSubmission::Executed(receipt) => {
-                publish_timing(measurement, Some(receipt.clone()));
+                super::real::note_gpu_completion_receipt(receipt.clone(), lists.len(), queue as usize);
             }
             super::alloc_pool::ReceiptedSubmission::ExecutedUntracked => {
-                publish_timing(measurement, None);
+                super::real::note_gpu_completion_receipt_failure();
             }
             super::alloc_pool::ReceiptedSubmission::NotExecuted => {}
         }
@@ -1602,13 +1726,11 @@ pub(super) fn on_queue_release(queue: usize) {
 /// Stop non-owning internal users (notably `KickoffX`) from selecting a retiring queue.
 pub(super) fn stop_queue_submissions(queue: usize) {
     LIVE_QUEUES.lock().unwrap().retain(|q| q.queue != queue);
-    if let Some(m) = LISTS.lock().unwrap().as_mut() {
-        for s in m.values_mut() {
-            if s.last_queue == Some(queue) {
-                s.last_queue = None;
-            }
+    every_list(|s| {
+        if s.last_queue == Some(queue) {
+            s.last_queue = None;
         }
-    }
+    });
 }
 
 /// Remove every cached use of a retired raw queue address before it can be reused. This is later
@@ -1703,7 +1825,6 @@ pub(super) unsafe fn on_create_with_backing(list: *mut c_void, alloc: usize, bac
     }
     let key = list as usize;
     // (of a list that was here before and whose release was not seen: the GPU may still use it)
-    super::compute_times::new_recording(key);
     release_copy_scratch(key);
     super::real::dispatch_chain::list_reset(key);
     let old = {
@@ -1711,7 +1832,7 @@ pub(super) unsafe fn on_create_with_backing(list: *mut c_void, alloc: usize, bac
         let m = g.get_or_insert_with(HashMap::new);
         let old = m.remove(&key);
         if let Some(ref old) = old {
-            if !old.sparse_writes.is_empty() {
+            if old.has_sparse() {
                 SPARSE_WRITE_LISTS.fetch_sub(1, Ordering::AcqRel);
             }
             if !old.write64_signals.is_empty() {
@@ -1723,6 +1844,7 @@ pub(super) unsafe fn on_create_with_backing(list: *mut c_void, alloc: usize, bac
         old
     };
     drop(old);
+    super::lut3d::list_reset(key);
     // Dynamic-depth-bias PSOs ignore baked RasterizerState depth bias; seed the list with the
     // initial PSO's static bias if non-zero (CreateCommandList resets RSSetDepthBias to 0).
     if ty != D3D12_COMMAND_LIST_TYPE_BUNDLE && pso != 0 {
@@ -1739,14 +1861,13 @@ pub(super) unsafe fn on_create_with_backing(list: *mut c_void, alloc: usize, bac
 /// Clean up all tracked state when a command list is released for good.
 pub(super) fn on_release(list: usize) {
     trace_list(list, ListEvent::Released);
-    super::depth_probe::reset(list);
-    super::compute_times::new_recording(list);
     super::alloc_pool::forget_list(list);
     release_copy_scratch(list);
     super::real::dispatch_chain::list_reset(list);
+    super::lut3d::list_reset(list);
     let old = LISTS.lock().unwrap().as_mut().and_then(|m| m.remove(&list));
     if let Some(old) = old {
-        if !old.sparse_writes.is_empty() {
+        if old.has_sparse() {
             SPARSE_WRITE_LISTS.fetch_sub(1, Ordering::AcqRel);
         }
         if !old.write64_signals.is_empty() {
@@ -1754,6 +1875,9 @@ pub(super) fn on_release(list: usize) {
         }
         // (the title may release a list the GPU still runs: its allocator must outlive that)
         if let Some(a) = old.own_alloc {
+            // (the segments that recorded on it go with the list: they hold its PC allocators no
+            // more, which are released with it once the GPU is done with them)
+            super::alloc_pool::unpin_users(a.as_raw() as usize);
             if unsafe { super::alloc_pool::allocator_in_flight(a.as_raw() as usize) } {
                 std::mem::forget(a);
             }
@@ -1764,6 +1888,7 @@ pub(super) fn on_release(list: usize) {
 /// Clear per-recording sync/write tracking on a split segment moved into `title_list`'s spare pool.
 pub(super) fn clear_segment_state(list: usize) {
     trace_list(list, ListEvent::Reset);
+    super::lut3d::list_reset(list);
     let old_generations = {
         let mut g = LISTS.lock().unwrap();
         let Some(s) = g.as_mut().and_then(|m| m.get_mut(&list)) else { return };
@@ -1793,13 +1918,11 @@ pub(super) fn has_list_state(list: usize) -> bool {
 
 /// Forget a released command allocator so `KickoffX` will not reset a list with a dead allocator.
 pub(super) fn on_allocator_release(alloc: usize) {
-    if let Some(m) = LISTS.lock().unwrap().as_mut() {
-        for s in m.values_mut() {
-            if s.allocator == alloc {
-                s.allocator = 0;
-            }
+    every_list(|s| {
+        if s.allocator == alloc {
+            s.allocator = 0;
         }
-    }
+    });
 }
 
 /// Track `SetPipelineState` on a command list (for `RSSetDepthBiasX` and `KickoffX`),
@@ -1909,11 +2032,9 @@ pub(super) unsafe fn note_queue_for_lists(queue: usize, lists: &[*mut c_void]) {
             }
         }
     }
-    let mut g = LISTS.lock().unwrap();
-    let m = g.get_or_insert_with(HashMap::new);
     for &l in lists {
         if !l.is_null() {
-            m.entry(l as usize).or_default().last_queue = Some(queue);
+            LISTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(l as usize).or_default().last_queue = Some(queue);
         }
     }
 }
@@ -1935,6 +2056,21 @@ fn note_write(list: usize, producer: WriteProducer, va: u64, size: u64) {
 fn note_texture_write(list: usize, res: usize, subresource: u32) {
     let Some(write) = super::title_textures::capture_gpu_write(res, subresource) else { return };
     LISTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(list).or_default().texture_writes.push(write);
+}
+
+/// A PC copy into `[offset, offset + n)` of console buffer `dst` whose memory the GPU only has
+/// a copy of in a committed window (`Uma::shadowed`: readback buffers live there, and titles
+/// read them through a pointer they keep mapped, without another Map), or placed in a GPU view
+/// (what the GPU writes there is its tiles', and the title reads it at the CPU view): the bytes
+/// come back to the CPU's view after the submit, like the lists' own memory writes.
+fn note_copy_into(list: usize, dst: usize, offset: u64, n: u64) {
+    let Some(u) = crate::gpu::uma::get().filter(|u| u.shadowed() || super::bind::view_span().1 != 0) else { return };
+    let Some((p, bytes)) = real::console_buffer(dst).filter(|&(p, _)| (u.shadowed() && u.is_committed(p)) || u.is_view(p)) else { return };
+    let offset = offset.min(bytes as u64);
+    let (at, n) = (p as u64 + offset, n.min(bytes as u64 - offset));
+    // (a buffer placed in a GPU view is over its tiles already: this counts the path)
+    super::bind::want_view(super::view_want::Path::CopyInto, at, n);
+    note_write(list, WriteProducer::InSegmentGpu, at, n);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1983,8 +2119,7 @@ impl WriteTraceRing {
 static WRITE_TRACE: Mutex<WriteTraceRing> = Mutex::new(WriteTraceRing::new());
 
 fn record_write_trace(list: *mut c_void, va: u64, value: u64, flags: u32, what: &'static str) {
-    let ty = LISTS
-        .lock()
+    let ty = LISTS.lock()
         .unwrap()
         .as_ref()
         .and_then(|m| m.get(&(list as usize)))
@@ -2169,9 +2304,124 @@ static QUEUE_IDS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// producer queue that stands behind one of them shows in the log.
 struct InternalWait {
     what: &'static str,
+    /// the cell's address for a bridged `Wait64BitValueX` (0: not one)
+    va: u64,
     fence: ID3D12Fence,
     value: u64,
     at: Instant,
+}
+
+/// queue → its private progress fence, the submits signalled on it, and when each of the
+/// last ones was signalled (diagnostic: how far behind a queue is, and since when)
+struct Progress {
+    fence: ID3D12Fence,
+    submitted: u64,
+    recent: std::collections::VecDeque<(u64, Instant)>,
+}
+
+unsafe impl Send for Progress {}
+
+static PROGRESS: Mutex<Option<HashMap<usize, Progress>>> = Mutex::new(None);
+
+/// After a submit to `queue`: a Signal of its private progress fence.
+pub(super) unsafe fn note_submitted(queue: *mut c_void) {
+    if queue.is_null() {
+        return;
+    }
+    let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) else { return };
+    let mut g = PROGRESS.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    if !m.contains_key(&(queue as usize)) {
+        let mut dev: Option<ID3D12Device> = None;
+        if q.GetDevice(&mut dev).is_err() {
+            return;
+        }
+        let Some(dev) = dev else { return };
+        let Ok(fence) = dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) else { return };
+        m.insert(queue as usize, Progress { fence, submitted: 0, recent: Default::default() });
+    }
+    let p = m.get_mut(&(queue as usize)).unwrap();
+    p.submitted += 1;
+    if super::real::native_queue_signal(q, &p.fence, p.submitted).is_ok() {
+        p.recent.push_back((p.submitted, Instant::now()));
+        while p.recent.len() > 4096 {
+            p.recent.pop_front();
+        }
+    }
+}
+
+/// `q<id> <done>/<submitted> submits (oldest unfinished for <ms> ms)` for every queue behind.
+fn progress_summary() -> String {
+    let rows: Vec<(usize, String)> = {
+        let mut g = PROGRESS.lock().unwrap();
+        g.iter_mut()
+            .flat_map(|m| m.iter_mut())
+            .filter_map(|(&q, p)| {
+                let done = unsafe { super::real::fence_completed(&p.fence) };
+                while p.recent.front().is_some_and(|&(n, _)| n <= done) {
+                    p.recent.pop_front();
+                }
+                (done < p.submitted).then(|| (q, format!("{done}/{} submits (oldest unfinished for {} ms)", p.submitted, p.recent.front().map_or(0, |&(_, t)| t.elapsed().as_millis()))))
+            })
+            .collect()
+    };
+    if rows.is_empty() {
+        return "no queue is behind".into();
+    }
+    let mut rows: Vec<String> = rows.into_iter().map(|(q, s)| format!("q{} {s}", queue_id(q))).collect();
+    rows.sort();
+    rows.join(", ")
+}
+
+/// Diagnostic: the wait-for edges of the sync graph, one per GPU wait not yet met: who waits
+/// for which value of which cell (or title fence), and which submitted signal (queue, its
+/// place among that queue's calls) will meet it. A wait for a value no signal has been submitted
+/// for says what was recorded instead.
+fn edges_summary() -> String {
+    let g = SYNC_GRAPH.lock().unwrap();
+    g.as_ref().map_or("none".into(), edges_of)
+}
+
+fn edges_of(graph: &SyncGraph) -> String {
+    let mut rows: Vec<String> = Vec::new();
+    for (&va, cell) in &graph.cells {
+        let done = cell.fence.as_ref().map_or(0, |f| unsafe { super::real::fence_completed(f) });
+        for aw in &cell.armed_waits {
+            if aw.val <= done {
+                continue;
+            }
+            let met = cell.submitted_signals.iter().find(|s| s.val >= aw.val);
+            let by = match met {
+                Some(s) => format!("q{}@{} (signal {:#x})", queue_id(s.queue), s.seq, s.val),
+                None => format!("none submitted (recorded up to {:#x}, submitted up to {:#x} by {:?})", cell.recorded_max, cell.submitted_max, cell.submitted_queue.map(queue_id)),
+            };
+            rows.push(format!("q{}@{} waits {va:#x} >= {:#x} (done {done:#x}) <- {by}", queue_id(aw.waiting_queue), aw.wait_seq, aw.val));
+        }
+    }
+    for (&f, tf) in &graph.title_fences {
+        for &(val, q, seq) in &tf.waits {
+            let met = tf.signals.iter().find(|s| s.val >= val);
+            let by = match met {
+                Some(s) => format!("q{}@{} (signal {:#x})", queue_id(s.queue), s.seq, s.val),
+                None => "none submitted".to_string(),
+            };
+            rows.push(format!("q{}@{seq} waits title fence {f:#x} >= {val:#x} <- {by}", queue_id(q)));
+        }
+    }
+    rows.sort();
+    let n = rows.len();
+    rows.truncate(140);
+    format!("{n} waits: {}", rows.join("; "))
+}
+
+/// `queue` was made to wait for the fence of the cell at `va` to reach `value` (a bridged
+/// `Wait64BitValueX`): listed with XCL's own waits while it is unmet, whatever the sync graph
+/// has done with it since.
+fn note_cell_wait(queue: usize, va: u64, fence: &ID3D12Fence, value: u64) {
+    let mut g = INTERNAL_WAITS.lock().unwrap();
+    let waits = g.get_or_insert_with(HashMap::new).entry(queue).or_default();
+    waits.retain(|w| unsafe { super::real::fence_completed(&w.fence) } < w.value);
+    waits.push(InternalWait { what: "Wait64 cell", va, fence: fence.clone(), value, at: Instant::now() });
 }
 
 static INTERNAL_WAITS: Mutex<Option<HashMap<usize, Vec<InternalWait>>>> = Mutex::new(None);
@@ -2180,8 +2430,8 @@ static INTERNAL_WAITS: Mutex<Option<HashMap<usize, Vec<InternalWait>>>> = Mutex:
 pub(super) fn note_internal_wait(queue: usize, what: &'static str, fence: &ID3D12Fence, value: u64) {
     let mut g = INTERNAL_WAITS.lock().unwrap();
     let waits = g.get_or_insert_with(HashMap::new).entry(queue).or_default();
-    waits.retain(|w| unsafe { w.fence.GetCompletedValue() } < w.value);
-    waits.push(InternalWait { what, fence: fence.clone(), value, at: Instant::now() });
+    waits.retain(|w| unsafe { super::real::fence_completed(&w.fence) } < w.value);
+    waits.push(InternalWait { what, va: 0, fence: fence.clone(), value, at: Instant::now() });
 }
 
 /// The internal waits not yet met: `q<id>: <what> >= <value> (done <completed>, <age> ms)`.
@@ -2192,8 +2442,9 @@ fn internal_waits_summary() -> String {
             .flat_map(|m| m.iter())
             .flat_map(|(&q, waits)| waits.iter().map(move |w| (q, w)))
             .filter_map(|(q, w)| {
-                let done = unsafe { w.fence.GetCompletedValue() };
-                (done < w.value).then(|| (q, format!("{} >= {:#x} (done {done:#x}, {} ms)", w.what, w.value, w.at.elapsed().as_millis())))
+                let done = unsafe { super::real::fence_completed(&w.fence) };
+                let what = if w.va != 0 { format!("{} {:#x}", w.what, w.va) } else { w.what.to_string() };
+                (done < w.value).then(|| (q, format!("{what} >= {:#x} (done {done:#x}, {} ms)", w.value, w.at.elapsed().as_millis())))
             })
             .collect()
     };
@@ -2254,6 +2505,41 @@ pub fn log_sync_state(at: &str) {
     });
 }
 
+/// Diagnostic (`XCL_SYNC_TRACE=1`): the last sync events in the order XCL made them.
+static SYNC_TRACE: Mutex<std::collections::VecDeque<(u64, String)>> = Mutex::new(std::collections::VecDeque::new());
+
+fn sync_trace_on() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("XCL_SYNC_TRACE").is_ok_and(|v| v.trim() == "1"));
+    *ON
+}
+
+fn sync_trace(what: impl FnOnce() -> String) {
+    if !sync_trace_on() {
+        return;
+    }
+    static T0: LazyLock<Instant> = LazyLock::new(Instant::now);
+    let t = T0.elapsed().as_micros() as u64;
+    let w = what();
+    let mut g = SYNC_TRACE.lock().unwrap();
+    if g.len() >= 1500 {
+        g.pop_front();
+    }
+    g.push_back((t, w));
+}
+
+/// Log the ring (`why`), `times` times in all for each reason's counter.
+fn dump_sync_trace(why: &str, n: &AtomicU64, times: u64) {
+    if !sync_trace_on() || n.fetch_add(1, Ordering::Relaxed) >= times {
+        return;
+    }
+    let g = SYNC_TRACE.lock().unwrap();
+    let last = g.back().map_or(0, |e| e.0);
+    crate::xlog_warn!("SYNC TRACE ({why}): {} events, the last at 0:", g.len());
+    for (t, w) in g.iter() {
+        crate::xlog_warn!("SYNC {:>9.3} {w}", (*t as f64 - last as f64) / 1000.0);
+    }
+}
+
 fn queue_id(q: usize) -> usize {
     let mut g = QUEUE_IDS.lock().unwrap();
     if let Some(pos) = g.iter().position(|&x| x == q) {
@@ -2269,7 +2555,7 @@ fn queue_id(q: usize) -> usize {
 /// was removed). Returns the fence's current completed value (or `0` if no fence exists yet).
 unsafe fn prune_completed_waits(cell: &mut SyncCell) -> u64 {
     let Some(ref fence) = cell.fence else { return 0 };
-    let completed = fence.GetCompletedValue();
+    let completed = super::real::fence_completed(&fence);
     if completed == u64::MAX {
         let removed = cell.armed_waits.len();
         cell.armed_waits.clear();
@@ -2300,7 +2586,7 @@ unsafe fn prune_title_fence(fence_raw: usize, tf: &mut TitleFenceSync) {
     }
     let p = fence_raw as *mut c_void;
     let Some(f) = ID3D12Fence::from_raw_borrowed(&p) else { return };
-    let completed = f.GetCompletedValue();
+    let completed = super::real::fence_completed(&f);
     if completed == u64::MAX {
         tf.waits.clear();
         tf.signals.clear();
@@ -2604,6 +2890,28 @@ fn take_expired_gpu_wait(cell: &mut SyncCell, held: bool) -> Option<ExpiredGpuWa
     expired
 }
 
+/// `XCL_WAIT_TIMEOUT_CONTINUE=1` (off unless set): a wait that times out with no proven producer
+/// does not stop the title. The GPU queue wait is released on the CPU (its fence is signalled to
+/// the value waited for, nvidia-dev's watchdog before the merge) and a CPU fallback wait goes on;
+/// what the title then reads may be stale. Default: the title stops (`stop_for_unresolved_wait`).
+fn wait_timeout_continues() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| wait_timeout_continues_from(std::env::var("XCL_WAIT_TIMEOUT_CONTINUE").ok().as_deref()))
+}
+
+fn wait_timeout_continues_from(v: Option<&str>) -> bool {
+    v.is_some_and(|v| v.trim() == "1")
+}
+
+/// `XCL_WAIT_TIMEOUT_CONTINUE`: the expired wait at `val` on `cell` counts as signalled on the
+/// CPU (a later GPU signal at or below it no longer stands, and a rewind is guarded against);
+/// the fence to signal to `val`, if the cell has one.
+fn release_expired_on_cpu(cell: &mut SyncCell, val: u64) -> Option<ID3D12Fence> {
+    cell.cpu_signaled_max = cell.cpu_signaled_max.max(val);
+    cell.submitted_signals.retain(|s| s.val > val);
+    cell.fence.clone()
+}
+
 fn stop_for_unresolved_wait(reason: &str) -> ! {
     let message = format!("{reason} – the title is stopped before its remaining GPU submission");
     crate::xlog_error!("{message}");
@@ -2623,8 +2931,23 @@ fn wake_sync_watchdog() {
             let _ = cv.wait_timeout(guard, Duration::from_millis(50)).unwrap();
             let (expired, rewinds) = {
                 let mut g = SYNC_GRAPH.lock().unwrap();
+                // the graph as it is while the waits stand (what is released below changes it at once)
+                static BEFORE: AtomicU64 = AtomicU64::new(0);
+                if let Some(graph) = g.as_ref() {
+                    let timeout = gpu_wait_watchdog_timeout();
+                    let late = graph.cells.values().any(|c| {
+                        let done = c.fence.as_ref().map_or(0, |f| unsafe { super::real::fence_completed(f) });
+                        c.armed_waits.iter().any(|w| w.val > done && w.armed_at.elapsed() >= timeout)
+                    });
+                    if late && BEFORE.fetch_add(1, Ordering::Relaxed) < 3 {
+                        crate::xlog_warn!("D3D12.X: wait edges before the release: {}", edges_of(graph));
+                        static DUMPS: AtomicU64 = AtomicU64::new(0);
+                        dump_sync_trace("before the watchdog's release", &DUMPS, 2);
+                    }
+                }
                 let mut out: Vec<(u64, u64, usize, i32, Option<usize>, Option<i32>, u64, u64, u64)> = Vec::new();
                 let mut rew: Vec<(ID3D12Fence, u64)> = Vec::new();
+                let continues = wait_timeout_continues();
                 if let Some(graph) = g.as_mut() {
                     for (&va, cell) in graph.cells.iter_mut() {
                         if cell.armed_waits.is_empty() && cell.cpu_signaled_max == 0 {
@@ -2652,6 +2975,11 @@ fn wake_sync_watchdog() {
                             ARMED_GPU_WAITS.fetch_sub(removed, Ordering::AcqRel);
                         }
                         if let Some(expired) = expired {
+                            if continues {
+                                if let Some(f) = release_expired_on_cpu(cell, expired.val) {
+                                    rew.push((f, expired.val));
+                                }
+                            }
                             out.push((
                                 va,
                                 expired.val,
@@ -2674,6 +3002,9 @@ fn wake_sync_watchdog() {
                 }
             }
             let had_expired = !expired.is_empty();
+            if had_expired {
+                super::indirect_guard::report_now();
+            }
             for &(va, val, waiter_q, waiter_ty, prod_q, prod_ty, rec, sub, done) in &expired {
                 let wq = queue_id(waiter_q);
                 let pq = prod_q.map(queue_id);
@@ -2685,7 +3016,16 @@ fn wake_sync_watchdog() {
             if had_expired {
                 crate::xlog_warn!("D3D12.X: pending title ID3D12Fences during GPU wait timeout: {}", super::fence_x::pending_summary());
                 crate::xlog_warn!("D3D12.X: XCL's own queue waits unmet during GPU wait timeout: {}", internal_waits_summary());
-                stop_for_unresolved_wait("a GPU queue wait exceeded its watchdog without a graph-proven cycle");
+                crate::xlog_warn!("D3D12.X: queues behind during GPU wait timeout: {}", progress_summary());
+                static PRINTED: AtomicU64 = AtomicU64::new(0);
+                if PRINTED.fetch_add(1, Ordering::Relaxed) < 3 {
+                    crate::xlog_warn!("D3D12.X: wait edges at that time-out: {}", edges_summary());
+                }
+                if wait_timeout_continues() {
+                    crate::xlog_warn!("D3D12.X: XCL_WAIT_TIMEOUT_CONTINUE=1 – the timed-out GPU queue waits were released on the CPU and the title goes on");
+                } else {
+                    stop_for_unresolved_wait("a GPU queue wait exceeded its watchdog without a graph-proven cycle");
+                }
             }
         });
     });
@@ -2749,6 +3089,8 @@ fn note_write64_recorded(list: *mut c_void, va: u64, value: u64) {
     if value == 0 || !va.is_multiple_of(8) {
         return;
     }
+    // (the cell is the CPU's: a wait on the other view of the same memory meets it)
+    let va = cpu_at(va);
     let (lty, last_q, recording) = {
         let mut g = LISTS.lock().unwrap();
         let s = g.get_or_insert_with(HashMap::new).entry(list as usize).or_default();
@@ -2896,6 +3238,19 @@ unsafe fn signal_write64_pairs(queue: *mut c_void, pairs: &[(u64, u64)]) {
                 }
             }
         };
+        sync_trace(|| {
+            let how = match &action {
+                SignalAction::Skip => "nobody needs it".to_string(),
+                SignalAction::GpuSignal => "SIGNAL".to_string(),
+                SignalAction::CpuCycleBreak(w) => format!("CYCLE – signalled on the CPU, waiters {:?}", w.iter().map(|x| queue_id(x.0)).collect::<Vec<_>>()),
+            };
+            let seq = SYNC_GRAPH.lock().unwrap().as_ref().and_then(|g| g.cells.get(&va)).and_then(|c| c.submitted_signals.iter().rev().find(|x| x.queue == sig_q && x.val == val).map(|x| x.seq));
+            format!("q{}@{} signal {va:#x} = {val:#x}: {how}", queue_id(sig_q), seq.map_or("-".to_string(), |x| x.to_string()))
+        });
+        if matches!(action, SignalAction::CpuCycleBreak(_)) {
+            static DUMPS: AtomicU64 = AtomicU64::new(0);
+            dump_sync_trace("cycle break", &DUMPS, 3);
+        }
         match action {
             SignalAction::Skip => {}
             SignalAction::GpuSignal => {
@@ -2937,11 +3292,9 @@ pub(super) unsafe fn signal_write64_fences(queue: *mut c_void, lists: &[*mut c_v
         trace_list(l as usize, ListEvent::Executed);
     }
     let pairs: Vec<(u64, u64)> = {
-        let g = LISTS.lock().unwrap();
-        let Some(m) = g.as_ref() else { return };
         let mut out = Vec::new();
         for &l in lists {
-            if let Some(s) = m.get(&(l as usize)) {
+            if let Some(s) = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(l as usize))) {
                 out.extend_from_slice(&s.write64_signals);
             }
         }
@@ -3003,11 +3356,13 @@ unsafe fn try_gpu_wait(queue: *mut c_void, w: &PendingWait, list_writes: &[(u64,
     // Already released on CPU (cycle break or watchdog): never re-arm a GPU wait that could
     // observe a vkd3d-proton fence rewind.
     if cpu_sig_max >= w.value {
+        sync_trace(|| format!("q{} wait {:#x} >= {:#x}: released on the CPU before", queue_id(q_raw), w.va, w.value));
         return GpuWaitOutcome::Handled;
     }
     // Producer already submitted earlier on THIS EXACT queue: D3D12 FIFO executes it strictly
     // before this list without needing a CPU wait or redundant queue.Wait.
     if sub_max >= w.value && sub_q == Some(q_raw) {
+        sync_trace(|| format!("q{} wait {:#x} >= {:#x}: this queue signals {sub_max:#x} before", queue_id(q_raw), w.va, w.value));
         return GpuWaitOutcome::Handled;
     }
     // Same-batch self-wait: this very submission writes `(w.va, >= w.value)`, so hoisting a GPU
@@ -3042,6 +3397,8 @@ unsafe fn try_gpu_wait(queue: *mut c_void, w: &PendingWait, list_writes: &[(u64,
                 let completed = prune_completed_waits(cell);
                 if completed >= w.value {
                     // Fence already reached `w.value`: trust it if CPU memory agrees (not reset).
+                    drop(g);
+                    super::sparse::settle_readbacks();
                     return if w.is_satisfied() { GpuWaitOutcome::Handled } else { GpuWaitOutcome::FallbackCpu };
                 }
                 if cell.submitted_max >= w.value && cell.submitted_queue == Some(q_raw) {
@@ -3064,6 +3421,17 @@ unsafe fn try_gpu_wait(queue: *mut c_void, w: &PendingWait, list_writes: &[(u64,
         ARMED_GPU_WAITS.fetch_add(1, Ordering::AcqRel);
         (pre_ok.0, pre_ok.1, pre_ok.2, wait_seq)
     };
+    sync_trace(|| {
+        format!(
+            "q{}@{wait_seq} WAIT {:#x} >= {:#x} (submitted {sub_max:#x} by {:?}{}{})",
+            queue_id(q_raw),
+            w.va,
+            w.value,
+            sub_q.map(queue_id),
+            if unsubmitted { ", not signalled yet" } else { "" },
+            if w.after_write64 { ", after a Write64 of its list" } else { "" }
+        )
+    });
 
     if let Err(e) = super::real::native_queue_wait(q, &fence, w.value) {
         let mut g = SYNC_GRAPH.lock().unwrap();
@@ -3077,6 +3445,7 @@ unsafe fn try_gpu_wait(queue: *mut c_void, w: &PendingWait, list_writes: &[(u64,
         return GpuWaitOutcome::FallbackCpu;
     }
 
+    note_cell_wait(q_raw, w.va, &fence, w.value);
     wake_sync_watchdog();
     if unsubmitted {
         static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -3096,23 +3465,38 @@ unsafe fn try_gpu_wait(queue: *mut c_void, w: &PendingWait, list_writes: &[(u64,
     GpuWaitOutcome::Handled
 }
 
+#[cfg(test)]
 unsafe fn wait_all_on_with_timeout(
     queue: *mut c_void,
     waits: &[PendingWait],
     list_writes: &[(u64, u64)],
     timeout: Duration,
 ) -> bool {
+    wait_all_on_noting_cpu(queue, waits, list_writes, timeout).0
+}
+
+/// `wait_all_on_with_timeout`, and whether a wait was waited for on the CPU.
+unsafe fn wait_all_on_noting_cpu(
+    queue: *mut c_void,
+    waits: &[PendingWait],
+    list_writes: &[(u64, u64)],
+    timeout: Duration,
+) -> (bool, bool) {
     static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
     static RING_DUMPED: AtomicU64 = AtomicU64::new(0);
     let q_ty = queue_device_and_type(queue).map_or(-1, |(_, _, t)| t.0);
+    let mut on_cpu = false;
     for w in waits {
         if w.is_satisfied() {
+            sync_trace(|| format!("q{} wait {:#x} >= {:#x}: memory holds it", queue_id(queue as usize), w.va, w.value));
             continue;
         }
         let outcome = try_gpu_wait(queue, w, list_writes);
         if wait_is_resolved(outcome, false) {
             continue;
         }
+        on_cpu = true;
+        sync_trace(|| format!("q{} wait {:#x} (op {}) {:#x}: on the CPU", queue_id(queue as usize), w.va, w.comparison, w.value));
         let memory_stall = crate::stall::span(crate::stall::StallKind::MemorySynchronization);
         let satisfied = w.wait_until_satisfied(timeout);
         drop(memory_stall);
@@ -3122,8 +3506,9 @@ unsafe fn wait_all_on_with_timeout(
         if once(&TIMEOUTS, 40) {
             let cell_diag = {
                 let g = SYNC_GRAPH.lock().unwrap();
-                g.as_ref().and_then(|gr| gr.cells.get(&w.va)).map(|c| (c.recorded_max, c.submitted_max, c.non_monotonic, c.recorded_list_type.map(|t| t.0)))
+                g.as_ref().and_then(|gr| gr.cells.get(&w.va)).map(|c| (c.recorded_max, c.submitted_max, c.non_monotonic, c.recorded_list_type.map(|t| t.0), c.submitted_queue.map(queue_id)))
             };
+            let behind = progress_summary();
             crate::xlog_warn!(
                 "D3D12.X: Wait{}BitValueX timed out after {} ms at {:#x} (op {}, want {:#x}, mask {:#x}; memory holds {:x?}; queue_type={}, after_write64={}, sync={cell_diag:x?})",
                 w.width * 8,
@@ -3136,6 +3521,9 @@ unsafe fn wait_all_on_with_timeout(
                 q_ty,
                 w.after_write64
             );
+            if !behind.is_empty() {
+                crate::xlog_warn!("D3D12.X: queues behind at that time-out: {behind}");
+            }
             if once(&RING_DUMPED, 2) {
                 let (total, entries) = WRITE_TRACE.lock().unwrap().snapshot();
                 let summary: Vec<String> = entries
@@ -3147,15 +3535,20 @@ unsafe fn wait_all_on_with_timeout(
                 crate::xlog_warn!("D3D12.X: recent Write32/64 calls ({total} total): [{}]", summary.join(", "));
             }
         }
-        return false;
+        return (false, on_cpu);
     }
-    true
+    (true, on_cpu)
 }
 
-unsafe fn wait_all_on(queue: *mut c_void, waits: &[PendingWait], list_writes: &[(u64, u64)]) {
-    if !wait_all_on_with_timeout(queue, waits, list_writes, wait_timeout()) {
+/// The waits of a list before it goes: on the GPU where they can be, else on the CPU. Whether one
+/// was waited for on the CPU.
+unsafe fn wait_all_on(queue: *mut c_void, waits: &[PendingWait], list_writes: &[(u64, u64)]) -> bool {
+    let (resolved, on_cpu) = wait_all_on_noting_cpu(queue, waits, list_writes, wait_timeout());
+    // (`XCL_WAIT_TIMEOUT_CONTINUE=1`: the list goes out after the time-out, as before the merge on nvidia-dev)
+    if !resolved && !wait_timeout_continues() {
         stop_for_unresolved_wait("a CPU fallback memory wait timed out without a proven completion");
     }
+    on_cpu
 }
 
 /// Copy any GPU memory writes into sparse VRAM windows recorded by `lists` back into their
@@ -3164,33 +3557,63 @@ pub(super) unsafe fn readback_sparse_writes(queue: *mut c_void, lists: &[*mut c_
     if SPARSE_WRITE_LISTS.load(Ordering::Acquire) == 0 || queue.is_null() || lists.is_empty() {
         return;
     }
-    let ranges: Vec<(usize, usize)> = {
-        let g = LISTS.lock().unwrap();
-        let Some(m) = g.as_ref() else { return };
-        let mut out = Vec::new();
+    let (ranges, imms): (Vec<(usize, usize)>, Vec<(usize, u64, u8)>) = {
+        let (mut out, mut imm) = (Vec::new(), Vec::new());
         for &l in lists {
-            if let Some(s) = m.get(&(l as usize)) {
+            if let Some(s) = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(l as usize))) {
                 out.extend_from_slice(&s.sparse_writes);
+                imm.extend_from_slice(&s.sparse_imm);
             }
         }
-        out
+        (out, imm)
     };
-    if ranges.is_empty() {
+    if ranges.is_empty() && imms.is_empty() {
         return;
     }
     if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) {
-        super::sparse::readback_after_execute(q, &ranges);
+        // (lock order: the queue's submit lease, then the copy back's submit lock; the lease is
+        // re-entrant, so a caller already inside it keeps its turn)
+        super::queue_submit::with(queue as usize, || super::sparse::readback_after_execute(q, &ranges, &imms));
     }
 }
 
 /// After `lists` went to `queue`: their writes into memory the GPU does not see (`cpu_writes`).
 pub(super) unsafe fn cpu_writes_after(queue: *mut c_void, lists: &[*mut c_void]) {
     let writes: Vec<super::cpu_writes::Write> = {
-        let g = LISTS.lock().unwrap();
-        let Some(m) = g.as_ref() else { return };
-        lists.iter().filter_map(|&l| m.get(&(l as usize))).flat_map(|s| s.cpu_writes.iter().cloned()).collect()
+        let of = |&l: &*mut c_void| LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(l as usize))).map(|s| s.cpu_writes.clone());
+        lists.iter().filter_map(of).flatten().collect()
     };
     super::cpu_writes::after(queue, writes);
+}
+
+/// After a wait on the CPU inside a submit: what the title committed meanwhile (the thread that
+/// writes the value may have) is mapped, and cleared, before the lists that go out now – the
+/// submit's own `before_execute` came before the wait.
+unsafe fn mapped_after_wait(queue: *mut c_void) {
+    if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) {
+        // (fails closed as the submit's own preparation does: `real::prepare_title_submission`)
+        match super::sparse::before_execute(q, &[], 0x1000, None) {
+            super::sparse::PreparationOutcome::Ready => {}
+            super::sparse::PreparationOutcome::RetryRequired => stop_for_unresolved_wait("sparse upload preparation after a wait inside a submit still failed after bounded retries"),
+            super::sparse::PreparationOutcome::ExecutedUntracked => stop_for_unresolved_wait("a sparse upload after a wait inside a submit executed without a retirement signal"),
+        }
+    }
+}
+
+/// `XCL_SPLIT_SPARSE=cpu` (off unless set): after a split at waits that all went to the GPU (or
+/// held already), the sparse windows are not brought up to date again (`mapped_after_wait`): the
+/// lists before and after the split went out within the submit, as an unsplit submit's do. A
+/// retail title's world split many of its ~19 submits a frame at Wait64BitValueX waits bridged to
+/// the GPU, and each split took the sparse state's lock again.
+fn split_sparse_after_cpu_waits_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_SPLIT_SPARSE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("cpu")))
+}
+
+/// Whether a split, whose waits were (`on_cpu`) or were not waited for on the CPU, brings the
+/// sparse windows up to date again (`only_after_cpu`: `XCL_SPLIT_SPARSE=cpu`).
+fn sparse_again_after_split(on_cpu: bool, only_after_cpu: bool) -> bool {
+    on_cpu || !only_after_cpu
 }
 
 /// Capture every mutable per-list effect once, before any part of this submission reaches the
@@ -3208,9 +3631,11 @@ unsafe fn submit_segment_effects(queue: *mut c_void, effects: &[SegmentEffects],
     signal_write64_pairs(queue, &write64_signals);
 
     let sparse_writes: Vec<(usize, usize)> = effects.iter().flat_map(|e| e.sparse_writes.iter().copied()).collect();
-    if !sparse_writes.is_empty() {
+    let sparse_imm: Vec<(usize, u64, u8)> = effects.iter().flat_map(|e| e.sparse_imm.iter().copied()).collect();
+    if !sparse_writes.is_empty() || !sparse_imm.is_empty() {
         if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) {
-            super::sparse::readback_after_execute(q, &sparse_writes);
+            // (lease before the copy back's submit lock, as in `readback_sparse_writes`)
+            super::queue_submit::with(queue as usize, || super::sparse::readback_after_execute(q, &sparse_writes, &sparse_imm));
         }
     }
 
@@ -3240,6 +3665,20 @@ unsafe fn execute_submission_plan_with_completions(
         let (submitted, completion) = submit(chunk(0, plan.lists.len()));
         return (completion.into_iter().collect(), submitted);
     }
+    sync_trace(|| {
+        let rows: Vec<String> = plan
+            .lists
+            .iter()
+            .zip(&plan.effects)
+            .map(|(l, e)| {
+                let wrapper = super::title_list::wrapper_of(*l).map_or(0, |p| p as usize) & 0xFFFFF;
+                let waits: Vec<String> = e.waits.iter().map(|p| format!("W{:x}>={:x}{}", p.va & 0xFFF, p.value, if p.is_satisfied() { "ok" } else { "" })).collect();
+                let writes: Vec<String> = e.write64_signals.iter().map(|p| format!("S{:x}={:x}", p.0 & 0xFFF, p.1)).collect();
+                format!("{:x}/{wrapper:x}[{} | {}]", *l as usize & 0xFFFFF, waits.join(" "), writes.join(" "))
+            })
+            .collect();
+        format!("q{} EXECUTE {} lists: {}", queue_id(queue as usize), plan.lists.len(), rows.join(" "))
+    });
     let mut completions = Vec::new();
     let mut start = 0usize;
     for (i, effects) in plan.effects.iter().enumerate() {
@@ -3251,6 +3690,7 @@ unsafe fn execute_submission_plan_with_completions(
             continue;
         }
         if i > start {
+            sync_trace(|| format!("q{} submit lists {start}..{i}", queue_id(queue as usize)));
             let (submitted, completion) = submit(chunk(start, i));
             if !submitted {
                 return (completions, false);
@@ -3262,10 +3702,17 @@ unsafe fn execute_submission_plan_with_completions(
                 let _ = completion.wait();
             }
         }
-        wait_all_on(queue, &effects.waits, &effects.write64_signals);
+        let t = Instant::now();
+        let on_cpu = wait_all_on(queue, &effects.waits, &effects.write64_signals);
+        let t_waited = Instant::now();
+        if sparse_again_after_split(on_cpu, split_sparse_after_cpu_waits_only()) {
+            mapped_after_wait(queue);
+        }
+        super::submit_cost::split(t_waited - t, t_waited.elapsed());
         start = i;
     }
     if start < plan.lists.len() {
+        sync_trace(|| format!("q{} submit lists {start}..{}", queue_id(queue as usize), plan.lists.len()));
         let (submitted, completion) = submit(chunk(start, plan.lists.len()));
         if !submitted {
             return (completions, false);
@@ -3320,12 +3767,22 @@ pub(super) unsafe fn execute_with_waits(lists: &[*mut c_void], submit: impl FnMu
 
 /// command list #60 CopyMemoryToMemoryX(destination, source, size, flags)
 pub(super) unsafe extern "system" fn copy_memory_x(this: *mut c_void, dst: u64, src: u64, size: u64, _flags: u32) {
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
     static N: AtomicU64 = AtomicU64::new(0);
     const W: &str = "CopyMemoryToMemoryX";
-    if size == 0 || !size.is_multiple_of(4) {
+    let refused = size == 0 || !size.is_multiple_of(4);
+    let _c = super::capture::op(this, || {
+        use super::capture as c;
+        Some(c::Op::Copy { kind: "memory", dst: c::Loc::Address(dst), src: c::Loc::Address(src), at: [0; 3], bx: None, bytes: Some(size), refused })
+    });
+    if refused {
         return warn(&N, W, format_args!("size {size:#x} is not a non-zero multiple of 4"));
     }
-    let (Some((d, doff)), Some((s, soff))) = (real::uma_window_buffer(dst as usize, size as usize), real::uma_window_buffer(src as usize, size as usize)) else {
+    // In a GPU view: its tiles, asked for here, are filled from the CPU view before the list runs,
+    // and what the copy writes is read back to the CPU view (`note_write`)
+    super::bind::want_view(super::view_want::Path::MemoryOp, src, size);
+    super::bind::want_view(super::view_want::Path::MemoryOp, dst, size);
+    let (Some((d, doff)), Some((s, soff))) = (real::uma_window_buffer_gpu(dst as usize, size as usize), real::uma_window_buffer_gpu(src as usize, size as usize)) else {
         note_gpu_write("CopyMemoryToMemoryX", dst as usize, size);
         return warn(&N, W, format_args!("{src:#x} → {dst:#x} ({size:#x} bytes) is not in unified memory"));
     };
@@ -3378,7 +3835,7 @@ struct CopyScratch {
 
 impl CopyScratch {
     fn idle(&mut self) -> bool {
-        self.marks.retain(|_, (fence, value)| unsafe { fence.GetCompletedValue() < *value });
+        self.marks.retain(|_, (fence, value)| unsafe { super::real::fence_completed(&fence) < *value });
         !self.untracked_submission && self.marks.is_empty()
     }
 }
@@ -3469,9 +3926,7 @@ unsafe fn copy_scratch(list: *mut c_void, n: u64) -> Option<(usize, u64)> {
     COPY_SCRATCH.lock().unwrap().acquire(list, bytes)
 }
 
-fn reset_recording_resources(list: *mut c_void) {
-    super::depth_probe::reset(list as usize);
-    super::compute_times::new_recording(list as usize);
+fn reset_copy_scratch(list: *mut c_void) {
     real::dispatch_chain::list_reset(list as usize);
     if let Some(scratch) = COPY_SCRATCH.lock().unwrap().active.get_mut(&(list as usize)) {
         scratch.recorded = false;
@@ -3587,7 +4042,9 @@ unsafe fn fill(list: *mut c_void, va: u64, size: u64, pat: [u8; 16], unit: u64, 
     if size == 0 || !size.is_multiple_of(unit) || size > MAX_FILL {
         return warn(&N, what, format_args!("size {size:#x} (a non-zero multiple of {unit} up to {MAX_FILL:#x} is filled)"));
     }
-    let Some((d, off)) = real::uma_window_buffer(va as usize, size as usize) else {
+    // (in a GPU view: on its tiles, read back to the CPU view after the submit)
+    super::bind::want_view(super::view_want::Path::MemoryOp, va, size);
+    let Some((d, off)) = real::uma_window_buffer_gpu(va as usize, size as usize) else {
         return warn(&N, what, format_args!("{va:#x} ({size:#x} bytes) is not in unified memory"));
     };
     let Some(src) = pattern_buffer(list, pat, size) else {
@@ -3607,19 +4064,32 @@ fn pattern(bytes: &[u8]) -> [u8; 16] {
 
 /// command list #61 FillMemoryWith32BitValueX(address, size, value)
 pub(super) unsafe extern "system" fn fill32_x(this: *mut c_void, va: u64, size: u64, value: u32) {
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
     fill(this, va, size, pattern(&value.to_le_bytes()), 4, "FillMemoryWith32BitValueX");
 }
 
 /// command list #62 FillMemoryWith64BitValueX(address, size, value)
 pub(super) unsafe extern "system" fn fill64_x(this: *mut c_void, va: u64, size: u64, value: u64) {
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
     fill(this, va, size, pattern(&value.to_le_bytes()), 8, "FillMemoryWith64BitValueX");
 }
 
 /// command list #63 FillMemoryWith128BitValueX(address, size, value*)
 pub(super) unsafe extern "system" fn fill128_x(this: *mut c_void, va: u64, size: u64, value: *const [u8; 16]) {
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
     if !value.is_null() {
         fill(this, va, size, value.read_unaligned(), 16, "FillMemoryWith128BitValueX");
     }
+}
+
+/// `XCL_IMM_BY_CPU=0`: a bottom-of-pipe immediate into a window the GPU has a copy of comes
+/// back to the CPU's view with a copy, like the lists' other memory writes. Otherwise XCL stores
+/// the value it was given there once the submission is done on the GPU. A retail title's CPU
+/// waits on such cells; copied back, one of them held a value up to 46 frames old in the CPU's
+/// view (and older than it had held before) while its GPU fence was reached.
+fn imm_by_cpu() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_IMM_BY_CPU").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Values written by the GPU at `va` (WriteBufferImmediate: MARKER_IN = when the command is
@@ -3630,8 +4100,10 @@ unsafe fn write(list: *mut c_void, va: u64, words: &[u32], mode: D3D12_WRITEBUFF
     if !va.is_multiple_of(n) {
         return warn(&N, what, format_args!("{va:#x} is not {n}-byte aligned"));
     }
-    let (Some((d, _)), Some(at)) = (real::uma_window_buffer(va as usize, n as usize), real::uma_va_of(va as usize)) else {
-        // the title's own memory: written by the CPU once the GPU is there
+    // (in a GPU view: on its tiles, and the CPU view gets the value after the submit)
+    super::bind::want_view(super::view_want::Path::MemoryOp, va, n);
+    let (Some((d, _)), Some(at)) = (real::uma_window_buffer_gpu(va as usize, n as usize), real::uma_va_of(va as usize)) else {
+        // the title's own memory: written by the CPU once the GPU is there (never a GPU view)
         if super::cpu_writes::writable(va as usize, n as usize) {
             if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(list as usize))) {
                 s.note_write(WriteProducer::CpuAfterSegment, va, n);
@@ -3641,7 +4113,17 @@ unsafe fn write(list: *mut c_void, va: u64, words: &[u32], mode: D3D12_WRITEBUFF
         }
         return warn(&N, what, format_args!("{va:#x} is not in unified memory"));
     };
-    note_write(list as usize, WriteProducer::InSegmentGpu, va, n);
+    // into a window the GPU only has a copy of: the CPU's view gets the value from XCL
+    if words.len() <= 2 && imm_by_cpu() && read_back(va) {
+        let value = words.iter().enumerate().fold(0u64, |v, (i, &w)| v | (w as u64) << (32 * i));
+        // a counter the title's queues write in turn (a `SyncCell` whose values only rose): a list
+        // that runs late does not take the CPU's view of it back (`sparse::IMM_KEEP_MAX`)
+        let counter = words.len() == 2 && SYNC_GRAPH.lock().unwrap().as_ref().and_then(|g| g.cells.get(&cpu_at(va))).is_some_and(|c| !c.non_monotonic && c.recorded_max != 0);
+        let bytes = n as u8 | if counter { super::sparse::IMM_KEEP_MAX } else { 0 };
+        LISTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(list as usize).or_default().note_imm(va, value, bytes);
+    } else {
+        note_write(list as usize, WriteProducer::InSegmentGpu, va, n);
+    }
     let params: Vec<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> = words.iter().enumerate().map(|(i, &w)| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at + 4 * i as u64, Value: w }).collect();
     let modes = vec![mode; words.len()];
     type F = unsafe extern "system" fn(*mut c_void, u32, *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER, *const D3D12_WRITEBUFFERIMMEDIATE_MODE);
@@ -3702,7 +4184,9 @@ unsafe fn timestamp(list: *mut c_void, va: u64, what: &str) {
     if !va.is_multiple_of(8) {
         return warn(&N, what, format_args!("{va:#x} is not 8-byte aligned"));
     }
-    let uma_dst = real::uma_window_buffer(va as usize, 8);
+    // (in a GPU view: resolved into its tile, read back to the CPU view after the submit)
+    super::bind::want_view(super::view_want::Path::MemoryOp, va, 8);
+    let uma_dst = real::uma_window_buffer_gpu(va as usize, 8);
     if uma_dst.is_none() && !super::cpu_writes::writable(va as usize, 8) {
         return warn(&N, what, format_args!("{va:#x} is not in unified memory"));
     }
@@ -3758,12 +4242,14 @@ unsafe fn timestamp(list: *mut c_void, va: u64, what: &str) {
 /// # Safety
 /// `this` must be a valid adopted `ID3D12GraphicsCommandList` pointer.
 pub unsafe extern "system" fn write32_bottom_x(this: *mut c_void, va: u64, value: u32, _flush: u32, flags: u32) {
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
     record_write_trace(this, va, value as u64, flags, "W32B");
     write(this, va, &[value], D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT, "Write32BitValueBottomOfPipeX");
 }
 
 /// command list #70 Write64BitValueBottomOfPipeX(address, value, flush, flags)
 pub(super) unsafe extern "system" fn write64_bottom_x(this: *mut c_void, va: u64, value: u64, _flush: u32, flags: u32) {
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
     const W: &str = "Write64BitValueBottomOfPipeX";
     record_write_trace(this, va, value, flags, "W64B");
     if flags & BOTTOM_TIMESTAMPS != 0 {
@@ -3779,6 +4265,7 @@ pub(super) unsafe extern "system" fn write64_bottom_x(this: *mut c_void, va: u64
 /// NVIDIA removes the device). The new recording goes onto a spare PC list of the wrapper whose
 /// submits are done, or a new one, reset like `primary` would be. None: it could not be.
 pub(super) unsafe fn reset_stand_in(wrapper: *mut c_void, primary: *mut c_void, alloc: usize, pso: usize) -> Option<usize> {
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListLifecycle);
     let ty = list_type(primary);
     if ty == D3D12_COMMAND_LIST_TYPE_BUNDLE || alloc == 0 {
         return None;
@@ -3800,7 +4287,7 @@ pub(super) unsafe fn reset_stand_in(wrapper: *mut c_void, primary: *mut c_void, 
             made
         }
     };
-    if reset_pc(spare, alloc, pso) < 0 {
+    if reset_pc_inner(spare, alloc, pso) < 0 {
         super::title_list::put_spare(wrapper, spare);
         return None;
     }
@@ -3873,15 +4360,29 @@ pub(super) unsafe fn defer_retained(
 fn exact_restoration_waits_bounded(_configured: bool) -> bool { false }
 
 unsafe fn defer_with(list: *mut c_void, what: Deferred, waits_bounded: bool, demand: impl FnOnce()) -> bool {
-    // A bounded bind records now and waits for the same bound. Deferring it only adds a segment;
-    // thousands of these exhausted command-list memory in a retail title with a 1 ms budget.
-    if !defer_pipeline_wait(
-        waits_bounded,
-        demand,
-        || split_recording(list, SegmentReason::DeferredDispatch(what)).is_some(),
-    ) {
+    // (one the submit records now waits there: `record_deferred`)
+    if super::pso_async::is_at_submit() {
         return false;
     }
+    // (without the allocator swap the submit would reset the list's own allocator while the GPU
+    // may still run what its last submit recorded on it: the dispatch waits in the call)
+    if !super::alloc_pool::enabled() {
+        super::pso_async::note_put_off(super::pso_async::PutOff::Refused);
+        return false;
+    }
+    // A bounded bind records now and waits for the same bound. Deferring it only adds a segment;
+    // thousands of these exhausted command-list memory in a retail title with a 1 ms budget.
+    let mut refused = false;
+    if !defer_pipeline_wait(waits_bounded, demand, || {
+        refused = split_recording(list, SegmentReason::DeferredDispatch(what)).is_none();
+        !refused
+    }) {
+        if refused {
+            super::pso_async::note_put_off(super::pso_async::PutOff::Refused);
+        }
+        return false;
+    }
+    super::pso_async::note_put_off(super::pso_async::PutOff::Deferred);
     static N: AtomicU64 = AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 4 || n.is_power_of_two() {
@@ -3907,13 +4408,21 @@ pub(super) unsafe fn record_deferred(wrapper: *mut c_void) {
     super::title_list::push_segments(wrapper, &mut segs);
     let Some(&first) = segs.first() else { return };
     segs.retain(|&seg| seg == first || LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(seg as usize))).is_some_and(|s| s.deferred.is_some()));
+    if segs.len() < 2 {
+        return;
+    }
+    // (on the primary list, which stays the wrapper's: `deferred_segment`)
+    let own = super::title_list::backing(wrapper).and_then(|p| LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(p as usize))?.own_alloc.clone()));
+    // (its waits and own builds are the submit's: the put-off line)
+    let _at_submit = super::pso_async::at_submit();
     let mut last: Option<*mut c_void> = None;
     for &seg in segs.iter().skip(1) {
         let Some((what, ty, heaps)) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(seg as usize))).and_then(|s| Some((s.deferred.take()?, s.list_type?, s.bindings.heaps.clone()))) else {
             continue;
         };
-        let Some(own) = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(first as usize))?.own_alloc.clone()) else {
+        let Some(own) = own.as_ref() else {
             super::bind::dispatch_dropped();
+            super::pso_async::note_put_off(super::pso_async::PutOff::Dropped);
             continue;
         };
         let own = own.as_raw();
@@ -3930,15 +4439,23 @@ pub(super) unsafe fn record_deferred(wrapper: *mut c_void) {
             static RESET_ERR: AtomicU64 = AtomicU64::new(0);
             warn(&RESET_ERR, "deferred dispatch", format_args!("Reset failed ({hr:#x})"));
             super::bind::dispatch_dropped();
+            super::pso_async::note_put_off(super::pso_async::PutOff::Dropped);
             continue;
         }
-        reset_recording_resources(seg);
+        reset_copy_scratch(seg);
         if !heaps.is_empty() {
             pc::<unsafe extern "system" fn(*mut c_void, u32, *const usize)>(seg, 28)(seg, heaps.len() as u32, heaps.as_ptr());
         }
         if let Some(last) = last {
             super::bind::pass_arena(last, seg);
             real::dispatch_chain::list_follows(last as usize, seg as usize);
+        }
+        // (a recording of its own, made here and not through `cl_reset`: its pipeline is named
+        // before the dispatch, for the device-removal report)
+        super::dred::reset(seg);
+        let p = super::bind::bound_pso(seg);
+        if p != 0 {
+            super::dred::mark_pipeline(seg, p, super::pso_async::peek(p));
         }
         match what {
             Deferred::Dispatch(x, y, z, flags) => super::bind::dispatch_flags(seg, x, y, z, flags),
@@ -3948,6 +4465,10 @@ pub(super) unsafe fn record_deferred(wrapper: *mut c_void) {
                 )
             }
         }
+        let built = super::pso_async::has_real(super::bind::bound_pso(seg));
+        super::pso_async::note_put_off(if built { super::pso_async::PutOff::Recorded } else { super::pso_async::PutOff::Skipped });
+        super::bind::flush_two_pass(seg, super::bind::RunEnd::Segment);
+        super::gpu_times::before_close(seg);
         let ext = *(seg as *const usize);
         let hr = segment_close(wrapper, seg);
         real::preserve_vtable(seg, ext);
@@ -3964,7 +4485,6 @@ pub(super) unsafe fn record_deferred(wrapper: *mut c_void) {
             super::title_list::drop_segment(wrapper, seg);
             continue;
         }
-        super::compute_times::isolated(seg as usize);
         last = Some(seg);
     }
 }
@@ -4073,7 +4593,10 @@ pub(super) unsafe fn split_recording(list: *mut c_void, reason: SegmentReason) -
         None
     };
     let mut continuation_state = carry.continuation_state(ty);
-    let next_bindings = super::bind::prepare_split(list, next_pc, alloc);
+    // (what the segments put in unified memory is held for the PC allocator they record on, as
+    // `next_pc`'s: the GPU is done with it when with that list's other segments)
+    let on = super::alloc_pool::current(alloc);
+    let next_bindings = super::bind::prepare_split(list, next_pc, on);
     let (init_pso, init_generation) = if ty == D3D12_COMMAND_LIST_TYPE_COPY {
         (0, None)
     } else {
@@ -4082,7 +4605,7 @@ pub(super) unsafe fn split_recording(list: *mut c_void, reason: SegmentReason) -
     if let Some(generation) = init_generation {
         drop(continuation_state.pin_native_generation(generation));
     }
-    let deferred_bindings = deferred.as_ref().map(|(seg, _)| super::bind::prepare_split(list, *seg, alloc));
+    let deferred_bindings = deferred.as_ref().map(|(seg, _)| super::bind::prepare_split(list, *seg, on));
 
     // Commit starts here: all allocation is complete and the continuation exists closed.
     {
@@ -4090,6 +4613,7 @@ pub(super) unsafe fn split_recording(list: *mut c_void, reason: SegmentReason) -
         let s = g.as_mut()?.get_mut(&(list as usize))?;
         carry.commit_state(s);
     }
+    super::bind::flush_two_pass(list, super::bind::RunEnd::Segment);
     if let Some(((h, i), qty)) = carry.active_query {
         pc::<QueryFn>(list, PC_END_QUERY)(list, h, qty, i);
     }
@@ -4099,6 +4623,7 @@ pub(super) unsafe fn split_recording(list: *mut c_void, reason: SegmentReason) -
         }
     }
 
+    super::gpu_times::before_close(list);
     let ext = *(list as *const usize);
     let close_hr = pc::<unsafe extern "system" fn(*mut c_void) -> i32>(list, PC_CLOSE)(list);
     real::preserve_vtable(list, ext);
@@ -4132,7 +4657,7 @@ pub(super) unsafe fn split_recording(list: *mut c_void, reason: SegmentReason) -
         let m = g.get_or_insert_with(HashMap::new);
         let old = m.remove(&(next_pc as usize));
         if let Some(ref o) = old {
-            if !o.sparse_writes.is_empty() {
+            if o.has_sparse() {
                 SPARSE_WRITE_LISTS.fetch_sub(1, Ordering::AcqRel);
             }
             if !o.write64_signals.is_empty() {
@@ -4147,6 +4672,7 @@ pub(super) unsafe fn split_recording(list: *mut c_void, reason: SegmentReason) -
     };
     drop(old_next);
     super::bind::install_prepared_split(next_bindings);
+    super::lut3d::list_reset(next_pc as usize);
     restore_bindings(next_pc, bindings, ty);
 
     if ty == D3D12_COMMAND_LIST_TYPE_DIRECT {
@@ -4267,7 +4793,7 @@ unsafe fn reset_reserved_segment(list: *mut c_void, alloc: usize, ty: D3D12_COMM
     });
     real::preserve_vtable(list, ext);
     if hr >= 0 {
-        reset_recording_resources(list);
+        reset_copy_scratch(list);
         true
     } else {
         false
@@ -4277,9 +4803,10 @@ unsafe fn reset_reserved_segment(list: *mut c_void, alloc: usize, ty: D3D12_COMM
 /// Prepare a closed, empty dispatch segment without publishing it into the recording.
 unsafe fn prepare_deferred_segment(wrapper: *mut c_void, list: *mut c_void, ty: D3D12_COMMAND_LIST_TYPE) -> Option<*mut c_void> {
     let dev = device_of(list)?;
-    let mut segs = Vec::new();
-    super::title_list::push_segments(wrapper, &mut segs);
-    let first = *segs.first()? as usize;
+    // (kept on the primary PC list: the first segment of a recording can be a spare standing in
+    // for it, `title_list::reset`, which goes back to the spares, and a split that takes it
+    // again replaces what is kept of it; `record_deferred` looks it up there)
+    let first = super::title_list::backing(wrapper)? as usize;
     let own = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&first)?.own_alloc.clone());
     let _own = match own {
         Some(a) => a,
@@ -4309,8 +4836,11 @@ unsafe fn wait_memory(list: *mut c_void, va: u64, width: u8, comparison: u32, va
     if !va.is_multiple_of(n) {
         return warn(&N, what, format_args!("{va:#x} is not {n}-byte aligned"));
     }
-    // (the wait reads the memory on the CPU: the title's own memory too, which `cpu_writes` fills)
-    if real::uma_window_buffer(va as usize, width as usize).is_none() && !crate::gpu::shader::readable(va as usize, width as usize) {
+    // (the wait reads the memory on the CPU: the title's own memory too, which `cpu_writes` fills;
+    // in a GPU view at its CPU view, where what the lists write into its tiles is read back)
+    let at = cpu_at(va);
+    super::bind::want_view(super::view_want::Path::Wait, va, n);
+    if real::uma_window_buffer_gpu(va as usize, width as usize).is_none() && !crate::gpu::shader::readable(at as usize, width as usize) {
         return warn(&N, what, format_args!("{va:#x} is not readable memory"));
     }
     if compare_u64(comparison, 0, 0).is_none() {
@@ -4329,7 +4859,7 @@ unsafe fn wait_memory(list: *mut c_void, va: u64, width: u8, comparison: u32, va
         match placement {
             WaitPlacement::OrderedInSegment => return,
             WaitPlacement::RecordHere => {
-                s.push_wait(PendingWait { va, width, comparison, value, mask, after_write64: false });
+                s.push_wait(PendingWait { va: at, width, comparison, value, mask, after_write64: false });
                 return;
             }
             WaitPlacement::SplitAfterCpuWrite | WaitPlacement::SplitAfterWrite64 => placement,
@@ -4347,7 +4877,7 @@ unsafe fn wait_memory(list: *mut c_void, va: u64, width: u8, comparison: u32, va
     let mut g = LISTS.lock().unwrap();
     let s = g.get_or_insert_with(HashMap::new).entry(target as usize).or_default();
     let after_write64 = !s.write64_signals.is_empty();
-    s.push_wait(PendingWait { va, width, comparison, value, mask, after_write64 });
+    s.push_wait(PendingWait { va: at, width, comparison, value, mask, after_write64 });
 }
 
 /// command list #71 Wait32BitValueX(address, comparison, value, mask, flags)
@@ -4398,25 +4928,7 @@ pub(super) unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u3
     super::bind::dispatch_flags(this, x, y, z, flags);
 }
 
-/// Command list #146 translates known R16 shadow layouts on direct lists and retains the
-/// global UAV ordering used between console BVH passes.
-pub(super) unsafe extern "system" fn uav_barrier_x(this: *mut c_void, n: u32, barriers: *const c_void) {
-    let mut transitions = Vec::new();
-    let translate = super::enhanced_depth::enabled() && tracked_list_type(this) == Some(D3D12_COMMAND_LIST_TYPE_DIRECT);
-    super::depth_probe::enhanced("direct", this, n, barriers, translate.then_some(&mut transitions));
-    if !transitions.is_empty() {
-        let states: Vec<_> = transitions.iter().map(|b| (b.resource, b.subresource, b.after)).collect();
-        note_texture_transitions(this as usize, &states);
-        let native: Vec<_> = transitions.iter().map(|b| b.native()).collect();
-        pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_RESOURCE_BARRIER)>(this, PC_RESOURCE_BARRIER)(this, native.len() as u32, native.as_ptr());
-        if super::depth_probe::enabled() {
-            static BATCHES: AtomicU64 = AtomicU64::new(0);
-            let count = BATCHES.fetch_add(1, Ordering::Relaxed) + 1;
-            if count <= 4 || count.is_power_of_two() {
-                crate::xlog_info!("D3D12.X: translated R16 depth barrier batch #{count} ({} native transitions)", transitions.len());
-            }
-        }
-    }
+unsafe fn emit_uav_barrier_pc(this: *mut c_void) {
     let b = D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -4425,6 +4937,41 @@ pub(super) unsafe extern "system" fn uav_barrier_x(this: *mut c_void, n: u32, ba
         },
     };
     pc::<unsafe extern "system" fn(*mut c_void, u32, *const D3D12_RESOURCE_BARRIER)>(this, PC_RESOURCE_BARRIER)(this, 1, &b);
+}
+
+/// command list #146 console compute/UAV barrier (used by `XboxBvhBuilder.dll` between BVH
+/// build passes): emits a global UAV barrier so UMA writes become visible to the next pass
+pub(super) unsafe extern "system" fn uav_barrier_x(this: *mut c_void, _n: u32, _barriers: *const c_void) {
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
+    emit_uav_barrier_pc(this);
+}
+
+/// A UAV barrier for all resources on `list`, where a list takes one (a copy list and a bundle
+/// do not).
+unsafe fn flush_barrier(list: *mut c_void) {
+    let ty = list_type(list);
+    if ty == D3D12_COMMAND_LIST_TYPE_DIRECT || ty == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+        emit_uav_barrier_pc(list);
+    }
+}
+
+/// command list #131 FlushGpuCacheRangeX / #132 FlushShaderCacheRangeX (cache flags, wait flags,
+/// address, bytes), the newer layout's: the console writes its caches back (or drops what they
+/// hold) for a range of memory and waits for the work before it. It is how a title orders a pass
+/// behind the one that wrote what it reads – a retail title calls them thousands of times a minute,
+/// and answered with nothing its passes had no order there. The PC has no ranges of caches: a UAV
+/// barrier for everything.
+pub(super) unsafe extern "system" fn flush_cache_range_x(this: *mut c_void, flags: u32, wait: u32, _va: u64, bytes: u64) {
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
+    if (flags != 0 || wait != 0) && bytes != 0 {
+        flush_barrier(this);
+    }
+}
+
+/// command list #67 (newer layout: #69) FlushPipelineX(flags, address, bytes)
+pub(super) unsafe extern "system" fn flush_pipeline_x(this: *mut c_void, _flags: u32, _va: u64, _bytes: u64) {
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
+    flush_barrier(this);
 }
 
 /// command list #84 CopyResourceX(destination, source, flags); in place (the console's
@@ -4437,8 +4984,7 @@ pub(super) unsafe extern "system" fn copy_resource_flags_x(this: *mut c_void, ds
 
 /// Return `list`'s dedicated 256-byte predication buffer, creating it lazily in `COMMON` state.
 unsafe fn predication_buffer(list: *mut c_void) -> Option<usize> {
-    if let Some(p) = LISTS
-        .lock()
+    if let Some(p) = LISTS.lock()
         .unwrap()
         .as_ref()
         .and_then(|m| m.get(&(list as usize)))
@@ -4503,7 +5049,7 @@ pub(super) unsafe fn before_close(list: *mut c_void) {
 
 /// Clear active predication state when `ID3D12GraphicsCommandList::Reset` resets a recording.
 pub(super) fn on_pc_reset(list: *mut c_void) {
-    reset_recording_resources(list);
+    reset_copy_scratch(list);
     if list.is_null() {
         return;
     }
@@ -4526,8 +5072,7 @@ pub(super) fn on_pc_reset(list: *mut c_void) {
 unsafe fn apply_predication_copy(this: *mut c_void, uma_buf: usize, off: u64, pb: usize, op: D3D12_PREDICATION_OP) {
     type F = unsafe extern "system" fn(*mut c_void, usize, u64, D3D12_PREDICATION_OP);
     let f = pc::<F>(this, PC_SET_PREDICATION);
-    let (was_active, was_in_state) = LISTS
-        .lock()
+    let (was_active, was_in_state) = LISTS.lock()
         .unwrap()
         .as_ref()
         .and_then(|m| m.get(&(this as usize)))
@@ -4590,7 +5135,9 @@ pub unsafe extern "system" fn set_predication_buffer_x(this: *mut c_void, desc: 
     if op_raw > 1 {
         return warn(&N, "SetPredicationBufferX", format_args!("unknown predication op {op_raw}"));
     }
-    let Some((uma_buf, off)) = real::uma_window_buffer(va as usize, 8).filter(|&(b, _)| b != 0 && va.is_multiple_of(8)) else {
+    // (the GPU alone reads the predicate: in a GPU view, from its tile)
+    super::bind::want_view(super::view_want::Path::MemoryOp, va, 8);
+    let Some((uma_buf, off)) = real::uma_window_buffer_gpu(va as usize, 8).filter(|&(b, _)| b != 0 && va.is_multiple_of(8)) else {
         return warn(&N, "SetPredicationBufferX", format_args!("{va:#x} is not 8-byte aligned in unified memory"));
     };
     let Some(pb) = predication_buffer(this) else {
@@ -4681,6 +5228,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
         (s.bound_pso, s.depth_bias, s.index_buffer, s.depth_bounds, s.predication, pred_buf, pred_in_state, active_query, preclose_effects, current_trace)
     };
 
+    super::bind::flush_two_pass(this, super::bind::RunEnd::Segment);
     // End any active occlusion query before Close (PC forbids closing with an open query).
     if let Some(((h, i), qty)) = active_query {
         pc::<QueryFn>(this, PC_END_QUERY)(this, h, qty, i);
@@ -4691,6 +5239,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
         }
     }
 
+    super::gpu_times::before_close(this);
     let ext = *(this as *const usize);
     let close_hr = pc::<unsafe extern "system" fn(*mut c_void) -> i32>(this, PC_CLOSE)(this);
     real::preserve_vtable(this, ext);
@@ -4706,19 +5255,22 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     let effects = match preclose_effects {
         Some(effects) => effects,
         None => LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(this as usize))).map(take_kickoff_effects).unwrap_or(KickoffEffects {
-            waits: Vec::new(), sparse_writes: Vec::new(), texture_writes: Vec::new(), texture_transitions: Vec::new(), uses_shared_view_heap: false, write64_signals: Vec::new(), cpu_writes: Vec::new(), native_generations: Vec::new(),
+            waits: Vec::new(), sparse_writes: (Vec::new(), Vec::new()), texture_writes: Vec::new(), texture_transitions: Vec::new(), uses_shared_view_heap: false, write64_signals: Vec::new(), cpu_writes: Vec::new(), native_generations: Vec::new(),
         }),
     };
     let KickoffEffects {
         waits, sparse_writes, texture_writes, texture_transitions, uses_shared_view_heap,
         write64_signals, cpu_writes, native_generations,
     } = effects;
-    if let Some(wrapper) = super::title_list::wrapper_of(this) {
+    let kickoff_wrapper = super::title_list::wrapper_of(this);
+    if let Some(wrapper) = kickoff_wrapper {
         record_deferred(wrapper);
     }
+    super::capture::kickoff(this, queue);
 
     let q_raw = queue_pin.as_raw();
-    real::prepare_title_submission(q_raw);
+    real::prepare_title_submission(q_raw, &[this]);
+    super::gpu_profile::note_queue(q_raw);
     type ExecFn = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
     let exec: ExecFn = transmute_copy(&real::orig_fn(q_raw, PC_QUEUE_EXECUTE_COMMAND_LISTS));
 
@@ -4749,27 +5301,34 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
                     ) {
                         return (false, None);
                     }
+                    super::gpu_times::executed(q_raw, lists);
                     submitted.extend_from_slice(lists);
                     copy_scratch_submitted(q_raw, lists);
-                    (true, chunk.submit_effects(q_raw))
+                    let completion = chunk.submit_effects(q_raw);
+                    note_submitted(q_raw);
+                    (true, completion)
                 })
             });
             prior_cpu_completions = completions;
+            // (`XCL_DUMP_TARGETS`' 3D textures: what ran is in their states, the segments record anew)
+            super::lut3d::submitted(&submitted);
             for &p in &submitted {
+                super::lut3d::list_reset(p as usize);
                 if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(p as usize))) {
                     s.texture_transitions.clear();
                 }
             }
         }
     }
-    gate.stop_if_wait_failed();
     if !gate.failed() && !waits.is_empty() {
         if wait_after_cpu_write {
             for completion in prior_cpu_completions.drain(..) {
                 let _ = completion.wait();
             }
         }
-        wait_all_on(q_raw, &waits, &write64_signals);
+        if sparse_again_after_split(wait_all_on(q_raw, &waits, &write64_signals), split_sparse_after_cpu_waits_only()) {
+            mapped_after_wait(q_raw);
+        }
     }
 
     let one = [this];
@@ -4788,19 +5347,25 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
             if let Some(trace) = &current_trace {
                 mark_trace(trace, ListEvent::Executed);
             }
+            super::gpu_times::executed(q_raw, &one);
+            super::lut3d::submitted(&one);
+            super::lut3d::list_reset(this as usize);
             copy_scratch_submitted(q_raw, &one);
             super::title_textures::publish_submission_effects(queue_identity(q_raw as usize), &texture_writes, &texture_transitions);
+            if let Some(w) = kickoff_wrapper {
+                super::title_textures::forget_list_closed(w as usize);
+            }
             signal_write64_pairs(q_raw, &write64_signals);
-            if !sparse_writes.is_empty() {
+            if !sparse_writes.0.is_empty() || !sparse_writes.1.is_empty() {
                 if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&q_raw) {
-                    super::sparse::readback_after_execute(q, &sparse_writes);
+                    super::sparse::readback_after_execute(q, &sparse_writes.0, &sparse_writes.1);
                 }
             }
             super::cpu_writes::after(q_raw, cpu_writes);
+            note_submitted(q_raw);
         }
         submitted
     });
-    gate.stop_if_wait_failed();
     if !current_submitted {
         if once(&ERR, 8) {
             crate::xlog_warn!("D3D12.X: KickoffX – could not reserve submission retirement state; resetting the unsubmitted recording");
@@ -4817,7 +5382,8 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
                 (Vec::new(), None, Bindings::default())
             }
         };
-        super::bind::inherit_for_split(this, primary, alloc);
+        // (`primary` records on the PC allocator the title's allocator stands for: its Reset below)
+        super::bind::inherit_for_split(this, primary, super::alloc_pool::current(alloc));
         for seg in reclaimed {
             super::bind::reset(seg as *mut c_void, 0, 0);
             clear_segment_state(seg);
@@ -4871,7 +5437,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     }
     record_native_generation(target as usize, init_generation);
     trace_list(target as usize, ListEvent::Reset);
-    reset_recording_resources(target);
+    reset_copy_scratch(target);
     let bindings = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(target as usize))).map(|s| s.bindings.clone());
     if let Some(b) = bindings {
         restore_bindings(target, &b, ty);
@@ -4882,6 +5448,8 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
         s.native_bias = DepthBias::ZERO;
         s.using_fallback_pso = false;
         s.pso_dirty = false;
+        // (other queues may run between what went and what follows)
+        s.depth_in_step.clear();
     }
     if ty == D3D12_COMMAND_LIST_TYPE_DIRECT {
         let info = if bound_pso != 0 { device_x::base_depth_bias_info(bound_pso) } else { None };
@@ -5073,10 +5641,52 @@ pub(super) unsafe fn prepare_draw(list: *mut c_void) {
 /// A GPU address the title gave: its memory's PC address when it is the title's memory, else
 /// as it is (a PC resource's GPU address – it may lie in a window's range by number).
 fn pc_va(va: u64) -> u64 {
-    if !crate::gpu::uma::get().is_some_and(|u| u.is_title_address(va as usize)) {
-        return va;
+    match crate::gpu::uma::get() {
+        Some(u) => pc_va_in(u, va, real::uma_window_va),
+        None => va,
     }
-    real::uma_va_of(va as usize).unwrap_or(va)
+}
+
+/// `pc_va` in `u`, whose windows have the PC addresses `window_va` (`real::uma_window_va`). A
+/// GPU view of the title's memory without a PC address of its window gets none (0, read as
+/// nothing): as it is, the console address is no PC address and hangs the device.
+fn pc_va_in(u: &crate::gpu::uma::Uma, va: u64, window_va: impl Fn(usize) -> Option<u64>) -> u64 {
+    let p = va as usize;
+    let Some(k) = u.window_of(p).filter(|_| u.is_title_address(p)) else { return va };
+    match window_va(k) {
+        Some(w) => w + (p - u.window(k).0) as u64,
+        None if u.is_view_window(k) => 0,
+        None => va,
+    }
+}
+
+/// The bytes of a view of `bytes` at the title's address `va` that the PC can bind as one range:
+/// up to the end of the memory window `va` is in. The title's GPU view is one range, but its
+/// windows are separate buffers on the PC (a GPU view spans six of 4 GiB): a view across a
+/// window's end, bound as it is, runs past that window's buffer into addresses nothing maps.
+/// The GPU reads zeros past the clamped size. (Logged once.)
+fn view_bytes(va: u64, bytes: u32) -> u32 {
+    match crate::gpu::uma::get().and_then(|u| bytes_in_window(u, va, bytes)) {
+        Some(n) => {
+            static N: AtomicBool = AtomicBool::new(false);
+            if !N.swap(true, Ordering::Relaxed) {
+                crate::xlog_warn!("D3D12.X: a vertex or index buffer at {va:#x} ({bytes} bytes) runs past the end of its memory window: bound up to it ({n} bytes)");
+            }
+            n
+        }
+        None => bytes,
+    }
+}
+
+/// `view_bytes` in `u`: the clamped size when `[va, va + bytes)` starts in the title's memory
+/// of a window and runs past that window's end (None: it does not).
+fn bytes_in_window(u: &crate::gpu::uma::Uma, va: u64, bytes: u32) -> Option<u32> {
+    let p = va as usize;
+    let k = u.window_of(p)?;
+    let (base, size) = u.window(k);
+    let room = (base + size).checked_sub(p)?;
+    // (the title's memory is looked up only for a view across the end: a lock)
+    (bytes as usize > room && u.is_title_address(p)).then_some(room as u32)
 }
 
 /// `pc_va` for an index or vertex buffer of `bytes` bytes bound on `list`. A retail title also
@@ -5092,12 +5702,15 @@ fn pc_va(va: u64) -> u64 {
 /// whole buffer at every bind filled unified memory within two minutes of a retail title's
 /// menus, and missed what the title wrote after the bind.)
 unsafe fn gpu_va(list: *mut c_void, va: u64, bytes: usize, what: &str, mirror: bool) -> u64 {
+    // in a GPU view: its window's PC address, over tiles asked for here
+    super::bind::want_view(super::view_want::Path::VertexIndex, va, bytes as u64);
     let t = pc_va(va);
     if t != va || va == 0 || bytes == 0 {
         return t;
     }
-    // in a window by number: a PC resource's GPU address
-    if crate::gpu::uma::get().is_none_or(|u| u.contains(va as usize)) {
+    // in a window by number: a PC resource's GPU address (never mirrored: a view window is no
+    // memory the CPU reads)
+    if crate::gpu::uma::get().is_none_or(|u| u.contains(va as usize) || u.is_view(va as usize)) {
         return t;
     }
     // a buffer bound before has its mirror: no `readable` (a `VirtualQuery` walk of the title's
@@ -5398,8 +6011,15 @@ pub(super) unsafe fn ensure_view_heap(this: *mut c_void) -> bool {
 /// console #32 SetDescriptorHeaps (PC #28)
 pub(super) unsafe extern "system" fn set_descriptor_heaps_x(this: *mut c_void, n: u32, heaps: *const usize) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
     const PC_SET_DESCRIPTOR_HEAPS: usize = 28;
     let f = pc::<unsafe extern "system" fn(*mut c_void, u32, *const usize)>(this, PC_SET_DESCRIPTOR_HEAPS);
+    let _c = super::capture::op(this, || {
+        let given = if heaps.is_null() { &[][..] } else { std::slice::from_raw_parts(heaps, n as usize) };
+        Some(super::capture::Op::Heaps(given.iter().map(|&h| super::console_heap::base(h).map_or((h, 0, false), |(s, b)| (h, b, s))).collect()))
+    });
+    super::bind::heaps_changed(this);
+    super::bind::set_heaps(this, if heaps.is_null() { &[] } else { std::slice::from_raw_parts(heaps, n as usize) });
     if heaps.is_null() || n == 0 {
         // no heaps: nothing bound any more (`ensure_view_heap` binds the shared heaps again
         // before a translated draw or dispatch reads memory windows or samplers from them)
@@ -5440,6 +6060,7 @@ const PC_IA_SET_VERTEX_BUFFERS: usize = 44;
 /// command list #48 IASetVertexBuffers(start slot, count, views) (PC #44): the addresses are
 /// the title's (its memory: the GPU address of that memory for the PC)
 pub(super) unsafe extern "system" fn ia_set_vertex_buffers_x(this: *mut c_void, start: u32, n: u32, views: *const D3D12_VERTEX_BUFFER_VIEW) {
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
     let f = pc::<unsafe extern "system" fn(*mut c_void, u32, u32, *const D3D12_VERTEX_BUFFER_VIEW)>(this, PC_IA_SET_VERTEX_BUFFERS);
     if views.is_null() || n == 0 {
         return f(this, start, n, views);
@@ -5448,6 +6069,7 @@ pub(super) unsafe extern "system" fn ia_set_vertex_buffers_x(this: *mut c_void, 
         .map(|k| {
             let mut v = views.add(k).read_unaligned();
             let title = v.BufferLocation;
+            v.SizeInBytes = view_bytes(title, v.SizeInBytes);
             v.BufferLocation = gpu_va(this, v.BufferLocation, v.SizeInBytes as usize, "vertex buffer", true);
             if super::present::trace_frame() {
                 static N: AtomicU64 = AtomicU64::new(0);
@@ -5485,6 +6107,7 @@ pub(super) unsafe extern "system" fn ia_set_vertex_buffers_x(this: *mut c_void, 
 
 /// command list #47 IASetIndexBuffer(view) (PC #43): the address is the title's
 pub(super) unsafe extern "system" fn ia_set_index_buffer_x(this: *mut c_void, view: *const D3D12_INDEX_BUFFER_VIEW) {
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
     let mut g = LISTS.lock().unwrap();
     let s = g.get_or_insert_with(HashMap::new).entry(this as usize).or_default();
     if view.is_null() {
@@ -5495,6 +6118,7 @@ pub(super) unsafe extern "system" fn ia_set_index_buffer_x(this: *mut c_void, vi
     let mut v = view.read_unaligned();
     s.bindings.index_title = Some((v.BufferLocation, v.SizeInBytes, v.Format.0));
     drop(g);
+    v.SizeInBytes = view_bytes(v.BufferLocation, v.SizeInBytes);
     v.BufferLocation = gpu_va(this, v.BufferLocation, v.SizeInBytes as usize, "index buffer", true);
     if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(this as usize))) {
         s.index_buffer = Some(v);
@@ -5505,6 +6129,8 @@ pub(super) unsafe extern "system" fn ia_set_index_buffer_x(this: *mut c_void, vi
 /// command list #81 DrawIndexedX(index address, index format, index count, flags): one
 /// instance of `count` indices read from that address; the bound index buffer stays
 pub(super) unsafe extern "system" fn draw_indexed_x(this: *mut c_void, va: u64, format: DXGI_FORMAT, count: u32, _flags: u32) {
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::DrawRecord);
+    let _c = super::bind::capture_work(this, || super::capture::WorkKind::DrawIndexedX { va, format: format.0, indices: count }, true);
     static N: AtomicU64 = AtomicU64::new(0);
     let stride = match format {
         DXGI_FORMAT_R16_UINT => 2,
@@ -5519,7 +6145,9 @@ pub(super) unsafe extern "system" fn draw_indexed_x(this: *mut c_void, va: u64, 
     };
     let bound = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(this as usize)).and_then(|s| s.index_buffer));
     sync_title_buffers(this, None, 0, 0, 2);
-    let view = D3D12_INDEX_BUFFER_VIEW { BufferLocation: gpu_va(this, va, count.saturating_mul(stride) as usize, "DrawIndexedX indices", false), SizeInBytes: count.saturating_mul(stride), Format: format };
+    // (indices past the clamped size read as 0)
+    let bytes = view_bytes(va, count.saturating_mul(stride));
+    let view = D3D12_INDEX_BUFFER_VIEW { BufferLocation: gpu_va(this, va, bytes as usize, "DrawIndexedX indices", false), SizeInBytes: bytes, Format: format };
     set_index_buffer(this, Some(&view));
     super::bind::emit_prepared_indexed_draw(&list, count, 1, 0, 0, 0);
     set_index_buffer(this, bound.as_ref());
@@ -5553,7 +6181,11 @@ pub unsafe extern "system" fn reset_x(this: *mut c_void, alloc: usize, pso: usiz
     if let Some(w) = super::title_list::wrapper_of(this) {
         return super::title_list::reset(w, alloc, pso);
     }
-    reset_pc(this, alloc, pso)
+    let hr = reset_pc(this, alloc, pso);
+    if hr >= 0 {
+        super::capture::list_begin(this as usize, pso);
+    }
+    hr
 }
 
 /// Reset of the PC list `this` (allocator, initial pipeline): updates allocator/pipeline and
@@ -5562,6 +6194,11 @@ pub unsafe extern "system" fn reset_x(this: *mut c_void, alloc: usize, pso: usiz
 /// # Safety
 /// `this` must be a valid adopted `ID3D12GraphicsCommandList` pointer.
 pub(super) unsafe fn reset_pc(this: *mut c_void, alloc: usize, pso: usize) -> i32 {
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListLifecycle);
+    reset_pc_inner(this, alloc, pso)
+}
+
+unsafe fn reset_pc_inner(this: *mut c_void, alloc: usize, pso: usize) -> i32 {
     // A failed native Reset leaves the old recording alive. Do not discard its tracked state or
     // transfer its allocations until the driver accepts the new recording.
     let ext = *(this as *const usize);
@@ -5569,7 +6206,9 @@ pub(super) unsafe fn reset_pc(this: *mut c_void, alloc: usize, pso: usize) -> i3
     let resolved = prepared.raw();
     // (the PC allocator the title's allocator stands for now: `alloc_pool`)
     let ty = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(this as usize))).and_then(|s| s.list_type).map_or(-1, |t| t.0);
+    let mut on = alloc;
     let hr = super::alloc_pool::reset_list(this as usize, alloc, ty, |pc_alloc| {
+        on = pc_alloc;
         pc::<unsafe extern "system" fn(*mut c_void, usize, usize) -> i32>(this, PC_RESET)(this, pc_alloc, resolved)
     });
     real::preserve_vtable(this, ext);
@@ -5578,7 +6217,7 @@ pub(super) unsafe fn reset_pc(this: *mut c_void, alloc: usize, pso: usize) -> i3
     }
     trace_list(this as usize, ListEvent::Reset);
 
-    reset_recording_resources(this);
+    reset_copy_scratch(this);
     reset_own_alloc(this);
     let (is_bundle, old_generations) = {
         let mut g = LISTS.lock().unwrap();
@@ -5606,10 +6245,13 @@ pub(super) unsafe fn reset_pc(this: *mut c_void, alloc: usize, pso: usize) -> i3
         s.predication = None;
         s.pred_in_state = false;
         s.bindings = Bindings::default();
+        s.depth_in_step.clear();
         (s.list_type == Some(D3D12_COMMAND_LIST_TYPE_BUNDLE), old_generations)
     };
     drop(old_generations);
-    prepared.commit(this, alloc);
+    // (what the new recording puts in unified memory belongs to the PC allocator it is on)
+    prepared.commit(this, on);
+    super::lut3d::list_reset(this as usize);
     super::dred::reset(this);
     if pso != 0 && resolved != 0 {
         super::dred::mark_pipeline(this, pso, resolved);
@@ -5634,10 +6276,12 @@ const PC_STATES: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100
 /// transition left with nothing to do goes, aliasing barriers name placed textures
 pub(super) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u32, barriers: *const [u32; 8]) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBarrier);
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
     static N: AtomicU64 = AtomicU64::new(0);
     if barriers.is_null() || n == 0 {
         return;
     }
+    let capture = super::capture::op(this, || Some(super::capture::barrier(&(0..n as usize).map(|k| barriers.add(k).read_unaligned()).collect::<Vec<_>>())));
     let mut out: Vec<[u32; 8]> = Vec::with_capacity(n as usize + 1);
     // a UAV barrier for all resources is in `out` / a transition from or to UNORDERED_ACCESS
     let (mut any_uav, mut uav_transition) = (false, false);
@@ -5653,11 +6297,20 @@ pub(super) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u3
                 }
             }
         }
-        if ty > 2 || flags > 3 {
+        if ty > 2 {
             if N.fetch_add(1, Ordering::Relaxed) < 16 {
                 crate::xlog_warn!("D3D12.X: ResourceBarrier: console barrier type {ty} flags {flags:#x} dropped ({:x?})", b);
             }
             continue;
+        }
+        // Console cache hints must not discard the transition or memory ordering itself.
+        // Keep the PC split-barrier bits and let the PC perform its normal synchronization.
+        const PC_FLAGS: u32 = (D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY.0 | D3D12_RESOURCE_BARRIER_FLAG_END_ONLY.0) as u32;
+        if flags & !PC_FLAGS != 0 {
+            if N.fetch_add(1, Ordering::Relaxed) < 16 {
+                crate::xlog_warn!("D3D12.X: ResourceBarrier: console flag bits {:#x} dropped", flags & !PC_FLAGS);
+            }
+            b[1] &= PC_FLAGS;
         }
         if ty == 1 {
             // Keep the identity of textures that really share placed GPU memory.
@@ -5698,7 +6351,6 @@ pub(super) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u3
             if b[5] == b[6] {
                 continue;
             }
-            super::depth_probe::legacy("direct", this, &b);
             // UAV writes before (or after) the transition: the same holds for the window buffers
             uav_transition |= (b[5] | b[6]) & UNORDERED_ACCESS != 0;
         }
@@ -5707,14 +6359,71 @@ pub(super) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u3
     if uav_transition && !any_uav {
         out.push([2, 0, 0, 0, 0, 0, 0, 0]);
     }
+    // depth buffers whose depth plane can have a twin: in PARK where the title has them in
+    // UNORDERED_ACCESS, the twin copied around the transitions (`depth_uav`)
+    let plane_copies = super::depth_uav::any_kept().then(|| {
+        let direct = list_type(this) == D3D12_COMMAND_LIST_TYPE_DIRECT;
+        let mut in_step = std::mem::take(&mut LISTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(this as usize).or_default().depth_in_step);
+        let plan = super::depth_uav::plan_barriers(&mut out, direct, &mut in_step);
+        if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(this as usize))) {
+            s.depth_in_step = in_step;
+        }
+        plan
+    });
     // the states uploads into textures kept in step start from once this list has run
-    if super::title_textures::any() {
+    if super::title_textures::any() || super::lut3d::on() {
         let t: Vec<(usize, u32, D3D12_RESOURCE_STATES)> =
             out.iter().filter(|b| b[0] == 0).map(|b| ((b[2] as u64 | (b[3] as u64) << 32) as usize, b[4], D3D12_RESOURCE_STATES(b[6] as i32))).collect();
         note_texture_transitions(this as usize, &t);
+        super::lut3d::note_transitions(this as usize, &t);
+    }
+    // (a superseded target the title moves is used again: `placements`)
+    for b in out.iter().filter(|b| b[0] == 0) {
+        super::placements::note_use((b[2] as u64 | (b[3] as u64) << 32) as usize);
+    }
+    capture.amend(|op| {
+        if let super::capture::Op::Barrier { sent, plane_copies: copies, .. } = op {
+            sent.clone_from(&out);
+            *copies = plane_copies.as_ref().map_or(0, |p| p.to_plane.len() + p.to_twin.len());
+        }
+    });
+    if let Some(p) = &plane_copies {
+        plane_copies_on(this, &p.to_plane, false);
     }
     if !out.is_empty() {
         pc::<unsafe extern "system" fn(*mut c_void, u32, *const [u32; 8])>(this, PC_RESOURCE_BARRIER)(this, out.len() as u32, out.as_ptr());
+    }
+    if let Some(p) = &plane_copies {
+        plane_copies_on(this, &p.to_twin, true);
+    }
+}
+
+/// The copies between depth planes and their twins around a title's barriers
+/// (`depth_uav::plan_barriers`) on `list`: into the twins (`to_twin`, after the barriers: the
+/// buffer rests in `depth_uav::PARK`, COPY_SOURCE) or into the planes (before them: the buffer
+/// goes PARK → COPY_DEST, where the title's transition out of UNORDERED_ACCESS takes it on). The
+/// twin rests in UNORDERED_ACCESS. Whole subresources, of one format family on both sides (a
+/// D3D12 copy of a depth plane takes the whole of it).
+unsafe fn plane_copies_on(list: *mut c_void, copies: &[super::depth_uav::PlaneCopy], to_twin: bool) {
+    let barriers = |b: &[[u32; 8]]| pc::<unsafe extern "system" fn(*mut c_void, u32, *const [u32; 8])>(list, PC_RESOURCE_BARRIER)(list, b.len() as u32, b.as_ptr());
+    let tr = |res: usize, sub: u32, before: u32, after: u32| [0, 0, res as u32, (res as u64 >> 32) as u32, sub, before, after, 0];
+    let all = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    let at = |res: usize, k: u32| D3D12_TEXTURE_COPY_LOCATION { pResource: transmute_copy(&res), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: k } };
+    let copy = pc::<unsafe extern "system" fn(*mut c_void, *const D3D12_TEXTURE_COPY_LOCATION, u32, u32, u32, *const D3D12_TEXTURE_COPY_LOCATION, *const D3D12_BOX)>(list, PC_COPY_TEXTURE_REGION);
+    let (copy_src, copy_dst) = (D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
+    for c in copies {
+        let twin = c.twin.as_raw() as usize;
+        let twin_in = if to_twin { copy_dst } else { copy_src };
+        if to_twin {
+            barriers(&[tr(twin, all, UNORDERED_ACCESS, twin_in)]);
+        } else {
+            barriers(&[tr(twin, all, UNORDERED_ACCESS, twin_in), tr(c.depth, c.sub, super::depth_uav::PARK, copy_dst)]);
+        }
+        for &k in &c.subs {
+            let (dst, src) = if to_twin { (at(twin, k), at(c.depth, k)) } else { (at(c.depth, k), at(twin, k)) };
+            copy(list, &dst, 0, 0, 0, &src, std::ptr::null());
+        }
+        barriers(&[tr(twin, all, twin_in, UNORDERED_ACCESS)]);
     }
 }
 
@@ -5733,9 +6442,18 @@ unsafe fn is_buffer(res: usize) -> bool {
 /// DMA list #9 Close: as on the PC; a failure is logged (the title stops on it)
 pub(super) unsafe extern "system" fn dma_close_x(this: *mut c_void) -> i32 {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailListLifecycle);
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListLifecycle);
     let ext = *(this as *const usize);
     let hr = pc::<unsafe extern "system" fn(*mut c_void) -> i32>(this, 9)(this);
     real::preserve_vtable(this, ext);
+    if hr >= 0
+        && !super::title_textures::is_own_work()
+        && !super::present::presenting()
+        && super::title_list::wrapper_of(this).is_none()
+        && !super::console_list::is_backing(this)
+    {
+        super::title_textures::note_list_closed(this as usize);
+    }
     if hr < 0 {
         let ty = pc::<unsafe extern "system" fn(*mut c_void) -> i32>(this, PC_GET_TYPE)(this);
         crate::xlog_warn!("D3D12.X: DMA list Close → {:#x} (PC list type {ty})", hr as u32);
@@ -5772,6 +6490,11 @@ fn note_gpu_write(what: &str, va: usize, n: u64) {
 
 pub(super) unsafe extern "system" fn copy_buffer_region_x(this: *mut c_void, dst: usize, dst_off: u64, src: usize, src_off: u64, n: u64) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailCopy);
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _c = super::capture::op(this, || {
+        use super::capture as c;
+        Some(c::Op::Copy { kind: "buffer_region", dst: c::buffer(dst, dst_off), src: c::buffer(src, src_off), at: [0; 3], bx: None, bytes: Some(n), refused: false })
+    });
     copy_buffer_region_inner(this, dst, dst_off, src, src_off, n)
 }
 
@@ -5781,6 +6504,7 @@ unsafe fn copy_buffer_region_inner(this: *mut c_void, dst: usize, dst_off: u64, 
             note_gpu_write("CopyBufferRegion", a + dst_off as usize, n);
         }
     }
+    note_copy_into(this as usize, dst, dst_off, n);
     pc::<unsafe extern "system" fn(*mut c_void, usize, u64, usize, u64, u64)>(this, PC_COPY_BUFFER_REGION)(this, dst, dst_off + real::buffer_delta(dst), src, src_off + real::buffer_delta(src), n)
 }
 
@@ -5811,6 +6535,12 @@ unsafe fn trace_watched_copy(what: &str, dst: usize, src: usize) {
 /// CopyTextureRegion(dst, x, y, z, src, box) (PC #16; DMA list #12)
 pub(super) unsafe extern "system" fn copy_texture_region_x(this: *mut c_void, dst: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, src: *const D3D12_TEXTURE_COPY_LOCATION, bx: *const D3D12_BOX) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailCopy);
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _c = super::capture::op(this, || {
+        use super::capture as c;
+        let b = bx.as_ref().map(|b| [b.left, b.top, b.front, b.right, b.bottom, b.back]);
+        Some(c::Op::Copy { kind: "texture_region", dst: c::location(dst), src: c::location(src), at: [x, y, z], bx: b, bytes: None, refused: dst.is_null() || src.is_null() })
+    });
     if let Some(d) = dst.as_ref() {
         let r: usize = transmute_copy(&d.pResource);
         super::present::note_use(r, super::present::USE_COPY);
@@ -5820,6 +6550,23 @@ pub(super) unsafe extern "system" fn copy_texture_region_x(this: *mut c_void, ds
             D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
         };
         note_texture_write(this as usize, r, sub);
+        super::placements::note_use(r);
+        if let Some(s) = src.as_ref() {
+            super::placements::note_use(transmute_copy(&s.pResource));
+        }
+        super::lut3d::wrote(r, true, || {
+            let from = src.as_ref().map_or("nothing".to_string(), |sl| {
+                let sr: usize = transmute_copy(&sl.pResource);
+                if sl.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT {
+                    let f = sl.Anonymous.PlacedFootprint;
+                    format!("buffer {sr:#x} (title address {:?}) at {:#x}, footprint format {} {}x{}x{} row pitch {}", real::title_address(sr).map(|a| format!("{a:#x}")), f.Offset, f.Footprint.Format.0, f.Footprint.Width, f.Footprint.Height, f.Footprint.Depth, f.Footprint.RowPitch)
+                } else {
+                    format!("subresource {} of {sr:#x}", sl.Anonymous.SubresourceIndex)
+                }
+            });
+            let b = bx.as_ref().map(|b| (b.left, b.top, b.front, b.right, b.bottom, b.back));
+            format!("CopyTextureRegion into subresource {} at ({x}, {y}, {z}) from {from}, box {b:?}", d.Anonymous.SubresourceIndex)
+        });
         if super::present::trace_frame() {
             if let Some(va) = super::title_textures::address(r) {
                 static N: AtomicU64 = AtomicU64::new(0);
@@ -5886,6 +6633,12 @@ pub(super) unsafe extern "system" fn copy_texture_region_x(this: *mut c_void, ds
             }
         }
     }
+    if let Some(l) = dst.as_ref().filter(|l| l.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
+        // (the rows of the footprint: at most what the copy writes)
+        let f = &l.Anonymous.PlacedFootprint;
+        let n = f.Footprint.RowPitch as u64 * f.Footprint.Height.max(1) as u64 * f.Footprint.Depth.max(1) as u64;
+        note_copy_into(this as usize, transmute_copy::<_, usize>(&l.pResource), f.Offset, n);
+    }
     let (Some(d), Some(s)) = (pc_location(dst), pc_location(src)) else { return };
     pc::<unsafe extern "system" fn(*mut c_void, *const D3D12_TEXTURE_COPY_LOCATION, u32, u32, u32, *const D3D12_TEXTURE_COPY_LOCATION, *const D3D12_BOX)>(this, PC_COPY_TEXTURE_REGION)(this, &d, x, y, z, &s, bx);
     std::mem::forget((d, s)); // borrowed resource pointers
@@ -5901,6 +6654,8 @@ const PC_CLEAR_DEPTH_STENCIL_VIEW: usize = 47;
 
 /// command list #51 ClearDepthStencilView(dsv, flags, depth, stencil, rects, rect list) (PC #47)
 pub(super) unsafe extern "system" fn clear_depth_stencil_x(this: *mut c_void, dsv: usize, flags: u32, depth: f32, stencil: u8, n: u32, rects: *const windows::Win32::Foundation::RECT) {
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _c = super::capture::op(this, || Some(super::capture::clear("dsv", dsv as u64, None, [depth.to_bits(), stencil as u32, 0, 0], flags, n)));
     if super::present::trace_frame() {
         static N: AtomicU64 = AtomicU64::new(0);
         static W: AtomicU64 = AtomicU64::new(0);
@@ -5934,51 +6689,51 @@ enum UavClearHandles {
 fn uav_clear_handles(gpu: Option<super::console_heap::Slot>, cpu: Option<super::console_heap::Slot>) -> UavClearHandles {
     match (gpu, cpu) {
         (None, None) => UavClearHandles::Pc,
-        (Some(g), Some(c)) if console_uav_clear_allowed(&g, &c) => UavClearHandles::Console { gpu: g.pc_gpu_uav, cpu: c.pc_uav },
+        (Some(g), Some(c)) if !g.sampler && !c.sampler && g.pc_gpu_uav != 0 => UavClearHandles::Console { gpu: g.pc_gpu_uav, cpu: c.pc_uav },
         _ => UavClearHandles::Unusable,
     }
 }
 
-pub(super) fn console_uav_clear_allowed(gpu: &super::console_heap::Slot, cpu: &super::console_heap::Slot) -> bool {
-    !gpu.sampler && !cpu.sampler && gpu.pc_gpu_uav != 0
-        && !super::console_heap::buffer_uav_blocked(gpu)
-        && !super::console_heap::buffer_uav_blocked(cpu)
-}
-
-pub(super) fn note_placed_buffer_uav_clear(res: usize, allowed: bool) {
-    let delta = real::buffer_delta(res);
-    if delta != 0 {
-        static SENT: AtomicU64 = AtomicU64::new(0);
-        static BLOCKED: AtomicU64 = AtomicU64::new(0);
-        let count = (if allowed { &SENT } else { &BLOCKED }).fetch_add(1, Ordering::Relaxed) + 1;
-        if count <= 8 || count.is_power_of_two() {
-            crate::xlog_info!(
-                "D3D12.X: {} placed buffer UAV clear #{count} (resource={res:#x}, delta={delta:#x})",
-                if allowed { "recorded" } else { "skipped" }
-            );
-        }
+/// The resource a ClearUnorderedAccessView* of `res` through the GPU slot `gpu` goes to the PC
+/// with: `res`, or the twin of a depth buffer the slot's view names (`depth_uav`). None: not
+/// done (what the view names is not known). Also for the clears of console-recorded lists.
+pub(super) fn uav_clear_resource(res: usize, gpu: Option<super::console_heap::Slot>) -> Option<usize> {
+    if !super::depth_uav::any() {
+        return Some(res);
+    }
+    let named = gpu.filter(|s| s.shared_srv != 0).map(|s| super::console_heap::names_of(&s).1);
+    match super::depth_uav::clear_target(res, named) {
+        super::depth_uav::Clear::AsIs => Some(res),
+        super::depth_uav::Clear::Twin(t) => Some(t),
+        super::depth_uav::Clear::NotDone => None,
     }
 }
 
 /// command list #53 / #54 ClearUnorderedAccessViewUint / Float(GPU handle, CPU handle,
 /// resource, values[4], rects, rect list) (PC #49 / #50): console handles are addresses of
-/// console heap slots (heap #9 / #10), not PC descriptors
+/// console heap slots (heap #9 / #10), not PC descriptors. A depth buffer whose UAV views are
+/// views of its twin (`depth_uav`) is cleared through the twin the GPU slot's view names.
 unsafe fn clear_uav(this: *mut c_void, slot: usize, gpu: u64, cpu: u64, res: usize, values: *const c_void, n: u32, rects: *const windows::Win32::Foundation::RECT) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailCopy);
-    let handles = uav_clear_handles(super::console_heap::slot(gpu), super::console_heap::slot(cpu));
-    super::depth_probe::clear("direct", this, res, n, handles != UavClearHandles::Unusable);
-    note_placed_buffer_uav_clear(res, handles != UavClearHandles::Unusable);
-    let (gpu, cpu) = match handles {
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let capture = super::capture::op(this, || {
+        let v = values.cast::<[u32; 4]>().as_ref().copied().unwrap_or_default();
+        Some(super::capture::clear(if slot == PC_CLEAR_UAV_UINT { "uav_uint" } else { "uav_float" }, gpu, Some(res), v, 0, n))
+    });
+    let refused = || capture.amend(|op| if let super::capture::Op::Clear { refused, .. } = op { *refused = true });
+    let gpu_slot = super::console_heap::slot(gpu);
+    let (gpu, cpu) = match uav_clear_handles(gpu_slot, super::console_heap::slot(cpu)) {
         UavClearHandles::Console { gpu, cpu } => (gpu, cpu),
         UavClearHandles::Pc => (gpu, cpu),
         UavClearHandles::Unusable => {
             static N: AtomicU64 = AtomicU64::new(0);
             if once(&N, 1) {
-                crate::xlog_warn!("D3D12.X: skipped ClearUnorderedAccessView with unusable GPU handle {gpu:#x} or CPU handle {cpu:#x}");
+                crate::xlog_warn!("D3D12.X: ClearUnorderedAccessView with GPU handle {gpu:#x} / CPU handle {cpu:#x}: not both a console slot with a shader-visible UAV – not done");
             }
-            return;
+            return refused();
         }
     };
+    let Some(res) = uav_clear_resource(res, gpu_slot) else { return refused() };
     pc::<unsafe extern "system" fn(*mut c_void, u64, u64, usize, *const c_void, u32, *const windows::Win32::Foundation::RECT)>(this, slot)(this, gpu, cpu, res, values, n, rects)
 }
 
@@ -6021,7 +6776,13 @@ unsafe fn trace_resolve(what: &str, dst: usize, src: usize, format: i32, extra: 
 /// command list #19 ResolveSubresource(dst, dst sub, src, src sub, format) (PC #19)
 pub(super) unsafe extern "system" fn resolve_subresource_x(this: *mut c_void, dst: usize, dst_sub: u32, src: usize, src_sub: u32, format: i32) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailCopy);
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _c = super::capture::op(this, || {
+        use super::capture as c;
+        Some(c::Op::Resolve { dst: c::describe(dst), dst_sub, src: c::describe(src), src_sub, format, region: None })
+    });
     super::present::note_use(dst, super::present::USE_COPY);
+    note_texture_write(this as usize, dst, dst_sub);
     trace_resolve("ResolveSubresource", dst, src, format, "");
     pc::<unsafe extern "system" fn(*mut c_void, usize, u32, usize, u32, i32)>(this, PC_RESOLVE_SUBRESOURCE)(this, dst, dst_sub, src, src_sub, format)
 }
@@ -6031,7 +6792,14 @@ pub(super) unsafe extern "system" fn resolve_subresource_x(this: *mut c_void, ds
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe extern "system" fn resolve_subresource_region_x(this: *mut c_void, dst: usize, dst_sub: u32, x: u32, y: u32, src: usize, src_sub: u32, rect: *const windows::Win32::Foundation::RECT, format: i32, mode: i32) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailCopy);
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _c = super::capture::op(this, || {
+        use super::capture as c;
+        let r = rect.as_ref().map(|r| [r.left, r.top, r.right, r.bottom]);
+        Some(c::Op::Resolve { dst: c::describe(dst), dst_sub, src: c::describe(src), src_sub, format, region: Some((x, y, r, mode)) })
+    });
     super::present::note_use(dst, super::present::USE_COPY);
+    note_texture_write(this as usize, dst, dst_sub);
     if super::present::trace_frame() {
         trace_resolve("ResolveSubresourceRegion", dst, src, format, &format!(" mode {mode} at ({x}, {y}) rect {:?}", rect.as_ref().map(|r| (r.left, r.top, r.right, r.bottom))));
     }
@@ -6042,13 +6810,22 @@ pub(super) unsafe extern "system" fn resolve_subresource_region_x(this: *mut c_v
 /// are copied as their own bytes (the PC resources also hold what lies before them)
 pub(super) unsafe extern "system" fn copy_resource_x(this: *mut c_void, dst: usize, src: usize) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailCopy);
+    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _c = super::capture::op(this, || {
+        use super::capture as c;
+        Some(c::Op::Copy { kind: "resource", dst: c::buffer(dst, 0), src: c::buffer(src, 0), at: [0; 3], bx: None, bytes: None, refused: false })
+    });
     super::present::note_use(dst, super::present::USE_COPY);
     note_texture_write(this as usize, dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
+    super::placements::note_use(dst);
+    super::placements::note_use(src);
+    super::lut3d::wrote(dst, true, || format!("CopyResource from {src:#x}"));
     if super::present::trace_frame() {
         trace_watched_copy("CopyResource", dst, src);
     }
     let (dd, sd) = (real::buffer_delta(dst), real::buffer_delta(src));
     if dd == 0 && sd == 0 {
+        note_copy_into(this as usize, dst, 0, u64::MAX);
         return pc::<unsafe extern "system" fn(*mut c_void, usize, usize)>(this, PC_COPY_RESOURCE)(this, dst, src);
     }
     let n = real::console_buffer(dst).or(real::console_buffer(src)).map_or(0, |b| b.1 as u64);
@@ -6059,8 +6836,7 @@ pub(super) unsafe extern "system" fn copy_resource_x(this: *mut c_void, dst: usi
 pub(super) unsafe extern "system" fn begin_query_x(this: *mut c_void, heap: usize, ty: D3D12_QUERY_TYPE, index: u32) {
     static N: AtomicU64 = AtomicU64::new(0);
     if is_occlusion(ty) {
-        let outer = LISTS
-            .lock()
+        let outer = LISTS.lock()
             .unwrap()
             .get_or_insert_with(HashMap::new)
             .entry(this as usize)
@@ -6083,8 +6859,7 @@ pub(super) unsafe extern "system" fn begin_query_x(this: *mut c_void, heap: usiz
 /// command list #29 EndQuery(heap, type, index) (PC #53)
 pub(super) unsafe extern "system" fn end_query_x(this: *mut c_void, heap: usize, ty: D3D12_QUERY_TYPE, index: u32) {
     if is_occlusion(ty) {
-        let (forward, force_visible) = LISTS
-            .lock()
+        let (forward, force_visible) = LISTS.lock()
             .unwrap()
             .get_or_insert_with(HashMap::new)
             .entry(this as usize)
@@ -6107,6 +6882,8 @@ pub(super) unsafe extern "system" fn end_query_x(this: *mut c_void, heap: usize,
 /// over the resolved data (after it, in COPY_DEST as ResolveQueryData wants the destination).
 /// Buffers placed below their console address add `buffer_delta(dest)` to the destination offset.
 pub(super) unsafe extern "system" fn resolve_query_data_x(this: *mut c_void, heap: usize, ty: D3D12_QUERY_TYPE, first: u32, count: u32, dest: usize, offset: u64) {
+    // (8 bytes a query; pipeline statistics, the largest, are 11 values)
+    note_copy_into(this as usize, dest, offset, count as u64 * if ty == D3D12_QUERY_TYPE_PIPELINE_STATISTICS { 88 } else { 8 });
     let pc_offset = offset.saturating_add(real::buffer_delta(dest));
     type F = unsafe extern "system" fn(*mut c_void, usize, D3D12_QUERY_TYPE, u32, u32, usize, u64);
     pc::<F>(this, PC_RESOLVE_QUERY_DATA)(this, heap, ty, first, count, dest, pc_offset);
@@ -6352,6 +7129,36 @@ mod tests {
         assert_eq!(mirror_in(&cache.1, 550, 1), None, "ranges are half-open");
     }
 
+    /// A wait that times out with no proven producer stops the title unless
+    /// `XCL_WAIT_TIMEOUT_CONTINUE` is exactly 1.
+    #[test]
+    fn an_unresolved_wait_stops_the_title_unless_told_to_continue() {
+        assert!(!wait_timeout_continues_from(None), "default: the title stops");
+        assert!(!wait_timeout_continues_from(Some("0")));
+        assert!(!wait_timeout_continues_from(Some("yes")));
+        assert!(wait_timeout_continues_from(Some("1")));
+        assert!(wait_timeout_continues_from(Some(" 1 ")));
+    }
+
+    /// `XCL_WAIT_TIMEOUT_CONTINUE=1`: a GPU wait the watchdog releases counts as signalled on the
+    /// CPU at its value; GPU signals at or below it no longer stand, later ones do.
+    #[test]
+    fn a_wait_released_on_the_cpu_marks_its_cell_signalled_there() {
+        let mut cell = SyncCell {
+            cpu_signaled_max: 3,
+            submitted_signals: vec![
+                SubmittedSignal { val: 5, queue: 0xA, seq: 1 },
+                SubmittedSignal { val: 9, queue: 0xA, seq: 2 },
+            ],
+            ..Default::default()
+        };
+        assert!(release_expired_on_cpu(&mut cell, 7).is_none(), "no fence: nothing to signal");
+        assert_eq!(cell.cpu_signaled_max, 7);
+        assert_eq!(cell.submitted_signals.iter().map(|s| s.val).collect::<Vec<_>>(), vec![9]);
+        release_expired_on_cpu(&mut cell, 2);
+        assert_eq!(cell.cpu_signaled_max, 7, "a lower release does not take it back");
+    }
+
     /// A recorded `Wait64` cell whose page the title decommitted, or made inaccessible, is listed
     /// as unreadable by the sync-state dump, which does not fault on it.
     #[test]
@@ -6474,6 +7281,174 @@ mod tests {
         }
         on_release(list);
     }
+
+    // Exercise the console entry point through a fake PC list, without a device or title data.
+    fn captured_resource_barriers(input: &[[u32; 8]]) -> Vec<[u32; 8]> {
+        #[repr(C)]
+        struct FakeList {
+            vt: *const usize,
+            sent: Mutex<Vec<[u32; 8]>>,
+        }
+        unsafe extern "system" fn get_type(_: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+            D3D12_COMMAND_LIST_TYPE_DIRECT
+        }
+        unsafe extern "system" fn barrier(this: *mut c_void, n: u32, b: *const [u32; 8]) {
+            let list = &*(this as *const FakeList);
+            list.sent.lock().unwrap().extend_from_slice(std::slice::from_raw_parts(b, n as usize));
+        }
+        let mut orig_vt = [0usize; 64];
+        orig_vt[PC_GET_TYPE] = get_type as usize;
+        orig_vt[PC_RESOURCE_BARRIER] = barrier as usize;
+        let mut ext_vt = [0usize; 65];
+        ext_vt[0] = orig_vt.as_ptr() as usize;
+        ext_vt[1..].copy_from_slice(&orig_vt);
+        // The CPU fixtures use a stable word value as their resource identity. Give it a
+        // real object-shaped backing while the hook runs, including an active capture's GetDesc.
+        unsafe extern "system" fn get_desc(_: *mut c_void, out: *mut D3D12_RESOURCE_DESC) -> *mut D3D12_RESOURCE_DESC {
+            out.write(D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 64, Height: 1, DepthOrArraySize: 1,
+                MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            });
+            out
+        }
+        let mut resource_vt = [0usize; 16];
+        resource_vt[10] = get_desc as usize;
+        let resource = resource_vt.as_ptr();
+        let resource_words = [(&resource as *const _ as usize) as u32, ((&resource as *const _ as usize) as u64 >> 32) as u32];
+        let replace_resource = |barriers: &mut [[u32; 8]], from: [u32; 2], to: [u32; 2]| {
+            for b in barriers {
+                let end = match b[0] { 0 | 2 => 4, 1 => 6, _ => 2 };
+                for words in b[2..end].chunks_exact_mut(2) {
+                    if words == from { words.copy_from_slice(&to); }
+                }
+            }
+        };
+        let mut input = input.to_vec();
+        replace_resource(&mut input, [0x1234, 0], resource_words);
+        let mut list = FakeList { vt: unsafe { ext_vt.as_ptr().add(1) }, sent: Mutex::new(Vec::new()) };
+        unsafe { resource_barrier_x(&mut list as *mut FakeList as *mut c_void, input.len() as u32, input.as_ptr()) };
+        let mut sent = list.sent.into_inner().unwrap();
+        replace_resource(&mut sent, resource_words, [0x1234, 0]);
+        sent
+    }
+
+    #[test]
+    fn resource_barrier_console_flags_keep_transition_and_split_bits() {
+        for extra in [0, 4, 0x0001_0000, 0x8000_0000, 0x8000_0004] {
+            for split in [0, 1, 2] {
+                // COPY_DEST -> COPY_SOURCE does not need a resource description lookup.
+                let input = [0, extra | split, 0x1234, 0, 7, 0x400, 0x800, 0];
+                let mut expected = input;
+                expected[1] = split;
+                assert_eq!(captured_resource_barriers(&[input]), vec![expected], "extra={extra:#x}, split={split}");
+            }
+        }
+    }
+
+    #[test]
+    fn resource_barrier_console_flags_keep_uav_ordering_and_aliasing() {
+        let transition = [0, 4, 0x1234, 0, u32::MAX, 8, 0x400, 0];
+        let mut expected = transition;
+        expected[1] = 0;
+        let uav = [2, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(captured_resource_barriers(&[transition]), vec![expected, uav]);
+        // Explicit UAV barriers still cover all aliases, and duplicate UAV barriers collapse.
+        assert_eq!(captured_resource_barriers(&[[2, 4, 0x1234, 0, 0, 0, 0, 0], uav]), vec![uav]);
+        assert_eq!(captured_resource_barriers(&[[1, 4, 0, 0, 0, 0, 0, 0]]), vec![[1, 0, 0, 0, 0, 0, 0, 0]]);
+    }
+
+    #[test]
+    fn resource_barrier_console_flags_leave_existing_filters_in_place() {
+        assert!(captured_resource_barriers(&[]).is_empty());
+        assert!(captured_resource_barriers(&[[3, 4, 0, 0, 0, 0, 0, 0]]).is_empty());
+        // Removing console-only state bits can still leave a transition with no work to do.
+        assert!(captured_resource_barriers(&[[0, 4, 0x1234, 0, 0, 0x8000_0400, 0x400, 0]]).is_empty());
+        let input = [0, 4, 0x1234, 0, 0, 0x8000_0400, 0x800, 0];
+        assert_eq!(captured_resource_barriers(&[input]), vec![[0, 0, 0x1234, 0, 0, 0x400, 0x800, 0]]);
+    }
+
+    #[test]
+    fn gpu_resource_barrier_console_hint_preserves_texture_copy() {
+        use crate::gpu::{fence, recomp::runner};
+
+        let dev = match runner::device() {
+            Ok(dev) => dev,
+            Err(e) => {
+                eprintln!("barrier test device unavailable: {e}");
+                runner::skip_test("no GPU");
+                return;
+            }
+        };
+        println!("barrier texture-copy adapter: {}", runner::adapter().unwrap_or_default());
+        unsafe {
+            // One ordinary transition, the console hint, and the hint on a split pair.
+            // No command uses the texture between the two halves of the split transition.
+            for flags in [&[0u32][..], &[0x0001_0000][..], &[0x0001_0001, 0x0001_0002][..]] {
+                let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+                let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+                let done: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 4, Height: 4, DepthOrArraySize: 1, MipLevels: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default()
+                };
+                let mut texture: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut texture).unwrap();
+                let texture = texture.unwrap();
+                let rtv: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() }).unwrap();
+                let handle = rtv.GetCPUDescriptorHandleForHeapStart();
+                dev.CreateRenderTargetView(&texture, None, handle);
+                list.ClearRenderTargetView(handle, &[0.0, 1.0, 0.0, 1.0], None);
+
+                let raw = texture.as_raw() as usize as u64;
+                let input: Vec<[u32; 8]> = flags.iter().map(|&f| [0, f, raw as u32, (raw >> 32) as u32, u32::MAX, 4, 0x800, 0]).collect();
+                let mut expected = input.clone();
+                for b in &mut expected { b[1] &= 3; }
+                let translated = captured_resource_barriers(&input);
+                // Fail the original-runtime control before submitting a missing transition.
+                assert_eq!(translated, expected, "console hint must retain the complete native transition: {flags:x?}");
+                let native: Vec<D3D12_RESOURCE_BARRIER> = translated.iter().map(|b| std::mem::transmute_copy(b)).collect();
+                list.ResourceBarrier(&native);
+
+                let readback_desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 4 * 256, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+                };
+                let mut readback: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &readback_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut readback).unwrap();
+                let readback = readback.unwrap();
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: transmute_copy(&readback), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: desc.Format, Width: 4, Height: 4, Depth: 1, RowPitch: 256 }
+                    } },
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: transmute_copy(&texture), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                let complete = queue.Signal(&done, 1).map_err(|e| format!("Signal: {e}"))
+                    .and_then(|_| fence::wait(&done, 1, &dev, None, 2000).map_err(|e| e.to_string()));
+                if let Err(e) = complete {
+                    // A timed-out copy may still own these objects. Retain this tiny batch until
+                    // the test process exits rather than releasing memory the GPU could use.
+                    std::mem::forget((queue, alloc, list, done, texture, rtv, readback));
+                    panic!("bounded barrier texture copy did not complete: {e}");
+                }
+                let mut ptr = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut ptr)).unwrap();
+                let pixels: Vec<[u8; 4]> = (0..4).flat_map(|y| (0..4).map(move |x| (ptr as *const u8).add(y * 256 + x * 4).cast::<[u8; 4]>().read_unaligned())).collect();
+                readback.Unmap(0, None);
+                assert_eq!(pixels, vec![[0, 255, 0, 255]; 16], "texture copy after flags {flags:x?}");
+            }
+        }
+    }
+    use std::sync::Arc;
 
     /// An internal wait shows in the watchdog's summary while its fence is short of the value,
     /// and is gone from it once the fence gets there.
@@ -6698,6 +7673,49 @@ mod tests {
         assert_eq!(successful_backing, Some(0x333), "only successful Reset moves the recording to its new allocator");
     }
 
+    unsafe extern "system" fn reset_ok_native(_this: *mut c_void, _alloc: usize, _pso: usize) -> i32 {
+        0
+    }
+
+    /// A list reset on a title allocator that stands for another PC allocator (`alloc_pool`)
+    /// records on that one, and what the recording puts in unified memory is held for it after
+    /// the next Reset – not for the title's allocator, whose own submits the GPU may have passed
+    /// while this one's still run (#1358).
+    #[test]
+    fn a_recordings_memory_is_held_for_the_pc_allocator_it_is_on() {
+        let mut native = vec![0usize; PC_RESET + 1];
+        native[PC_RESET] = reset_ok_native as usize;
+        let extended = [native.as_ptr() as usize, 0usize];
+        let ext = unsafe { extended.as_ptr().add(1) as usize };
+        let mut object = [ext];
+        let list = object.as_mut_ptr() as *mut c_void;
+        let key = list as usize;
+        let ids = Box::new([0u8; 4]);
+        let title = ids.as_ptr() as usize;
+        let (pc, other, block) = (title + 1, title + 2, title + 3);
+        super::super::alloc_pool::stand_in_for_test(title, pc);
+        unsafe { on_create(list, title, 0, D3D12_COMMAND_LIST_TYPE_DIRECT) };
+
+        assert_eq!(unsafe { reset_x(list, title, 0) }, 0);
+        let recording_on = super::super::bind::reset_state_for_test(list).0;
+        super::super::bind::seed_reset_state_for_test(list, recording_on, 0, vec![block]);
+        assert_eq!(unsafe { reset_x(list, other, 0) }, 0);
+        let held_for_pc = super::super::console_list::take_pending_for_test(pc);
+        let held_for_title = super::super::console_list::take_pending_for_test(title);
+
+        LISTS.lock().unwrap().as_mut().unwrap().remove(&key);
+        super::super::bind::remove_state_for_test(list);
+        super::super::alloc_pool::stand_in_for_test(title, title);
+        unsafe {
+            super::super::alloc_pool::forget(title);
+            super::super::alloc_pool::forget(pc);
+            super::super::alloc_pool::forget(other);
+        }
+        assert_eq!(recording_on, pc, "the recording is on the PC allocator the title's allocator stands for");
+        assert_eq!(held_for_pc, vec![block]);
+        assert!(held_for_title.is_empty());
+    }
+
     #[test]
     fn fill_patterns_repeat_the_value() {
         assert_eq!(pattern(&0x1122_3344u32.to_le_bytes())[..8], [0x44, 0x33, 0x22, 0x11, 0x44, 0x33, 0x22, 0x11]);
@@ -6860,6 +7878,35 @@ mod tests {
         assert!(!unsafe {
             wait_all_on_with_timeout(std::ptr::null_mut(), &[missing], &[], Duration::from_millis(1))
         });
+    }
+
+    /// `wait_all_on` says whether it waited on the CPU: not for waits that held already, yes for
+    /// one it had to wait for there (no queue: no GPU wait); the split's sparse update follows it
+    /// only with `XCL_SPLIT_SPARSE=cpu`.
+    #[test]
+    fn a_split_brings_the_sparse_windows_up_to_date_after_a_cpu_wait() {
+        let cell = Arc::new(AtomicU64::new(7));
+        let w = |value: u64| PendingWait {
+            va: Arc::as_ptr(&cell) as u64,
+            width: 8,
+            comparison: D3D12_COMPARISON_FUNC_GREATER_EQUAL.0 as u32,
+            value,
+            mask: u64::MAX,
+            after_write64: false,
+        };
+        unsafe {
+            assert!(!wait_all_on(std::ptr::null_mut(), &[w(5), w(7)], &[]), "held already: no CPU wait");
+            let writer = cell.clone();
+            let t = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(5));
+                writer.store(9, Ordering::Release);
+            });
+            assert!(wait_all_on(std::ptr::null_mut(), &[w(5), w(9)], &[]), "waited on the CPU");
+            t.join().unwrap();
+        }
+        assert!(sparse_again_after_split(true, true));
+        assert!(!sparse_again_after_split(false, true));
+        assert!(sparse_again_after_split(false, false) && sparse_again_after_split(true, false), "as before without the switch");
     }
 
     #[test]
@@ -8179,6 +9226,8 @@ mod tests {
             // 1. Untranslated (PC) PSO: routes through bind::draw_indexed_instanced -> DrawIndexedInstanced,
             // records DRAW_ARGS, binds temp IB, then restores orig_ib.
             super::super::bind::reset(list_ptr, 0x7400_0100, 0);
+            // (a draw with a PC pipeline needs the title's root signature on the list)
+            super::super::bind::set_graphics_root_signature(list_ptr, 0x7400_0200 as *mut c_void);
             let before = super::super::bind::counts_snapshot();
             draw_indexed_x(list_ptr, ib(2), DXGI_FORMAT_R16_UINT, 6, 0);
             let after = super::super::bind::counts_snapshot();
@@ -9501,6 +10550,56 @@ mod tests {
         }
     }
 
+    /// The console's cache flushes are UAV barriers for all resources on lists that take them; a
+    /// flush of nothing, a copy list's and a bundle's are not.
+    #[test]
+    fn cache_flushes_are_uav_barriers() {
+        #[repr(C)]
+        struct FakeFlushList {
+            vt: *const usize,
+            ty: i32,
+            barriers: Mutex<Vec<(i32, usize)>>,
+        }
+        unsafe extern "system" fn get_type(this: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+            D3D12_COMMAND_LIST_TYPE((*(this as *const FakeFlushList)).ty)
+        }
+        unsafe extern "system" fn barrier(this: *mut c_void, n: u32, b: *const D3D12_RESOURCE_BARRIER) {
+            for k in 0..n as usize {
+                let b = &*b.add(k);
+                let res = (*b.Anonymous.UAV).pResource.as_ref().map_or(0, |r| r.as_raw() as usize);
+                (*(this as *const FakeFlushList)).barriers.lock().unwrap().push((b.Type.0, res));
+            }
+        }
+        let mut orig_vt = [0usize; 64];
+        orig_vt[PC_GET_TYPE] = get_type as usize;
+        orig_vt[PC_RESOURCE_BARRIER] = barrier as usize;
+        let mut ext_vt = vec![0usize; 65];
+        ext_vt[0] = orig_vt.as_ptr() as usize;
+        ext_vt[1..].copy_from_slice(&orig_vt);
+        let mut fake = Box::new(FakeFlushList { vt: unsafe { ext_vt.as_ptr().add(1) }, ty: D3D12_COMMAND_LIST_TYPE_COMPUTE.0, barriers: Mutex::new(Vec::new()) });
+        let uav = (D3D12_RESOURCE_BARRIER_TYPE_UAV.0, 0);
+        unsafe {
+            let list = &mut *fake as *mut FakeFlushList as *mut c_void;
+            flush_cache_range_x(list, 0xc3c0, 0x8002_0000, 0, 0xFFFF_FFFF_FF00);
+            flush_cache_range_x(list, 0, 0x8000_0000, 0x1000, 0x100);
+            flush_pipeline_x(list, 1, 0, 0);
+            assert_eq!(*fake.barriers.lock().unwrap(), vec![uav; 3]);
+            // nothing asked for, or of no memory
+            flush_cache_range_x(list, 0, 0, 0, 0x1000);
+            flush_cache_range_x(list, 0xc3c0, 0, 0, 0);
+            assert_eq!(fake.barriers.lock().unwrap().len(), 3);
+            fake.ty = D3D12_COMMAND_LIST_TYPE_DIRECT.0;
+            flush_cache_range_x(list, 0xc3c0, 0, 0, 1);
+            assert_eq!(fake.barriers.lock().unwrap().len(), 4);
+            for ty in [D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_BUNDLE] {
+                fake.ty = ty.0;
+                flush_cache_range_x(list, 0xc3c0, 0, 0, 1);
+                flush_pipeline_x(list, 1, 0, 0);
+            }
+            assert_eq!(fake.barriers.lock().unwrap().len(), 4);
+        }
+    }
+
     /// The next frame's Signal of a title fence does not break a "cycle" through a wait an earlier
     /// signal of that fence satisfies; one that only the new signal satisfies is a cycle, broken
     /// by releasing the cell's wait.
@@ -9736,7 +10835,8 @@ mod tests {
     /// #1452: the title Resets its list and submits the new recording while the GPU still runs
     /// the previous one (held here by a queue Wait on a fence not yet signalled). The new
     /// recording must be on another PC list (the PC forbids submitting one again before its last
-    /// submit is done, debug layer id 553), also one more time; once the GPU is done, the list
+    /// submit is done, debug layer id 553), also the times after (not on a stand-in moved to the
+    /// spares while its submit runs); once the GPU is done, the list
     /// records on its own PC list again. Both ways a title Resets: the list's #10, and the newer
     /// console layout's #139, which goes through the list's thunk to the PC list it records on
     /// (`reset_x` on that one) – the retail title's way, which the stand-in did not see at first.
@@ -9789,10 +10889,13 @@ mod tests {
             let (second, again) = submit();
             assert_eq!(reset(w, a, 0, second[0]), 0);
             let (third, again3) = submit();
+            // the first stand-in is a spare now, its submit still on the GPU
+            assert_eq!(reset(w, a, 0, third[0]), 0);
+            let (more, again4) = submit();
             gate.Signal(1).unwrap();
             q.Signal(&done, 1).unwrap();
             crate::gpu::fence::wait(&done, 1, &dev, None, 5000).expect("the queue finishes");
-            assert_eq!(reset(w, a, 0, third[0]), 0);
+            assert_eq!(reset(w, a, 0, more[0]), 0);
             let (fourth, _) = submit();
             q.Signal(&done, 2).unwrap();
             crate::gpu::fence::wait(&done, 2, &dev, None, 5000).expect("the queue finishes");
@@ -9806,6 +10909,9 @@ mod tests {
             assert_eq!(third.len(), 1);
             assert!(third[0] != primary && third[0] != second[0], "{how}: nor on the one standing in, also still on the GPU");
             assert_eq!(again3, 0, "{how}");
+            assert_eq!(more.len(), 1);
+            assert!(![primary, second[0], third[0]].contains(&more[0]), "{how}: nor on a spare whose submit is still on the GPU");
+            assert_eq!(again4, 0, "{how}");
             assert_eq!(fourth, vec![primary], "{how}: once the GPU is done the list records on its own PC list");
             assert!(removed.is_ok());
         }
@@ -10062,6 +11168,74 @@ mod tests {
         }
     }
 
+    /// On the software adapter (the test above opens the default one): two dispatches put off on
+    /// a title list are recorded at its submit, on the allocator kept on the list's primary PC
+    /// list, and wait there for the build without being put off again; the segments run.
+    #[test]
+    fn put_off_dispatches_wait_at_the_submit_and_run_on_the_software_adapter() {
+        use super::super::{bind, pso_async, title_list};
+        use std::time::Duration;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::*;
+
+        unsafe {
+            let mut dev: Option<ID3D12Device> = None;
+            let warp = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>());
+            if warp.and_then(|w| D3D12CreateDevice(&w, D3D_FEATURE_LEVEL_11_0, &mut dev)).is_err() {
+                crate::gpu::recomp::runner::skip_test("no WARP adapter");
+                return;
+            }
+            let dev = dev.unwrap();
+            let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() }).unwrap();
+            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
+            let raw: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &alloc, None).unwrap();
+            let done: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+
+            let standin = 0x7E57_D101usize;
+            pso_async::submit(
+                standin,
+                true,
+                Box::new(|| {
+                    std::thread::sleep(Duration::from_millis(500));
+                    0
+                }),
+            );
+            let pc0 = raw.into_raw();
+            real::adopt(pc0, real::Kind::CommandList);
+            on_create(pc0, alloc.as_raw() as usize, 0, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+            bind::reset(pc0, alloc.as_raw() as usize, standin);
+            let wrap = title_list::wrap(pc0);
+
+            let mut segs = vec![pc0];
+            for _ in 0..2 {
+                bind::dispatch(*segs.last().unwrap(), 1, 1, 1);
+                segs.clear();
+                assert!(title_list::push_segments(wrap, &mut segs));
+            }
+            assert_eq!(segs.len(), 5, "the list before each dispatch, the dispatch, the list after it");
+            let close_fn: unsafe extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(*(*(wrap as *const *const usize)).add(9));
+            assert_eq!(close_fn(wrap), 0);
+
+            assert!(pso_async::is_pending(standin));
+            let refused = pso_async::put_off_count(pso_async::PutOff::Refused);
+            record_deferred(wrap);
+            assert!(!pso_async::is_pending(standin), "the submit waits for the build");
+            assert_eq!(pso_async::put_off_count(pso_async::PutOff::Refused), refused, "a dispatch the submit records is not put off again: it waits there");
+            let own = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(pc0 as usize))?.own_alloc.clone());
+            assert!(own.is_some(), "the list's own allocator is kept on its primary PC list");
+
+            type ExecFn = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
+            let exec: ExecFn = std::mem::transmute(*(*(queue.as_raw() as *const *const usize)).add(PC_QUEUE_EXECUTE_COMMAND_LISTS));
+            exec(queue.as_raw(), segs.len() as u32, segs.as_ptr());
+            queue.Signal(&done, 1).unwrap();
+            crate::gpu::fence::wait(&done, 1, &dev, None, 2000).expect("the split list runs");
+
+            let rel_fn: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*(*(wrap as *const *const usize)).add(2));
+            assert_eq!(rel_fn(wrap), 0);
+            let _ = pso_async::released(standin);
+        }
+    }
+
     /// Reproduces the exact intra-list fork-join pattern seen on retail compute queues:
     ///   q_compute list O_c: Write64(cell_A, frame) -> Wait64(cell_B >= frame) -> Write64(cell_C, frame)
     ///   q_direct  list O_d: Wait64(cell_A >= frame) -> Write64(cell_B, frame)
@@ -10216,6 +11390,68 @@ mod tests {
         }
     }
 
+    /// #1452: `KickoffX` on a split list submits its segments and moves them to the spares; the
+    /// GPU still runs them (held here by a queue Wait on a fence not yet signalled). The next
+    /// split of the recording that goes on must not record on the segment just submitted (the PC
+    /// forbids submitting it again before that submit is done, debug layer id 553).
+    #[test]
+    fn a_split_after_kickoff_does_not_take_the_segment_just_submitted() {
+        let Ok(dev) = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0) else {
+            return crate::gpu::recomp::runner::skip_test("no GPU");
+        };
+        unsafe {
+            let ty = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: ty, ..Default::default() }).unwrap();
+            // (`KickoffX` submits through the queue's original ExecuteCommandLists)
+            real::adopt(q.as_raw(), real::Kind::CommandQueue);
+            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(ty).unwrap();
+            let a = alloc.as_raw() as usize;
+            let primary = dev.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(0, ty, &alloc, None).unwrap().into_raw();
+            real::adopt(primary, real::Kind::CommandList);
+            on_create(primary, a, 0, ty);
+            super::super::bind::reset(primary, a, 0);
+            let w = super::super::title_list::wrap(primary);
+            note_queue_for_lists(q.as_raw() as usize, &[primary]);
+            let gate: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let done: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            // a write, then a wait on another cell, splits the list; the waited-for memory holds
+            // the value already, so the waits pass on the CPU
+            let cell_a = Box::new(AtomicU64::new(0));
+            let cell_b = Box::new(AtomicU64::new(5));
+            let (va_a, va_b) = (&*cell_a as *const AtomicU64 as u64, &*cell_b as *const AtomicU64 as u64);
+            let split = |list: *mut c_void, frame: u64| {
+                note_write64_recorded(list, va_a, frame);
+                wait64_x(list, va_b, D3D12_COMPARISON_FUNC_GREATER_EQUAL.0 as u32, frame, 0, 0);
+                let mut segs = Vec::new();
+                assert!(super::super::title_list::push_segments(w, &mut segs));
+                segs
+            };
+
+            q.Wait(&gate, 1).unwrap();
+            let first = split(primary, 1);
+            kickoff_x(first[first.len() - 1]);
+            let second = split(primary, 2);
+            gate.Signal(1).unwrap();
+            q.Signal(&done, 1).unwrap();
+            let ran = crate::gpu::fence::wait(&done, 1, &dev, None, 5000).is_ok();
+            let removed = dev.GetDeviceRemovedReason();
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*(*(w as *const *const usize)).add(2));
+            assert_eq!(release(w), 0);
+            if let Some(gr) = SYNC_GRAPH.lock().unwrap().as_mut() {
+                gr.cells.remove(&cpu_at(va_a));
+                gr.cells.remove(&cpu_at(va_b));
+            }
+
+            assert_eq!(first.len(), 2, "the wait after the write splits the list");
+            assert_eq!(first[0], primary);
+            assert_eq!(second.len(), 2, "the recording after KickoffX splits again");
+            assert_eq!(second[0], primary, "after KickoffX the recording goes on on the primary PC list");
+            assert_ne!(second[1], first[1], "the segment KickoffX just submitted is still on the GPU");
+            assert!(ran, "the queue finishes");
+            assert!(removed.is_ok());
+        }
+    }
+
     /// A buffer outside unified memory that has a mirror is bound at its mirror again without
     /// asking whether the title's memory is readable: the source made unreadable after the first
     /// bind still binds the same mirror (before, the bind asked `readable` first and gave the
@@ -10245,6 +11481,84 @@ mod tests {
             // the range stays reserved (and unreadable): the mirror table is never emptied, so its
             // address must not come back for another test's memory
         }
+    }
+
+    /// Unified memory with the 16-window layout of its own (the process's is chosen once, from
+    /// the environment): its view windows hold GPU views.
+    fn sixteen_windows() -> crate::gpu::uma::Uma {
+        crate::gpu::uma::Uma::for_runtime_windows(16 << 20, 16 << 20, crate::gpu::uma::MAX_HEAP_WINDOWS).expect("16-window aperture")
+    }
+
+    /// An index or vertex buffer in a GPU view goes to the PC as its view window's address; without
+    /// one it goes as none, never as the console address (no PC address: the device hangs).
+    #[test]
+    fn a_gpu_view_buffer_reaches_the_pc_at_its_windows_address() {
+        let u = sixteen_windows();
+        let g = u.view_reserve(1 << 20).expect("a GPU view");
+        let k = u.window_of(g).unwrap();
+        assert!(u.is_view_window(k));
+        let window_va = |w: usize| Some(0x7A00_0000_0000 + w as u64 * crate::gpu::uma::WINDOW as u64);
+        let at = g as u64 + 0x40;
+        assert_eq!(pc_va_in(&u, at, window_va), window_va(k).unwrap() + (g - u.window(k).0) as u64 + 0x40);
+        assert_eq!(pc_va_in(&u, at, |_| None), 0, "a view window that is not open on the GPU");
+        // in a view window but no GPU view of the title's: an address by number, as it is
+        let other = g as u64 + (2 << 20);
+        assert_eq!(pc_va_in(&u, other, window_va), other);
+        assert_eq!(pc_va_in(&u, 0x1234_0000, window_va), 0x1234_0000);
+        assert_eq!(u.view_release(g), Some(1 << 20));
+    }
+
+    /// A vertex or index buffer of a GPU view across a view window's end is bound only up to that
+    /// end: the windows are separate buffers on the PC. One inside a window stays as it is.
+    #[test]
+    fn a_view_across_a_window_end_is_bound_up_to_it() {
+        use crate::gpu::uma::{GRAIN, WINDOW};
+        let u = sixteen_windows();
+        let g = u.view_reserve(WINDOW + GRAIN).expect("a GPU view over two windows");
+        let end = (g + WINDOW) as u64;
+        assert_eq!(bytes_in_window(&u, end - 0x100, 0x200), Some(0x100), "across the end");
+        assert_eq!(bytes_in_window(&u, end - 0x200, 0x200), None, "up to the end");
+        assert_eq!(bytes_in_window(&u, g as u64 + 0x40, 0x1000), None, "inside");
+        assert_eq!(bytes_in_window(&u, end + 0x10, 0x100), None, "in the next window");
+        assert_eq!(bytes_in_window(&u, 0x1234_0000, 0x1000_0000), None, "not in a window");
+        assert_eq!(u.view_release(g), Some(WINDOW + GRAIN));
+    }
+
+    /// A wait on an address in a GPU view reads the value at its CPU view, where the title writes
+    /// it and what the lists write into the view's tiles is read back; a write and a wait naming
+    /// either view are kept in one sync cell. Without view windows nothing changes.
+    #[test]
+    fn a_wait_on_a_gpu_view_reads_its_cpu_view() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        // a size no other test pairs views of (the newest CPU view of a size takes its GPU view)
+        const SIZE: usize = 0x2D_0000;
+        let u = sixteen_windows();
+        let span = super::super::bind::view_span_of(&u);
+        let g = u.view_reserve(SIZE).expect("a GPU view");
+        unsafe {
+            let c = VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(c, 0);
+            crate::hle::kernelx::mirrors::reserved(c, SIZE, 0x2040_2000, PAGE_READWRITE);
+            crate::hle::kernelx::mirrors::reserved(g, SIZE, 0x2040_2000, 0x801);
+            let x = 0x1_0008u64;
+            let at = cpu_at_in(span, g as u64 + x);
+            assert_eq!(at, c as u64 + x, "the CPU view");
+            assert_eq!(cpu_at_in(span, c as u64 + x), at, "a write at the CPU view and a wait at the GPU view share their cell");
+            ((c as u64 + x) as *mut u64).write(0x5843_4C00_0000_0042);
+            let w = PendingWait { va: at, width: 8, comparison: D3D12_COMPARISON_FUNC_GREATER_EQUAL.0 as u32, value: 0x5843_4C00_0000_0042, mask: u64::MAX, after_write64: false };
+            assert_eq!(w.read_value(), Some(0x5843_4C00_0000_0042));
+            assert!(w.is_satisfied());
+            assert!(!PendingWait { value: 0x5843_4C00_0000_0043, ..w }.is_satisfied());
+            // the GPU view is no memory the CPU reads: a wait kept there would read nothing (and pass)
+            assert_eq!(PendingWait { va: g as u64 + x, ..w }.read_value(), None);
+            // layouts without view windows: every address is its own
+            assert_eq!(cpu_at_in((0, 0), g as u64 + x), g as u64 + x);
+            crate::hle::kernelx::mirrors::released(g);
+            crate::hle::kernelx::mirrors::released(c);
+            assert_eq!(cpu_at_in(span, g as u64 + x), g as u64 + x, "unpaired");
+            VirtualFree(c as *mut c_void, 0, MEM_RELEASE);
+        }
+        assert_eq!(u.view_release(g), Some(SIZE));
     }
 
     #[test]
