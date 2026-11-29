@@ -38,7 +38,16 @@ fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::O
             "XCL_PREPARE_HISTORY_PRESENT" | "XCL_PREPARE_HISTORY_SECONDS" |
             "XCL_PREPARE_GRAPHICS" | "XCL_PREPARE_ALL_LIVE" | "XCL_RUN_SECONDS" | "XCL_PRESS_AT" |
             "XCL_PRESS_AFTER_POLL" | "XCL_ACTIVITY" | "XCL_SKIP_BINK" | "XCL_FRAME_DUMP" |
-            "XCL_FRAME_DUMP_FULL" | "XCL_GPU_CULPRIT" | "XCL_DSTORAGE_LATE_PAGE_MS" | "XCL_DISPATCH_TILE_AXIS") {
+            "XCL_FRAME_DUMP_FULL" | "XCL_GPU_CULPRIT" | "XCL_DSTORAGE_LATE_PAGE_MS" | "XCL_DISPATCH_TILE_AXIS" |
+            // how long binds wait and how many huge builds run at once, which builds keep a file,
+            // the sync watchdogs, dumps, DRED, the network, thread dumps, placement retirement
+            // and its log
+            "XCL_PSO_WAIT_MS" | "XCL_GFX_PSO_WAIT_MS" | "XCL_HUGE_PSO_CONCURRENCY" |
+            "XCL_HUGE_PSO_WANTED_CONCURRENCY" | "XCL_PSO_DISK_CACHE_MIN_MS" |
+            "XCL_GPU_WAIT_TIMEOUT_MS" | "XCL_WAIT_TIMEOUT_MS" | "XCL_DUMP_TARGETS" | "XCL_DUMP_AFTER_S" |
+            "XCL_THREAD_DUMP_AT" | "XCL_NETWORK" | "XCL_DRED" | "XCL_PLACE_RETIRE" | "XCL_PLACE_CHECK")
+            // logging only: the trace family
+            || name.starts_with("XCL_TRACE_") {
             continue;
         }
         settings.push((name, value));
@@ -55,6 +64,39 @@ fn warm_settings_ignore_worker_identity_but_keep_backend_changes() {
     let worker = key(&[("XCL_PRECOMPILE_PARENT", "812"), ("XCL_DXC_THREADS", "2"), ("xcl_direct_dxil", "1")]);
     assert_eq!(offline, worker);
     assert_ne!(offline, key(&[("xcl_direct_dxil", "all")]));
+}
+
+#[cfg(test)]
+#[test]
+fn warm_settings_ignore_waits_watchdogs_and_traces_but_keep_pipeline_switches() {
+    let key = |entries: &[(&str, &str)]| warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())));
+    let plain = key(&[("XCL_DIRECT_DXIL", "1")]);
+    let left_out = [
+        ("XCL_PSO_WAIT_MS", "500"),
+        ("XCL_GFX_PSO_WAIT_MS", "40"),
+        ("XCL_HUGE_PSO_CONCURRENCY", "2"),
+        ("XCL_HUGE_PSO_WANTED_CONCURRENCY", "3"),
+        ("XCL_PSO_DISK_CACHE_MIN_MS", "100"),
+        ("XCL_GPU_WAIT_TIMEOUT_MS", "9000"),
+        ("XCL_WAIT_TIMEOUT_MS", "4000"),
+        ("XCL_DUMP_TARGETS", "1"),
+        ("XCL_DUMP_AFTER_S", "30"),
+        ("XCL_THREAD_DUMP_AT", "60"),
+        ("XCL_NETWORK", "0"),
+        ("XCL_DRED", "pagefault"),
+        ("XCL_PLACE_RETIRE", "0"),
+        ("XCL_PLACE_CHECK", "1"),
+        ("xcl_trace_frame", "1"),
+        ("XCL_TRACE_SHADERS", "0123456789abcdef"),
+    ];
+    for &knob in &left_out {
+        assert_eq!(plain, key(&[("XCL_DIRECT_DXIL", "1"), knob]), "{} stays out of the key", knob.0);
+    }
+    let mut all = vec![("XCL_DIRECT_DXIL", "1")];
+    all.extend(left_out);
+    assert_eq!(plain, key(&all));
+    assert_ne!(plain, key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_PAGE_ALIAS", "1")]), "page alias stays in the key");
+    assert_ne!(plain, key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_TRACEX", "1")]), "only the XCL_TRACE_ family is a prefix");
 }
 
 /// `--iface`: how console programs connect to their DXBC signatures (hypothesis checks for
