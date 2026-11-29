@@ -64,6 +64,37 @@ fn paths(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     (dir.join(GRAPHICS), dir.join(COMPUTE), dir.join(RECEIPT))
 }
 
+fn semantic_changes(saved: &Semantic, current: &Semantic) -> Vec<String> {
+    let mut changed = Vec::new();
+    if saved.corpus != current.corpus { changed.push("corpus".to_owned()); }
+    if saved.layout != current.layout { changed.push(format!("layout {:016x}->{:016x}", saved.layout, current.layout)); }
+    if saved.translation != current.translation { changed.push(format!("translation {:016x}->{:016x}", saved.translation, current.translation)); }
+    if saved.settings != current.settings { changed.push(format!("settings {:016x}->{:016x}", saved.settings, current.settings)); }
+    if saved.windows != current.windows { changed.push(format!("windows {}->{}", saved.windows, current.windows)); }
+    if saved.driver != current.driver { changed.push(format!("driver {:016x}->{:016x}", saved.driver, current.driver)); }
+    changed
+}
+
+pub(crate) fn status(corpus: &Corpus, adapter: &str) -> Result<Vec<String>, String> {
+    let pipelines = Pipelines::for_adapter(adapter)?;
+    let current = expected(corpus, &pipelines.dev).ok_or("corpus or driver has no semantic identity")?;
+    let (graphics, compute, receipt_path) = paths(corpus.directory());
+    let receipt = super::warm_replay::read_receipt::<Receipt>(&receipt_path).ok_or("receipt missing or corrupt")?;
+    let changes = semantic_changes(&receipt.semantic, &current);
+    let file = |path: &Path, expected: Option<u64>| match (std::fs::metadata(path), expected) {
+        (Ok(meta), Some(n)) if meta.len() == n => format!("{} bytes, present", meta.len()),
+        (Ok(meta), Some(n)) => format!("{} bytes, expected {n}", meta.len()),
+        (Ok(meta), None) => format!("{} bytes, not named by receipt", meta.len()),
+        (Err(_), Some(n)) => format!("missing, expected {n} bytes"),
+        (Err(_), None) => "not required".to_owned(),
+    };
+    Ok(vec![
+        format!("pipeline cache: {}", if changes.is_empty() { "compatible".to_owned() } else { format!("incompatible ({})", changes.join(", ")) }),
+        format!("graphics library: {}", file(&graphics, receipt.graphics_bytes)),
+        format!("compute library: {}", file(&compute, receipt.compute_bytes)),
+    ])
+}
+
 fn pending(path: &Path) -> PathBuf { path.with_extension("plib.pending") }
 
 fn validate(path: &Path, expected: u64, device: &ID3D12Device) -> Option<Arc<[u8]>> {
@@ -156,6 +187,19 @@ mod tests {
         let mut changed = base.clone(); changed.settings ^= 1; assert_ne!(base, changed);
         let mut changed = base.clone(); changed.windows ^= 1; assert_ne!(base, changed);
         let mut changed = base.clone(); changed.driver ^= 1; assert_ne!(base, changed);
+    }
+
+    #[test]
+    fn status_names_each_changed_identity() {
+        let base = semantic([1; 32], 4, 7);
+        let mut changed = base.clone();
+        changed.layout ^= 1;
+        changed.translation ^= 1;
+        changed.settings ^= 1;
+        changed.windows ^= 1;
+        changed.driver ^= 1;
+        let names = semantic_changes(&base, &changed).join(", ");
+        for name in ["layout", "translation", "settings", "windows", "driver"] { assert!(names.contains(name)); }
     }
 
     #[test]
