@@ -44,7 +44,7 @@ fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::O
             // the sync watchdogs, dumps, DRED, the network, thread dumps, placement retirement
             // and its log
             "XCL_PSO_WAIT_MS" | "XCL_GFX_PSO_WAIT_MS" | "XCL_HUGE_PSO_CONCURRENCY" |
-            "XCL_HUGE_PSO_WANTED_CONCURRENCY" | "XCL_PSO_DISK_CACHE_MIN_MS" |
+            "XCL_HUGE_PSO_WANTED_CONCURRENCY" | "XCL_PSO_DISK_CACHE_MIN_MS" | "XCL_PREPARE_CACHE_ONLY" |
             "XCL_GPU_WAIT_TIMEOUT_MS" | "XCL_WAIT_TIMEOUT_MS" | "XCL_DUMP_TARGETS" | "XCL_DUMP_AFTER_S" |
             "XCL_THREAD_DUMP_AT" | "XCL_NETWORK" | "XCL_DRED" | "XCL_PLACE_RETIRE" | "XCL_PLACE_CHECK")
             // logging only: the trace family
@@ -91,6 +91,7 @@ fn warm_settings_ignore_waits_watchdogs_and_traces_but_keep_pipeline_switches() 
         ("XCL_DRED", "pagefault"),
         ("XCL_PLACE_RETIRE", "0"),
         ("XCL_PLACE_CHECK", "1"),
+        ("XCL_PREPARE_CACHE_ONLY", "1"),
         ("xcl_trace_frame", "1"),
         ("XCL_TRACE_SHADERS", "0123456789abcdef"),
     ];
@@ -3005,6 +3006,7 @@ fn loose_inputs(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
 }
 
 pub(crate) fn prepare_for_launch(root: &Path, progress: &LaunchPreparation) -> Result<(), String> {
+    let cache_only = std::env::var("XCL_PREPARE_CACHE_ONLY").is_ok_and(|v| v.trim() == "1");
     let summary = pso_corpus::summary(root)?;
     if let Some(corpus) = &summary {
         if warm_library::reuse(corpus, &progress.adapter) {
@@ -3015,6 +3017,9 @@ pub(crate) fn prepare_for_launch(root: &Path, progress: &LaunchPreparation) -> R
             crate::xlog_info!("Pipeline preparation: reused the complete native pipeline libraries ({total} recipes)");
             return Ok(());
         }
+        cache_only_miss(true, cache_only)?;
+    } else {
+        cache_only_miss(false, cache_only)?;
     }
     let corpus = pso_corpus::discover(root)?;
     let cutoff = std::env::var("XCL_PREPARE_HISTORY_PRESENT").ok();
@@ -3042,6 +3047,37 @@ pub(crate) fn prepare_for_launch(root: &Path, progress: &LaunchPreparation) -> R
         progress.check_corpus_complete()?;
     }
     Ok(())
+}
+
+fn cache_only_miss(corpus_exists: bool, cache_only: bool) -> Result<(), String> {
+    if !cache_only { return Ok(()) }
+    Err(if corpus_exists {
+        "XCL_PREPARE_CACHE_ONLY=1: the prepared native pipeline cache is not reusable"
+    } else {
+        "XCL_PREPARE_CACHE_ONLY=1: no complete prepared pipeline corpus exists"
+    }.into())
+}
+
+#[cfg(test)]
+#[test]
+fn cache_only_refuses_missing_and_incompatible_preparation() {
+    assert!(cache_only_miss(false, false).is_ok());
+    assert!(cache_only_miss(true, false).is_ok());
+    assert!(cache_only_miss(false, true).unwrap_err().contains("no complete prepared pipeline corpus"));
+    assert!(cache_only_miss(true, true).unwrap_err().contains("not reusable"));
+}
+
+pub fn cache_status(path: &Path) -> i32 {
+    let root = if path.is_file() { path.parent().unwrap_or(path) } else { path };
+    let corpus = match pso_corpus::summary(root) {
+        Ok(Some(corpus)) => corpus,
+        Ok(None) => { eprintln!("xcl cache status: no prepared pipeline corpus under {}", root.display()); return 1; }
+        Err(e) => { eprintln!("xcl cache status: {e}"); return 1; }
+    };
+    match warm_library::status(&corpus, "auto") {
+        Ok(lines) => { for line in lines { println!("{line}"); } 0 }
+        Err(e) => { eprintln!("xcl cache status: {e}"); 1 }
+    }
 }
 
 fn title_inputs(root: &Path) -> Result<Vec<Input>, String> {
