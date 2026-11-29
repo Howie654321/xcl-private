@@ -1144,7 +1144,7 @@ fn take_level_tiles(levels: Option<&mut Levels>) -> Vec<(Vec<usize>, Vec<(usize,
         .unwrap_or_default()
 }
 
-/// `XCL_TEXTURE_LEVEL_PAGES=1` (off by default): a sampled 2D texture of one slice on the
+/// `XCL_TEXTURE_LEVEL_PAGES=1`: a sampled 2D texture of one slice on the
 /// shared pages gets the pages of a level when an upload first has texels for it. A retail game
 /// places its streamed textures at full size and maps memory under their levels as it loads
 /// them, the small ones first; with a page for every 64 KiB a texture covers most of the pages
@@ -1156,9 +1156,12 @@ pub(super) fn level_pages() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("XCL_TEXTURE_LEVEL_PAGES").is_ok_and(|v| v.trim() == "1");
+        let on = match std::env::var("XCL_TEXTURE_LEVEL_PAGES") {
+            Ok(value) => value.trim() == "1",
+            Err(_) => super::real::prefers_streamed_texture_levels(),
+        };
         if on {
-            crate::xlog_info!("D3D12.X: XCL_TEXTURE_LEVEL_PAGES=1 - a sampled texture's levels get their video memory pages when an upload first has texels for them");
+            crate::xlog_info!("D3D12.X: streamed texture level pages enabled - sampled textures get pages when an upload first has texels for them");
         }
         on
     })
@@ -3041,6 +3044,9 @@ pub fn page_owners() -> String {
             let k = if t.levels.is_none() { 0 } else { 1 };
             kinds[k].0 += 1;
             kinds[k].1 += t.used.len() + t.used_extra.len();
+            if let Some(levels) = &t.levels {
+                kinds[k].1 += levels.group_tiles.iter().map(|(own, extra)| own.len() + extra.len()).sum::<usize>();
+            }
         }
     }
     let mb = |n: usize| n * PAGE >> 20;

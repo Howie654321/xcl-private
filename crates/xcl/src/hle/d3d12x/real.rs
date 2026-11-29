@@ -225,6 +225,7 @@ pub struct D3d12Stats {
 
 static ADAPTER: Mutex<String> = Mutex::new(String::new());
 static ADAPTER_VENDOR: AtomicU32 = AtomicU32::new(0x1414);
+static STREAM_TEXTURE_LEVELS: AtomicBool = AtomicBool::new(false);
 static UNKNOWN_IIDS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 static FALLBACK_PSO: AtomicU64 = AtomicU64::new(0);
 static FAILED_PSO: AtomicU64 = AtomicU64::new(0);
@@ -965,6 +966,7 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
         let mut device: Option<ID3D12Device> = None;
         let mut name = String::new();
         let mut vendor = 0x1414; // WARP is Microsoft's adapter
+        let mut dedicated_memory = 0;
         let sel = crate::gpu::adapter::Selector::from_env_or(&cfg.d3d12_adapter);
         if sel != crate::gpu::adapter::Selector::Warp {
             let mut list = crate::gpu::adapter::candidates(&factory, &sel);
@@ -976,6 +978,7 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
                 if let Ok(dev) = crate::gpu::agility::create_device(&adapter, D3D_FEATURE_LEVEL_12_0) {
                     device = Some(dev);
                     vendor = desc.VendorId;
+                    dedicated_memory = desc.DedicatedVideoMemory;
                     name = format!("{} ({} MiB VRAM)", crate::gpu::adapter::name(&desc), desc.DedicatedVideoMemory >> 20);
                     break;
                 }
@@ -993,6 +996,7 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
         };
         driver_cache::note_vendor(vendor);
         ADAPTER_VENDOR.store(vendor, Ordering::Release);
+        STREAM_TEXTURE_LEVELS.store(vendor == 0x10de && (1..=(8 << 30)).contains(&dedicated_memory), Ordering::Release);
         if debug {
             // the debug layer's messages into XCL's log (they otherwise go to a debugger only)
             if let Ok(q) = device.cast::<ID3D12InfoQueue1>() {
@@ -1014,6 +1018,10 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
         *ADAPTER.lock().unwrap() = name.clone();
         Ok(name)
     }
+}
+
+pub(super) fn prefers_streamed_texture_levels() -> bool {
+    STREAM_TEXTURE_LEVELS.load(Ordering::Acquire)
 }
 
 /// A debug layer message: errors and warnings into the log – the first 8 of each message id

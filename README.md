@@ -414,6 +414,8 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   pipeline bound at the last operation DRED saw complete and those bound after it, by their
   console shaders' hashes (`cs`, `vs` / `ps`, `ms` / `ps`, `vs` / `gs` / `ps`).
 - `XCL_TEXTURE_LEVEL_PAGES=1` gives sampled title textures backing as their mip levels stream in.
+  Defaults on for NVIDIA adapters with up to 8 GiB of dedicated video memory. Set
+  `XCL_TEXTURE_LEVEL_PAGES=0` to force full backing at placement.
   Zero-filled mip uploads in a batch share one staging span and still clear any mapped tiles.
 - `XCL_DSTORAGE_PARALLEL_DECOMPRESS=1` enables parallel CPU decompression for file-backed zlib
   requests with virtual destinations. Defaults: four workers and a shared 32 MiB staging budget
