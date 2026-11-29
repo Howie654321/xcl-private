@@ -4046,7 +4046,7 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                             match recomp::dxc::compile_cached(src, "main", profile) {
                                 Ok((bytes, hit)) => {
                                     if pack_proof.is_some() {
-                                        stage_outputs.push((recomp::dxc::cache_key(src, "main", profile), bytes.len() as u64));
+                                        stage_outputs.push((recomp::dxc::generated_cache_key(src, "main", profile), bytes.len() as u64));
                                     }
                                     if hit { &cached } else { &compiled }.fetch_add(1, Ordering::Relaxed)
                                 }

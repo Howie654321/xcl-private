@@ -359,6 +359,8 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   the memory cap is tight. Each slice keeps the draw's original mesh group IDs.
 - Translated shaders are reused across XCL rebuilds when the translator sources and DXC
   toolchain are unchanged; `XCL_TRANSLATED_CACHE=0` disables that disk cache.
+  Generated HLSL that differs only in comments or outer indentation shares one DXIL entry;
+  an existing exact-source entry is promoted without recompiling it.
   Loading a cached shader without split pieces reuses the file buffer, avoiding a second
   payload-sized allocation.
 - XCL saves an eligible driver blob when its pipeline takes at least 50 ms to build, even

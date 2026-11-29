@@ -850,23 +850,28 @@ fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows:
             Err(e) => direct_fallback("CS", &e),
         }
     }
+    let mut edited = false;
     if let Some([r, g, b]) = (stage == Stage::Pixel).then(|| debug_color(blob)).flatten() {
         t.hlsl = t.hlsl.replacen("    return xo;\n}", &format!("    xo.t0 = float4({r:.3}, {g:.3}, {b:.3}, 1.0);\n    return xo;\n}}"), 1);
+        edited = true;
     }
     // `XCL_DEBUG_LOD0=hash,…`: those pixel shaders sample at LOD 0 instead of with implicit
     // derivatives – tells derivative (helper lane) trouble apart from the rest
     if stage == Stage::Pixel && std::env::var("XCL_DEBUG_LOD0").is_ok_and(|v| v.split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).any(|h| h == crate::gpu::shader::fnv64(blob))) {
         t.hlsl = sample_at_lod0(&t.hlsl);
+        edited = true;
     }
     // `XCL_DEBUG_PS_SUB=hash:from=>to||from=>to…` (one pixel shader): every `from` in its HLSL
     // becomes `to`
     if let Some(v) = (stage == Stage::Pixel).then(|| std::env::var("XCL_DEBUG_PS_SUB").ok()).flatten() {
         if let Some(subs) = debug_subs(&v, crate::gpu::shader::fnv64(blob)) {
             apply_debug_subs(&mut t.hlsl, &subs, "XCL_DEBUG_PS_SUB");
+            edited = true;
         }
     }
     if let Some(subs) = &cs_subs {
         apply_debug_subs(&mut t.hlsl, subs, "XCL_DEBUG_CS_SUB");
+        edited = true;
     }
     // `XCL_DEBUG_PS_EXPR=hash:expression` (one pixel shader): its target 0 gets that HLSL
     // expression, e.g. `float4(xi.a1.rgb, 1)` – an input or a register made visible
@@ -875,8 +880,13 @@ fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows:
         (u64::from_str_radix(h.trim(), 16).ok()? == crate::gpu::shader::fnv64(blob)).then(|| e.to_string())
     }) {
         t.hlsl = t.hlsl.replacen("    if (!xcl_live) discard;\n    return xo;\n}", &format!("    xo.t0 = {expr};\n    return xo;\n}}"), 1);
+        edited = true;
     }
-    let dxil = dxc::compile_cached(&t.hlsl, "main", profile)?.0;
+    let dxil = if edited {
+        dxc::compile_cached_in(&dxc::cache_dir(), &t.hlsl, "main", profile)
+    } else {
+        dxc::compile_cached(&t.hlsl, "main", profile)
+    }?.0;
     if stage == Stage::Compute {
         note_compute_path(blob, if cs_subs.is_some() { "HLSL, with XCL_DEBUG_CS_SUB" } else { "HLSL" });
     }

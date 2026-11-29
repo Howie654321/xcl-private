@@ -1117,19 +1117,119 @@ pub(super) fn toolchain_identity() -> &'static str {
     })
 }
 
-/// FNV-1a 64 of the inputs that determine the DXIL.
+/// Generated sources shorter than this are keyed without comments and indentation. Above this
+/// threshold source length also selects DXC optimization flags, so the exact text stays in the key.
+const KEY_CODE_LINES_BELOW: usize = 1024 * 1024 - 64 * 1024;
+
 fn cache_key_for_toolchain(src: &str, entry: &str, profile: &str, toolchain: &str) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for part in [env!("CARGO_PKG_VERSION"), toolchain, profile, entry, src] {
-        for b in part.bytes().chain([0u8]) {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100_0000_01b3);
+    key_for_toolchain(src, entry, profile, toolchain, src.len() < KEY_CODE_LINES_BELOW && code_lines_keyable(src))
+}
+
+fn exact_key_for_toolchain(src: &str, entry: &str, profile: &str, toolchain: &str) -> u64 {
+    key_for_toolchain(src, entry, profile, toolchain, false)
+}
+
+fn code_lines_keyable(src: &str) -> bool {
+    if src.contains("__LINE__") || src.contains("??/") {
+        return false;
+    }
+    if src.lines().any(|line| line.trim_start().strip_prefix('#').is_some_and(|rest| rest.trim_start().starts_with("line"))) {
+        return false;
+    }
+    let bytes = src.as_bytes();
+    !bytes.iter().enumerate().any(|(i, &byte)| {
+        byte == b'\\' && {
+            let next = bytes[i + 1..].iter().position(|&n| !matches!(n, b' ' | b'\t' | 0x0b | 0x0c));
+            next.is_none_or(|n| matches!(bytes[i + 1 + n], b'\n' | b'\r'))
         }
+    })
+}
+
+fn key_for_toolchain(src: &str, entry: &str, profile: &str, toolchain: &str, code_lines: bool) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for part in [env!("CARGO_PKG_VERSION"), toolchain, profile, entry] {
+        h = fnv_bytes(h, part.bytes().chain([0]));
+    }
+    if code_lines {
+        h = fnv_bytes(h, b"code lines\0".iter().copied());
+        hash_code_lines(h, src)
+    } else {
+        fnv_bytes(h, src.bytes().chain([0]))
+    }
+}
+
+fn fnv_bytes(mut h: u64, bytes: impl Iterator<Item = u8>) -> u64 {
+    for byte in bytes {
+        h ^= byte as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
     }
     h
 }
 
+fn hash_code_lines(mut h: u64, src: &str) -> u64 {
+    let mut line = Vec::with_capacity(256);
+    let (mut block, mut string) = (false, false);
+    let flush = |h: &mut u64, line: &mut Vec<u8>| {
+        if let (Some(start), Some(end)) = (
+            line.iter().position(|b| !b.is_ascii_whitespace()),
+            line.iter().rposition(|b| !b.is_ascii_whitespace()),
+        ) {
+            *h = fnv_bytes(*h, line[start..=end].iter().copied().chain([b'\n']));
+        }
+        line.clear();
+    };
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if block {
+            if byte == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                block = false;
+                line.push(b' ');
+                i += 2;
+                continue;
+            }
+            if byte == b'\n' { flush(&mut h, &mut line); }
+            i += 1;
+            continue;
+        }
+        if string {
+            line.push(byte);
+            if byte == b'\\' {
+                if let Some(&next) = bytes.get(i + 1) {
+                    line.push(next);
+                    i += 2;
+                    continue;
+                }
+            } else if byte == b'"' || byte == b'\n' {
+                string = false;
+                if byte == b'\n' { line.pop(); flush(&mut h, &mut line); }
+            }
+            i += 1;
+            continue;
+        }
+        match byte {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+                line.push(b' ');
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => { block = true; i += 2; continue; }
+            b'"' => { string = true; line.push(byte); }
+            b'\n' => flush(&mut h, &mut line),
+            _ => line.push(byte),
+        }
+        i += 1;
+    }
+    flush(&mut h, &mut line);
+    h
+}
+
 pub(crate) fn cache_key(src: &str, entry: &str, profile: &str) -> u64 {
+    exact_key_for_toolchain(src, entry, profile, toolchain_identity())
+}
+
+pub(crate) fn generated_cache_key(src: &str, entry: &str, profile: &str) -> u64 {
     cache_key_for_toolchain(src, entry, profile, toolchain_identity())
 }
 
@@ -1345,7 +1445,7 @@ fn compile_cached_in_with<F>(dir: &Path, src: &str, entry: &str, profile: &str, 
 where
     F: FnOnce() -> Result<Vec<u8>, String>,
 {
-    compile_cached_in_observed(dir, src, entry, profile, cache_counters(), compile_one)
+    compile_cached_keyed(dir, src, cache_key(src, entry, profile), entry, profile, cache_counters(), compile_one)
 }
 
 const ERR_MAGIC: &[u8; 8] = b"XCLDXCE1";
@@ -1405,6 +1505,7 @@ fn store_error_file(file: &Path, key: u64, src_len: usize, reason: &str) {
     }
 }
 
+#[cfg(test)]
 fn compile_cached_in_observed<F>(
     dir: &Path,
     src: &str,
@@ -1416,7 +1517,21 @@ fn compile_cached_in_observed<F>(
 where
     F: FnOnce() -> Result<Vec<u8>, String>,
 {
-    let key = cache_key(src, entry, profile);
+    compile_cached_keyed(dir, src, cache_key(src, entry, profile), entry, profile, counters, compile_one)
+}
+
+fn compile_cached_keyed<F>(
+    dir: &Path,
+    src: &str,
+    key: u64,
+    entry: &str,
+    profile: &str,
+    counters: &CacheCounters,
+    compile_one: F,
+) -> Result<(Vec<u8>, bool), String>
+where
+    F: FnOnce() -> Result<Vec<u8>, String>,
+{
     let dir = normalized_cache_dir(dir);
     let file = dir.join(format!("{key:016x}.dxil"));
     let err_file = dir.join(format!("{key:016x}.err"));
@@ -1563,7 +1678,43 @@ pub fn in_cached_only() -> bool {
 }
 
 pub fn compile_cached(src: &str, entry: &str, profile: &str) -> Result<(Vec<u8>, bool), String> {
-    compile_cached_in(&cache_dir(), src, entry, profile)
+    compile_generated_in(&cache_dir(), src, entry, profile)
+}
+
+fn compile_generated_in(dir: &Path, src: &str, entry: &str, profile: &str) -> Result<(Vec<u8>, bool), String> {
+    compile_generated_in_with(dir, src, entry, profile, || compile(src, entry, profile, &[]))
+}
+
+fn compile_generated_in_with<F>(dir: &Path, src: &str, entry: &str, profile: &str, compile_one: F) -> Result<(Vec<u8>, bool), String>
+where
+    F: FnOnce() -> Result<Vec<u8>, String>,
+{
+    let key = generated_cache_key(src, entry, profile);
+    let legacy = cache_key(src, entry, profile);
+    if key != legacy {
+        let dir = normalized_cache_dir(dir);
+        let file = dir.join(format!("{key:016x}.dxil"));
+        let legacy_file = dir.join(format!("{legacy:016x}.dxil"));
+        let flight = cache_flight((dir.clone(), key));
+        let _guard = flight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(_process_guard) = process_cache_lock(&file) {
+            if let Some(bytes) = cached_file(&file).or_else(|| {
+                let bytes = cached_file(&legacy_file)?;
+                if std::fs::create_dir_all(&dir).is_ok() {
+                    let temporary = file.with_extension(format!("promote.tmp{}", std::process::id()));
+                    if std::fs::write(&temporary, &bytes).is_ok() {
+                        let _ = std::fs::rename(&temporary, &file);
+                    }
+                    let _ = std::fs::remove_file(temporary);
+                }
+                Some(bytes)
+            }) {
+                cache_counters().hits.fetch_add(1, Ordering::Relaxed);
+                return Ok((bytes, true));
+            }
+        }
+    }
+    compile_cached_keyed(dir, src, key, entry, profile, cache_counters(), compile_one)
 }
 
 #[cfg(test)]
@@ -1686,6 +1837,52 @@ mod cache_tests {
         assert_eq!(a, cache_key_for_toolchain("source", "main", "cs_6_6", "compiler-a/signer-a"));
         assert_ne!(a, cache_key_for_toolchain("source", "main", "cs_6_6", "compiler-b/signer-a"));
         assert_ne!(a, cache_key_for_toolchain("source", "main", "cs_6_6", "compiler-a/signer-b"));
+    }
+
+    #[test]
+    fn generated_cache_keys_ignore_only_comments_and_outer_indentation() {
+        let key = |src: &str| cache_key_for_toolchain(src, "main", "cs_6_6", "tc");
+        let a = "// generated\n[numthreads(1,1,1)]\nvoid main() {\n    // pc: 0000\n    uint x = 1; /* note */\n}\n";
+        let b = "// another header\n[numthreads(1,1,1)]\nvoid main() {\n  uint x = 1;\n}\n";
+        assert_eq!(key(a), key(b));
+        assert_ne!(key(a), key(&a.replace("uint x = 1", "uint x = 2")));
+        assert_ne!(key(a), key(&a.replace("uint x", "uint  x")), "spaces inside a code line remain semantic");
+        assert_ne!(exact_key_for_toolchain(a, "main", "cs_6_6", "tc"), exact_key_for_toolchain(b, "main", "cs_6_6", "tc"));
+    }
+
+    #[test]
+    fn generated_cache_keys_keep_line_sensitive_sources_exact() {
+        for source in [
+            "uint x = __LINE__;\n",
+            "#line 40\nuint x = 1;\n",
+            "uint x = 1; // continued \\\nuint y = 2;\n",
+            "uint x = 1; // trigraph ??/\nuint y = 2;\n",
+        ] {
+            assert!(!code_lines_keyable(source));
+            assert_ne!(cache_key_for_toolchain(source, "main", "cs_6_6", "tc"), cache_key_for_toolchain(&format!("// other\n{source}"), "main", "cs_6_6", "tc"));
+        }
+    }
+
+    #[test]
+    fn generated_cache_promotes_an_exact_legacy_entry_without_compiling() {
+        let dir = std::env::temp_dir().join(format!("xcl-dxil-key-promotion-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let source = "[numthreads(1,1,1)] void main() { /* old key */ }";
+        let expected = synthetic_dxil(31);
+        let (_, old_hit) = compile_cached_in_with(&dir, source, "main", "cs_6_6", || Ok(expected.clone())).unwrap();
+        assert!(!old_hit);
+        let calls = AtomicUsize::new(0);
+        let (promoted, hit) = compile_generated_in_with(&dir, source, "main", "cs_6_6", || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(synthetic_dxil(32))
+        }).unwrap();
+        assert!(hit);
+        assert_eq!(promoted, expected);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        let twin = source.replace("old key", "different comment");
+        let (shared, hit) = compile_generated_in_with(&dir, &twin, "main", "cs_6_6", || panic!("comment twin recompiled")).unwrap();
+        assert!(hit && shared == expected);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
