@@ -84,7 +84,7 @@ pub fn interval_valid(len_us: u32, high_refresh: bool) -> bool {
     if near(8333, 9) || near(25000, 25) {
         return high_refresh;
     }
-    near(16667, 16) || near(33333, 34) || near(50000, 49) || near(66667, 67)
+    near(16667, 16) || near(33333, 34) || near(41667, 42) || near(50000, 49) || near(66667, 67)
 }
 
 /// The first deadline `base + offset + k·interval` after `after`.
@@ -882,6 +882,15 @@ mod tests {
             assert_eq!(wait_frame_event_x(dev, 0, 200, std::ptr::null(), 0, &mut t), S_OK);
             assert_eq!(set_frame_interval_x(dev, std::ptr::null_mut(), 0, 0, 0), S_FALSE, "stops the clock");
         }
+    }
+
+    #[test]
+    fn interval_valid_accepts_24hz() {
+        assert!(interval_valid(41667, false));
+        assert!(interval_valid(41666, false));
+        assert!(interval_valid(16667, false));
+        assert!(!interval_valid(8333, false));
+        assert!(interval_valid(8333, true));
     }
 }
 
