@@ -55,6 +55,9 @@ pub enum Cmp {
 /// What the lowering needs from the DXIL module builder. Blocks are numbered in the order
 /// `new_block` creates them, the first being the entry; `And` / `Or` / `Xor` take `i1` or `i32`.
 pub trait Ir: Sink {
+    fn marker(&mut self, var: Var) -> Self::V {
+        self.undef(var)
+    }
     fn new_block(&mut self) -> usize;
     fn at(&mut self, block: usize);
     fn int(&mut self, v: u32) -> Self::V;
@@ -1351,8 +1354,8 @@ fn lower_with<I: Ir>(insts: &[Decoded], stage: Stage, wave64: bool, mut ir: I, s
         let id = ir.new_block();
         debug_assert_eq!(id, i);
     }
-    let num_marker = ir.undef(Var::S(0));
-    let bit_marker = ir.undef(Var::M(0));
+    let num_marker = ir.marker(Var::S(0));
+    let bit_marker = ir.marker(Var::M(0));
     let mut l = Lower {
         ssa: Ssa::new(preds.clone()),
         ir,

@@ -143,12 +143,18 @@ impl Sink for DxilIr {
         self.replaced.insert(old, new);
     }
     fn undef(&mut self, var: Var) -> Value {
-        let t = self.ty(var);
-        self.lw.s.m.undef(t)
+        match var {
+            Var::M(_) | Var::Scc => self.lw.s.m.i1c(false),
+            Var::S(_) | Var::V(_) => self.lw.s.m.i32c(0),
+        }
     }
 }
 
 impl Ir for DxilIr {
+    fn marker(&mut self, var: Var) -> Value {
+        let t = self.ty(var);
+        self.lw.s.m.undef(t)
+    }
     fn new_block(&mut self) -> usize {
         // not `Block(0)`: `Lw` keeps writing there (static samplers, scratch) until `finish`
         let b = self.lw.s.m.new_block();
@@ -461,8 +467,12 @@ pub fn compute_with(code: &[u8], cs: &super::CsInterface, o: KernelOptions) -> R
         off += d.len;
         insts.push(d);
     }
-    if insts.len() >= MAX_INSTS {
-        return Err(format!("program too large for the per-lane form ({} instructions >= {MAX_INSTS})", insts.len()));
+    let max_insts = std::env::var("XCL_PER_LANE_MAX_INSTS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(MAX_INSTS);
+    if insts.len() >= max_insts {
+        return Err(format!("program too large for the per-lane form ({} instructions >= {max_insts})", insts.len()));
     }
     crate::gpu::rdna2::resolve_far_jumps(&mut insts);
     if o.wave64 && o.split {
