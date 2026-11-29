@@ -1434,7 +1434,13 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
             let _ = fence::wait(&old.fence, old.value, &old.dev, Some(old.event), 1000);
         }
         crate::xlog_info!("D3D12.X: PresentX from another queue ({queue:#x}) – the XCL window's swap chain moves to it");
-        *guard = None;
+        // The old presenter goes with PRESENTER unlocked, and before the new swap chain is made
+        // (a window has one): its swap chain can hold the last reference to a queue the title
+        // released, and that queue's retirement (`quiesce_queue`) locks PRESENTER.
+        let old = guard.take();
+        drop(guard);
+        drop(old);
+        guard = PRESENTER.lock().unwrap();
     }
     if guard.is_none() {
         *guard = new_presenter(queue);

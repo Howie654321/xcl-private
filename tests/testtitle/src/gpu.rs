@@ -315,7 +315,8 @@ pub fn present_x_frame() -> Result<(), String> {
 
 /// `present_x_frame`'s frames, one per frame-clock origin, until `until` (None: one frame), each
 /// cleared to a colour of its own: a load that presents for as long as a run is timed
-/// (`scripts/smoke.ps1`, PresentMon). Returns how many were presented.
+/// (`scripts/smoke.ps1`, PresentMon). Returns how many were presented. Each call makes its own
+/// device and queue and lets them go at its end.
 pub fn present_frames(until: Option<std::time::Instant>) -> Result<u64, String> {
     unsafe {
         let dev = device()?;

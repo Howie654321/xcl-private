@@ -684,8 +684,7 @@ fn main() {
     check("D3D12.X: triangle rendered on the real GPU and read back (console + derived pipeline)", gpu::render_triangle);
     // `XCL_TESTTITLE_FRAME_SECONDS=n`: the PresentX check goes on presenting, a frame per
     // frame-clock origin, for n s – a load for `scripts/smoke.ps1` and PresentMon (a timed run,
-    // `XCL_RUN_SECONDS`, may end the title before they are over). On the one queue, as a title
-    // presents: presenting again from a second queue after the first one went hangs in XCL.
+    // `XCL_RUN_SECONDS`, may end the title before they are over).
     match std::env::var("XCL_TESTTITLE_FRAME_SECONDS").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&s| s > 0) {
         None => check("D3D12.X: frame clock + PresentX of the title's back buffer", gpu::present_x_frame),
         Some(secs) => check(&format!("D3D12.X: frame clock + PresentX of the title's back buffer, frames for {secs} s"), || {
@@ -696,6 +695,9 @@ fn main() {
             Ok(())
         }),
     }
+    // the device and queue of the check above are gone: the swap chain that held the last
+    // reference to that queue moves to this one (it hung XCL, its presenter's lock taken twice)
+    check("D3D12.X: PresentX from a new device and queue after the first ones were released", gpu::present_x_frame);
     check("D3D12.X: console device methods (placed title memory, DMA queue + list, page pools)", gpu::console_device_methods);
     check("D3D12.X: console command list memory methods (writes, timestamp, fill, copy, KickoffX, Wait32/64)", gpu::console_list_methods);
     check("D3D12.X: sparse VRAM buffer heaps (placed aliasing, persistent Map coherence, readback)", gpu::sparse_buffer_heap_coherence);
