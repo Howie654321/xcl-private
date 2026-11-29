@@ -1,7 +1,7 @@
 //! A test-only reader for the bitstream [`super::bitstream::BitWriter`]
-//! produces (unabbreviated records only), used to check record layouts
-//! that the validator and disassembler do not distinguish (e.g. atomic
-//! ordering codes the LLVM reader maps leniently).
+//! produces (both unabbreviated records and `DEFINE_ABBREV` abbreviated records),
+//! used to check record layouts that the validator and disassembler do not
+//! distinguish (e.g. atomic ordering codes the LLVM reader maps leniently).
 
 use super::module::{BinOp, Module, RmwOp};
 
@@ -10,6 +10,15 @@ pub(super) struct Block {
     pub id: u32,
     pub records: Vec<(u32, Vec<u64>)>,
     pub blocks: Vec<Block>,
+}
+
+#[derive(Clone, Debug)]
+enum AbOp {
+    Literal(u64),
+    Fixed(u32),
+    Vbr(u32),
+    ArrayFixed(u32),
+    ArrayVbr(u32),
 }
 
 impl Block {
@@ -57,6 +66,7 @@ impl Reader<'_> {
     }
     fn block(&mut self, id: u32, width: u32, end_bit: Option<usize>) -> Block {
         let mut blk = Block { id, ..Default::default() };
+        let mut abbrevs: Vec<Vec<AbOp>> = Vec::new();
         loop {
             if end_bit.is_none() && self.pos + width as usize > self.b.len() * 8 {
                 return blk;
@@ -77,13 +87,70 @@ impl Reader<'_> {
                     let end = self.pos + words * 32;
                     blk.blocks.push(self.block(sub, w, Some(end)));
                 }
+                2 => {
+                    let n = self.vbr(5);
+                    let mut ops = Vec::new();
+                    let mut i = 0;
+                    while i < n {
+                        if self.fixed(1) == 1 {
+                            ops.push(AbOp::Literal(self.vbr(8)));
+                            i += 1;
+                        } else {
+                            match self.fixed(3) {
+                                1 => {
+                                    ops.push(AbOp::Fixed(self.vbr(5) as u32));
+                                    i += 1;
+                                }
+                                2 => {
+                                    ops.push(AbOp::Vbr(self.vbr(5) as u32));
+                                    i += 1;
+                                }
+                                3 => {
+                                    assert_eq!(self.fixed(1), 0, "array element must be encoded");
+                                    match self.fixed(3) {
+                                        1 => ops.push(AbOp::ArrayFixed(self.vbr(5) as u32)),
+                                        2 => ops.push(AbOp::ArrayVbr(self.vbr(5) as u32)),
+                                        e => panic!("unsupported array elem encoding {e}"),
+                                    }
+                                    i += 2;
+                                }
+                                e => panic!("unsupported abbrev encoding {e}"),
+                            }
+                        }
+                    }
+                    abbrevs.push(ops);
+                }
                 3 => {
                     let code = self.vbr(6) as u32;
                     let n = self.vbr(6);
                     let ops = (0..n).map(|_| self.vbr(6)).collect();
                     blk.records.push((code, ops));
                 }
-                a => panic!("unexpected abbreviation id {a}"),
+                a => {
+                    let ab = abbrevs.get((a - 4) as usize).unwrap_or_else(|| panic!("unknown abbreviation id {a}"));
+                    let mut vals = Vec::new();
+                    for op in ab {
+                        match *op {
+                            AbOp::Literal(v) => vals.push(v),
+                            AbOp::Fixed(w) => vals.push(self.fixed(w)),
+                            AbOp::Vbr(w) => vals.push(self.vbr(w)),
+                            AbOp::ArrayFixed(w) => {
+                                let len = self.vbr(6);
+                                for _ in 0..len {
+                                    vals.push(self.fixed(w));
+                                }
+                            }
+                            AbOp::ArrayVbr(w) => {
+                                let len = self.vbr(6);
+                                for _ in 0..len {
+                                    vals.push(self.vbr(w));
+                                }
+                            }
+                        }
+                    }
+                    let code = vals[0] as u32;
+                    blk.records.push((code, vals[1..].to_vec()));
+                }
             }
         }
     }
@@ -141,6 +208,64 @@ fn a_shorter_binop_record_has_only_its_own_operands() {
     let root = parse(&m.to_bitcode("dxil-ms-dx", ""));
     let records = root.find(BLOCK_FUNCTION).unwrap().records_with(FUNC_CODE_INST_BINOP);
     assert_eq!(records, [&[1, 1, BinOp::Add as u64, 3][..], &[1, 2, BinOp::Xor as u64][..]]);
+}
+
+/// The abbreviated records decode to the operands the unabbreviated ones had, and a table
+/// of words is one `CST_CODE_DATA` record.
+#[test]
+fn abbreviated_records_decode_to_the_plain_layout() {
+    use super::module::Pred;
+    const BLOCK_CONSTANTS: u32 = 11;
+    const CST_CODE_DATA: u32 = 22;
+    const FUNC_CODE_INST_BR: u32 = 11;
+    const FUNC_CODE_INST_PHI: u32 = 16;
+    const FUNC_CODE_INST_LOAD: u32 = 20;
+    const FUNC_CODE_INST_GEP: u32 = 43;
+    const FUNC_CODE_INST_STORE: u32 = 44;
+    let words = [7, 0xDEAD_BEEF, 0, u32::MAX];
+    let mut m = Module::new();
+    m.define_entry("main");
+    let i32 = m.i32();
+    let arr = m.array(words.len() as u64, i32);
+    let init = m.const_data_i32(&words);
+    let table = m.global("table", arr, 0, Some(init), true, 4);
+    let lds = m.global("lds", arr, 3, None, false, 4);
+    let (zero, one) = (m.i32c(0), m.i32c(1));
+    let entry = m.entry_block();
+    let at = m.gep(table, &[zero, one]);
+    let v = m.load(at, 4);
+    let c = m.cmp(Pred::Eq, v, zero);
+    let (then, join) = (m.new_block(), m.new_block());
+    m.cond_br(c, then, join);
+    m.set_block(then);
+    m.br(join);
+    m.set_block(join);
+    let p = m.phi(i32);
+    m.add_incoming(p, v, entry);
+    m.add_incoming(p, one, then);
+    let to = m.gep(lds, &[zero, zero]);
+    m.store(to, p, 4);
+    m.ret();
+
+    let root = parse(&m.to_bitcode("dxil-ms-dx", ""));
+    let consts = root.find(BLOCK_CONSTANTS).unwrap();
+    assert_eq!(consts.records_with(CST_CODE_DATA), [&words.map(u64::from)[..]]);
+    let f = root.find(BLOCK_FUNCTION).unwrap();
+    let geps = f.records_with(FUNC_CODE_INST_GEP);
+    assert_eq!(geps.len(), 2);
+    // [inbounds, source type, pointer, indices...]
+    assert!(geps.iter().all(|r| r.len() == 5 && r[0] == 1), "{geps:?}");
+    // [pointer, type, align log2 + 1, volatile]
+    let loads = f.records_with(FUNC_CODE_INST_LOAD);
+    assert!(loads.len() == 1 && loads[0].len() == 4 && loads[0][2..] == [3, 0], "{loads:?}");
+    let stores = f.records_with(FUNC_CODE_INST_STORE);
+    assert!(stores.len() == 1 && stores[0].len() == 4 && stores[0][2..] == [3, 0], "{stores:?}");
+    let mut br_lens: Vec<usize> = f.records_with(FUNC_CODE_INST_BR).iter().map(|r| r.len()).collect();
+    br_lens.sort_unstable();
+    assert_eq!(br_lens, [1, 3]);
+    // [type, (signed relative value, block) per incoming edge]
+    let phis = f.records_with(FUNC_CODE_INST_PHI);
+    assert!(phis.len() == 1 && phis[0].len() == 5 && phis[0][2] == 0, "{phis:?}");
 }
 
 #[test]
