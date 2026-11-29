@@ -22,10 +22,44 @@ mod warm_library;
 pub(crate) mod warm_replay;
 
 pub(crate) fn warm_settings_key() -> u64 { warm_settings(std::env::vars_os()) }
+pub(crate) fn legacy_warm_settings_key() -> u64 { legacy_warm_settings(std::env::vars_os()) }
 
 // Driver and cache directory are keyed separately. Worker PIDs, title paths, scheduling
 // and observation settings do not affect the recipe the driver validates.
+fn semantic_pipeline_setting(name: &str) -> bool {
+    matches!(name,
+        "XCL_BAR_ALIVE" | "XCL_BAR_STATE" | "XCL_DEBUG_CS_SUB" | "XCL_DEBUG_LOD0" |
+        "XCL_DEBUG_MAGENTA" | "XCL_DEBUG_NO_CULL" | "XCL_DEBUG_NO_STENCIL" |
+        "XCL_DEBUG_PS_EXPR" | "XCL_DEBUG_PS_SUB" | "XCL_DIRECT_COMPACT" |
+        "XCL_DIRECT_COMPACT_NEST" | "XCL_DIRECT_DXIL" | "XCL_DIRECT_HUGE" |
+        "XCL_DIRECT_SPLIT_INSTRUCTIONS" | "XCL_DXIL_NO_OPT" | "XCL_HEAP_FLAT" |
+        "XCL_HEAP_WINDOWS" | "XCL_LDS_TOP" | "XCL_LINK_MEM" | "XCL_MEM_ACCESSORS" |
+        "XCL_MW" | "XCL_PAGE_ALIAS" | "XCL_PER_LANE" | "XCL_PIXEL" |
+        "XCL_RECOMP_DXIL" | "XCL_RECOMP_NO_STRUCTURED" | "XCL_SAFE_BARRIER" |
+        "XCL_SPLIT_WAVE64" | "XCL_WAVE64_SPIN" | "XCL_WT" | "XCL_X64_ALL_MASKS" |
+        "XCL_XC" | "XCL_XS" | "XCL_XW" | "XCL_X_FAIL" | "XCL_X_LDS_ORDER" |
+        "XCL_X_LDS_TOP" | "XCL_X_SLOT" | "XCL_X_SPIN" | "XCL_X_THREADS" | "XCL_X_WAVES")
+}
+
 fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> u64 {
+    let mut settings = Vec::new();
+    for (name, value) in vars {
+        let name = name.to_string_lossy().to_ascii_uppercase();
+        if semantic_pipeline_setting(&name) { settings.push((name, value.to_string_lossy().into_owned())); }
+    }
+    settings.sort();
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"xcl-pipeline-settings-v2\0");
+    for (name, value) in settings {
+        bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(value.as_bytes());
+    }
+    shader::fnv64(&bytes)
+}
+
+fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> u64 {
     let mut settings = Vec::new();
     for (name, value) in vars {
         let name = name.to_string_lossy().to_ascii_uppercase();
@@ -43,7 +77,7 @@ fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::O
             // how long binds wait and how many huge builds run at once, which builds keep a file,
             // the sync watchdogs, dumps, DRED, the network, thread dumps, placement retirement
             // and its log
-            "XCL_PSO_WAIT_MS" | "XCL_GFX_PSO_WAIT_MS" | "XCL_HUGE_PSO_CONCURRENCY" |
+            "XCL_PSO_WAIT_MS" | "XCL_GFX_PSO_WAIT_MS" |
             "XCL_HUGE_PSO_WANTED_CONCURRENCY" | "XCL_PSO_DISK_CACHE_MIN_MS" | "XCL_PREPARE_CACHE_ONLY" |
             "XCL_GPU_WAIT_TIMEOUT_MS" | "XCL_WAIT_TIMEOUT_MS" | "XCL_DUMP_TARGETS" | "XCL_DUMP_AFTER_S" |
             "XCL_THREAD_DUMP_AT" | "XCL_NETWORK" | "XCL_DRED" | "XCL_PLACE_RETIRE" | "XCL_PLACE_CHECK")
@@ -102,7 +136,18 @@ fn warm_settings_ignore_waits_watchdogs_and_traces_but_keep_pipeline_switches() 
     all.extend(left_out);
     assert_eq!(plain, key(&all));
     assert_ne!(plain, key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_PAGE_ALIAS", "1")]), "page alias stays in the key");
-    assert_ne!(plain, key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_TRACEX", "1")]), "only the XCL_TRACE_ family is a prefix");
+    assert_eq!(plain, key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_TRACEX", "1")]), "unknown diagnostics stay cache-neutral until reviewed");
+}
+
+#[cfg(test)]
+#[test]
+fn warm_settings_are_canonical_and_only_hash_semantic_switches() {
+    let key = |entries: &[(&str, &str)]| warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())));
+    let a = key(&[("XCL_HEAP_WINDOWS", "1"), ("xcl_direct_dxil", "all")]);
+    let b = key(&[("XCL_DIRECT_DXIL", "all"), ("XCL_HEAP_WINDOWS", "1")]);
+    assert_eq!(a, b);
+    assert_ne!(a, key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_HEAP_WINDOWS", "1")]));
+    assert_eq!(a, key(&[("XCL_HEAP_WINDOWS", "1"), ("XCL_DIRECT_DXIL", "all"), ("XCL_NEW_LOG", "yes")]));
 }
 
 /// `--iface`: how console programs connect to their DXBC signatures (hypothesis checks for
@@ -3009,7 +3054,7 @@ pub(crate) fn prepare_for_launch(root: &Path, progress: &LaunchPreparation) -> R
     let cache_only = std::env::var("XCL_PREPARE_CACHE_ONLY").is_ok_and(|v| v.trim() == "1");
     let summary = pso_corpus::summary(root)?;
     if let Some(corpus) = &summary {
-        if warm_library::reuse(corpus, &progress.adapter) {
+        if warm_library::reuse(corpus, &progress.adapter, cache_only) {
             let (graphics, compute) = corpus.counts();
             let total = graphics.checked_add(compute).ok_or("Pipeline corpus count overflow")?;
             progress.begin_corpus(total);
