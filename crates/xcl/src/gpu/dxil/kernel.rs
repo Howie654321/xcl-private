@@ -327,7 +327,12 @@ fn translate_on_this_thread(
         return Err("graphics whole-wave reduction needs the HLSL path".into());
     }
     let mut lw = Lw::new(&cfg.insts, &leaders, o, &entry);
-    lw.rodata = rodata;
+    // In non-kernel entries, constant data after the program is only reachable via `s_getpc_b64`
+    // (which supplies `CODE_ADDRESS_HI`). Without `s_getpc_b64`, probing every loaded dword against
+    // `xcl_rodata` is dead code (~15% IR bloat on large wave32 compute shaders).
+    if kernel || cfg.insts.iter().any(|d| d.inst.name == "S_GETPC_B64") {
+        lw.rodata = rodata;
+    }
     let uses_lds = lw.lds.is_some();
     let res = lw.res;
     let io = lw.init.io.expect("the I/O buffer");
