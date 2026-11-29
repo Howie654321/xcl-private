@@ -10,8 +10,11 @@ $runDir = Join-Path $fixture 'run'
 $null = New-Item -ItemType Directory -Path $runDir
 $mockLog = Join-Path $runDir 'mock.log'
 $mockReport = Join-Path $runDir 'report.json'
+$prepareValue = Join-Path $runDir 'prepare.txt'
 $outDir1 = Join-Path $fixture 'artifacts1'
 $outDir2 = Join-Path $fixture 'artifacts2'
+$previousPrepare = $env:XCL_PREPARE
+$hadPrepare = Test-Path Env:XCL_PREPARE
 
 try {
     # Generate mock log and report
@@ -30,13 +33,17 @@ try {
     @"
 @echo off
 echo Running mock game...
+echo %XCL_PREPARE% >"$prepareValue"
 echo Log: $mockLog
 exit /b 0
 "@ | Set-Content -LiteralPath $mockXcl -Encoding Ascii
 
     # Run 1: with report.json present
+    $env:XCL_PREPARE = '1'
     $output1 = & $runner -Game $gameDir -Xcl $mockXcl -Seconds 5 -OutDir $outDir1 -Title 'MockRun1'
     if ($LASTEXITCODE -ne 0) { throw "smoke.ps1 exited with code $LASTEXITCODE on run 1" }
+    if ((Get-Content $prepareValue -Raw).Trim() -ne '0') { throw 'smoke did not disable startup preparation' }
+    if ($env:XCL_PREPARE -ne '1') { throw 'smoke changed the caller''s XCL_PREPARE value' }
 
     if (-not (Test-Path (Join-Path $outDir1 'xcl.log'))) { throw 'run 1 did not preserve xcl.log' }
     if (-not (Test-Path (Join-Path $outDir1 'report.json'))) { throw 'run 1 did not preserve report.json' }
@@ -67,6 +74,7 @@ exit /b 0
 
     Write-Host "test-smoke-artifacts: all assertions passed successfully."
 } finally {
+    if ($hadPrepare) { $env:XCL_PREPARE = $previousPrepare } else { Remove-Item Env:XCL_PREPARE -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $fixture) {
         Remove-Item -LiteralPath $fixture -Recurse -Force
     }

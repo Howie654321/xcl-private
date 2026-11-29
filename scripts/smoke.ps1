@@ -8,7 +8,8 @@
 # (trimmed, UTF-8), not the name itself, so PR descriptions do not name anyone's copy of a game (#677);
 # -Title prints the given label instead. Use the same one for the main and the PR run.
 #
-# Networking is off (XCL_NETWORK=0). Build first: cargo build --release -p xcl
+# Networking and startup preparation are off (XCL_NETWORK=0, XCL_PREPARE=0). Smoke exercises the
+# runtime/JIT path; test full ahead-of-time preparation separately. Build first: cargo build --release -p xcl
 param(
     [Parameter(Mandatory = $true)][string]$Game,
     [int]$Seconds = 60,
@@ -53,6 +54,7 @@ $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true
 $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
 $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+$psi.EnvironmentVariables['XCL_PREPARE'] = '0'
 $p = New-Object System.Diagnostics.Process
 $p.StartInfo = $psi
 $env:XCL_NETWORK = '0'
