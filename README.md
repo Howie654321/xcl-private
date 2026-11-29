@@ -361,7 +361,7 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   toolchain are unchanged; `XCL_TRANSLATED_CACHE=0` disables that disk cache.
   Loading a cached shader without split pieces reuses the file buffer, avoiding a second
   payload-sized allocation.
-- XCL saves an eligible driver blob when its pipeline takes at least 250 ms to build, even
+- XCL saves an eligible driver blob when its pipeline takes at least 50 ms to build, even
   after the bounded in-memory blob cache fills. This is off by default on AMD;
   `XCL_PSO_DISK_CACHE=1` forces it on, and `XCL_PSO_DISK_CACHE=0` disables it elsewhere.
   Compute blobs with different ordered static-sampler root signatures use separate entries.
