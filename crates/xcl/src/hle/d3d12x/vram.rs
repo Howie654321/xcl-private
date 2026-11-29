@@ -724,6 +724,7 @@ pub(super) fn forget_tracked_after_resource_release(
     }
 }
 
+#[cfg(test)]
 fn forget_resource_backing(resource: usize) {
     let _ = forget_for_recycle(resource, false);
 }
