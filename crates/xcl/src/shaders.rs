@@ -2785,8 +2785,12 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
     let workers = prepare_workers();
     let history = progress.history_only && corpus.is_none();
     let extra_compute = history.then(compute_preload_source_floor).flatten();
+    let order = history.then(|| {
+        let text = std::fs::read_to_string(progress.shared_history("used-pipelines", "txt")).unwrap_or_default();
+        crate::hle::d3d12x::pso_async::parse_used_pipeline_order(&text)
+    }).unwrap_or_default();
     let used = history.then(|| {
-        let mut used = parse_pipeline_keys(&std::fs::read_to_string(progress.shared_history("used-pipelines", "txt")).unwrap_or_default());
+        let mut used: HashSet<_> = order.keys().copied().collect();
         let indirect = crate::hle::d3d12x::real::earlier_indirect_split_records();
         let previous = used.len();
         // Indirect use also happens after the compute shell's first-use callback. Include
@@ -2810,13 +2814,14 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
         // a pack: its stages here, its compute pipelines in worker processes (the driver builds
         // about two pipelines at a time for one process, whatever the processors)
         let result = if (workers > 1 || history) && matches!(input, Input::Pack { .. }) {
-            let indices = Mutex::new(Vec::new());
+            let ranked = Mutex::new(Vec::new());
             precompile(input, usize::MAX, windows, None, only, false, used.as_ref(), None, None,
-                std::time::Instant::now(), Some(progress), coverage.as_ref(), Some(ComputeRecords::Collect(&indices)))
+                std::time::Instant::now(), Some(progress), coverage.as_ref(), Some(ComputeRecords::Collect(&ranked, &order)))
                 .and_then(|()| {
                     if progress.cancel.load(Ordering::Relaxed) { return Err("Shader preparation cancelled".into()); }
-                    let mut indices = indices.into_inner().unwrap();
-                    indices.sort_unstable();
+                    let mut ranked = ranked.into_inner().unwrap();
+                    ranked.sort_unstable();
+                    let indices: Vec<_> = ranked.into_iter().map(|(_, index)| index).collect();
                     pipelines_in_workers(&pack, windows, workers, &indices, progress, history)
                 })
         } else {
@@ -2858,7 +2863,7 @@ const COMPUTE_RECORDS: &str = "XCL_PRECOMPILE_COMPUTE_RECORDS";
 
 #[derive(Clone, Copy)]
 enum ComputeRecords<'a> {
-    Collect(&'a Mutex<Vec<usize>>),
+    Collect(&'a Mutex<Vec<(usize, usize)>>, &'a HashMap<u64, usize>),
     Work(&'a [usize]),
 }
 
@@ -2870,12 +2875,14 @@ fn compute_worker_records(records: usize) -> Result<Option<Vec<usize>>, String> 
 }
 
 fn parse_compute_worker_records(bytes: &[u8], records: usize) -> Result<Vec<usize>, String> {
-    let indices: Vec<_> = bytes.chunks_exact(8)
-        .map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize).collect();
-    if bytes.len() % 8 != 0 || indices.is_empty() || indices.last().is_some_and(|&i| i >= records)
-        || !indices.windows(2).all(|pair| pair[0] < pair[1])
-    {
-        return Err("Invalid compute worker record list".into());
+    let invalid = || "Invalid compute worker record list".to_owned();
+    if bytes.is_empty() || bytes.len() % 8 != 0 { return Err(invalid()); }
+    let mut seen = HashSet::new();
+    let mut indices = Vec::with_capacity(bytes.len() / 8);
+    for chunk in bytes.chunks_exact(8) {
+        let index = usize::try_from(u64::from_le_bytes(chunk.try_into().unwrap())).map_err(|_| invalid())?;
+        if index >= records || !seen.insert(index) { return Err(invalid()); }
+        indices.push(index);
     }
     Ok(indices)
 }
@@ -3564,6 +3571,8 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                     record_done();
                     continue;
                 };
+                // Journaled first uses lead, then other recorded uses, then size-only candidates.
+                let mut rank = usize::MAX;
                 if let Some(selected) = selected {
                     let keys = selected_keys(&blob, selected);
                     if keys.is_empty() {
@@ -3572,6 +3581,9 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                             continue;
                         }
                     } else {
+                        if let Some(ComputeRecords::Collect(_, order)) = compute_records {
+                            rank = keys.iter().filter_map(|key| order.get(key).copied()).min().unwrap_or(usize::MAX - 1);
+                        }
                         matched.lock().unwrap().extend(keys);
                     }
                 }
@@ -3602,8 +3614,8 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                             Ok(false) => {}
                         }
                     }
-                    if let Some(ComputeRecords::Collect(indices)) = compute_records {
-                        indices.lock().unwrap().push(i);
+                    if let Some(ComputeRecords::Collect(ranked, _)) = compute_records {
+                        ranked.lock().unwrap().push((rank, i));
                     }
                     match recomp::pso::console_to_dxil_in(&blob, recomp::pso::Stage::Compute, 0, split, windows) {
                         Ok(c) => {
@@ -4363,12 +4375,13 @@ mod tests {
     use crate::gpu::xbox::tests::{fssm, sample, CODE};
 
     #[test]
-    fn compute_worker_lists_must_be_sorted_unique_and_inside_the_pack() {
+    fn compute_worker_lists_preserve_order_and_require_unique_in_range_indices() {
         let bytes = |indices: &[u64]| indices.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>();
         assert_eq!(parse_compute_worker_records(&bytes(&[2, 5, 8]), 9).unwrap(), vec![2, 5, 8]);
         assert!(parse_compute_worker_records(&bytes(&[2, 5, 8]), 8).is_err());
         assert!(parse_compute_worker_records(&bytes(&[2, 2]), 9).is_err());
-        assert!(parse_compute_worker_records(&bytes(&[5, 2]), 9).is_err());
+        assert_eq!(parse_compute_worker_records(&bytes(&[5, 2]), 9).unwrap(), vec![5, 2]);
+        assert!(parse_compute_worker_records(&bytes(&[9, 2]), 9).is_err());
         assert!(parse_compute_worker_records(&bytes(&[2])[..7], 9).is_err());
     }
 

@@ -4626,6 +4626,10 @@ pub fn earlier_used_keys() -> std::collections::HashSet<u64> {
     used::parse(&std::fs::read_to_string(crate::gpu::recomp::dxc::cache_dir().join(used_pipelines_name())).unwrap_or_default())
 }
 
+pub(crate) fn parse_used_pipeline_order(text: &str) -> std::collections::HashMap<u64, usize> {
+    used::parse_ranked(text)
+}
+
 /// Ask the used-pipeline writer to finish without ever joining it unboundedly.
 pub fn shutdown_used() {
     used::shutdown(std::time::Duration::from_millis(500));
