@@ -47,8 +47,6 @@ const SHADING_RATE_SOURCE: u32 = 0x100_0000;
 /// D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY, END_ONLY
 const BEGIN_ONLY: u32 = 1;
 const END_ONLY: u32 = 2;
-/// subresources of one barrier's range named one by one at most (more: all of the texture)
-const RANGE_MOST: usize = 64;
 
 /// Whether the title's barrier groups become transitions (`XCL_BARRIER_GROUPS`, on unless "0").
 pub(super) fn enabled() -> bool {
@@ -103,7 +101,7 @@ pub(super) fn subresources(range: [u32; 6], mips: u32, array: u32, planes: u32) 
     let s = first_slice.min(array)..first_slice.saturating_add(n_slices.max(1)).min(array);
     let p = first_plane.min(planes)..first_plane.saturating_add(n_planes.max(1)).min(planes);
     let count = m.len() * s.len() * p.len();
-    if count == (mips * array * planes) as usize || count > RANGE_MOST {
+    if count == (mips * array * planes) as usize {
         return None;
     }
     let mut out = Vec::with_capacity(count);
@@ -521,8 +519,10 @@ mod tests {
         assert_eq!(subresources([0, 1, 0, 0, 0, 0], 1, 1, 1), None, "no slices and planes named: one of each");
         // past the texture: what there is of it
         assert_eq!(subresources([2, 8, 0, 1, 0, 1], 4, 1, 1), Some(vec![2, 3]));
-        // more than are named one by one: all
-        assert_eq!(subresources([0, 1, 0, 100, 0, 1], 2, 100, 1), None);
+        // large partial ranges stay exact instead of widening to ALL_SUBRESOURCES
+        assert_eq!(subresources([0, 1, 0, 65, 0, 1], 2, 66, 1), Some((0..130).step_by(2).collect()));
+        assert_eq!(subresources([0, 1, 0, 100, 0, 1], 2, 100, 1), Some((0..200).step_by(2).collect()));
+        assert_eq!(subresources([0, 2, 0, 66, 0, 1], 2, 66, 1), None, "genuine full range uses ALL");
     }
 
     fn t(res: usize, layout: (u32, u32), access: (u32, u32)) -> Texture {
