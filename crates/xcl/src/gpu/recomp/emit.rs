@@ -735,6 +735,12 @@ impl Em {
         self.upper.as_ref().is_some_and(|u| u.shadows.iter().any(|&(_, l)| l >= 32))
     }
 
+    /// A wave64 VS / PS needs `xcl_hw32` only when a read replaces an absent upper lane with a
+    /// proven constant in 32-lane hardware waves.
+    fn upper_const(&self) -> bool {
+        self.upper.as_ref().is_some_and(|u| u.reads.values().any(|r| matches!(r, Read::Const(_))))
+    }
+
     /// `ballot` of the program's wave (both halves' words in the split form, the helper lanes'
     /// bits in a pixel shader).
     fn ballot_fn(&self) -> &'static str {
@@ -4143,9 +4149,9 @@ impl Em {
                 }
                 let rla = self.rla_uniform_fn();
                 let read = format!("{rla}({a}, {b} & {wmask}u)");
-                // wave64 VS / PS (`upper_lanes`): replace absent upper lanes with known values;
+                // VS / PS (`upper_lanes`): replace absent upper lanes with known values (wave64);
                 // read a spill slot from its shadow when its physical lane was not launched
-                let slot = super::upper_lanes::slot(d);
+                let slot = super::upper_lanes::slot_for(d, self.opt.wave64);
                 match (self.upper.as_ref().and_then(|u| u.reads.get(&d.pc)).copied(), slot) {
                     (Some(Read::Const(c)), Some(_)) => self.line(&format!("uint {t} = {c:#010x}u; if (!xcl_hw32) {t} = {read};")),
                     (Some(Read::Const(c)), None) => {
@@ -4168,7 +4174,7 @@ impl Em {
                     let v = self.vreg(*n);
                     self.line(&format!("if (lane_id == ({b} & {wmask}u)) {v} = {a};"));
                     // a spill slot some read takes from its shadow (`upper_lanes`)
-                    let slot = super::upper_lanes::slot(d).filter(|s| self.upper.as_ref().is_some_and(|u| u.shadows.contains(s)));
+                    let slot = super::upper_lanes::slot_for(d, self.opt.wave64).filter(|s| self.upper.as_ref().is_some_and(|u| u.shadows.contains(s)));
                     if let Some((v, l)) = slot {
                         self.line(&format!("xcl_sh{v}_{l} = {a};"));
                     }
@@ -4977,8 +4983,10 @@ static uint xcl_cap = 1u << 16;
             self.x64_prelude(&mut h);
         }
         if let Some(u) = &self.upper {
-            // wave64 VS / PS missing-lane values (`upper_lanes`)
-            h.push_str("static bool xcl_hw32 = false;\n");
+            // VS / PS missing-lane values and spill shadows (`upper_lanes`)
+            if self.upper_const() {
+                h.push_str("static bool xcl_hw32 = false;\n");
+            }
             if self.upper_presence() {
                 h.push_str("static uint2 xcl_present = uint2(0u, 0u); // physical lanes (PS: whole live quads)\n");
             }
@@ -5068,7 +5076,7 @@ static uint xcl_cap = 1u << 16;
                 out_struct(&mut h, "XclOut", &vs.outputs);
                 h.push_str("XclOut main(XclIn xi)\n{\n    XclOut xo = (XclOut)0;\n");
                 h.push_str(if self.opt.wave64 { "    lane_id = WaveGetLaneIndex();\n" } else { "    uint xcl_hw_lane = WaveGetLaneIndex();\n    xcl_w32 = WaveGetLaneCount() > 32u;\n    xcl_half = xcl_w32 ? xcl_hw_lane >> 5 : 0u;\n    lane_id = xcl_hw_lane & 31u;\n" });
-                if self.upper.is_some() {
+                if self.upper_const() {
                     h.push_str("    xcl_hw32 = WaveGetLaneCount() < 64u;\n");
                 }
                 if self.upper_presence() {
@@ -5488,7 +5496,7 @@ static uint xcl_cap = 1u << 16;
                 }
                 h.push_str("    bool xcl_live = false;\n");
                 h.push_str(if self.opt.wave64 { "    lane_id = WaveGetLaneIndex();\n" } else { "    uint xcl_hw_lane = WaveGetLaneIndex();\n    xcl_w32 = WaveGetLaneCount() > 32u;\n    xcl_half = xcl_w32 ? xcl_hw_lane >> 5 : 0u;\n    lane_id = xcl_hw_lane & 31u;\n" });
-                if self.upper.is_some() {
+                if self.upper_const() {
                     h.push_str("    xcl_hw32 = WaveGetLaneCount() < 64u;\n");
                 }
                 if self.upper_presence() {
