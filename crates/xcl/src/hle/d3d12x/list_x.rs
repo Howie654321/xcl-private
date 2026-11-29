@@ -2588,17 +2588,21 @@ pub fn log_sync_state(at: &str) {
 /// Diagnostic (`XCL_SYNC_TRACE=1`): the last sync events in the order XCL made them.
 static SYNC_TRACE: Mutex<std::collections::VecDeque<(u64, String)>> = Mutex::new(std::collections::VecDeque::new());
 
-fn sync_trace_on() -> bool {
+pub(super) fn sync_trace_on() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("XCL_SYNC_TRACE").is_ok_and(|v| v.trim() == "1"));
     *ON
+}
+
+pub(super) fn sync_trace_micros() -> u64 {
+    static T0: LazyLock<Instant> = LazyLock::new(Instant::now);
+    T0.elapsed().as_micros() as u64
 }
 
 fn sync_trace(what: impl FnOnce() -> String) {
     if !sync_trace_on() {
         return;
     }
-    static T0: LazyLock<Instant> = LazyLock::new(Instant::now);
-    let t = T0.elapsed().as_micros() as u64;
+    let t = sync_trace_micros();
     let w = what();
     let mut g = SYNC_TRACE.lock().unwrap();
     if g.len() >= 1500 {
@@ -2693,7 +2697,7 @@ pub(super) fn dump_device_removal_sync_trace() {
         }
     };
     let last = tail.first().map_or(0, |(t, _)| *t);
-    crate::xlog_warn!("SYNC TRACE (device removal): last {} events, the last at 0:", tail.len());
+    crate::xlog_warn!("SYNC TRACE (device removal): last {} events, the last at 0 ({last} us trace time):", tail.len());
     for (t, event) in tail.into_iter().rev() {
         crate::xlog_warn!("SYNC {:>9.3} {event}", (t as f64 - last as f64) / 1000.0);
     }
@@ -4519,6 +4523,9 @@ unsafe fn try_split_for_wait(list: *mut c_void, placement: WaitPlacement) -> Opt
             }
         }
         sync_trace(|| format!("recorded wait split #{n} after {why}: producer list {list:p}, continuation {next_pc:p}"));
+        if n <= 2 {
+            real::report_debug_error_counts(n);
+        }
     }
     if n <= 4 || (n.is_power_of_two() && n <= 256) {
         crate::xlog_info!("D3D12.X: split command list (type {}) around mid-list Wait after {why} (#{n})", list_type(next_pc).0);

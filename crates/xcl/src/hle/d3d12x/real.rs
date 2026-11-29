@@ -1001,9 +1001,15 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
         STREAM_TEXTURE_LEVELS.store(vendor == 0x10de && (1..=(8 << 30)).contains(&dedicated_memory), Ordering::Release);
         if debug {
             // the debug layer's messages into XCL's log (they otherwise go to a debugger only)
-            if let Ok(q) = device.cast::<ID3D12InfoQueue1>() {
+            match device.cast::<ID3D12InfoQueue1>().and_then(|q| {
                 let mut cookie = 0u32;
-                let _ = q.RegisterMessageCallback(Some(debug_message), D3D12_MESSAGE_CALLBACK_FLAG_NONE, std::ptr::null_mut(), &mut cookie);
+                q.RegisterMessageCallback(Some(debug_message), D3D12_MESSAGE_CALLBACK_FLAG_NONE, std::ptr::null_mut(), &mut cookie)
+            }) {
+                Ok(()) => {
+                    DEBUG_CALLBACK_REGISTERED.store(true, Ordering::Release);
+                    crate::xlog_info!("D3D12: title device validation callback registered");
+                }
+                Err(e) => crate::xlog_warn!("D3D12: title device validation callback unavailable ({:#x})", e.code().0 as u32),
             }
         }
         open_uma(&device, allow_driver_remap);
@@ -1026,6 +1032,72 @@ pub(super) fn prefers_streamed_texture_levels() -> bool {
     STREAM_TEXTURE_LEVELS.load(Ordering::Acquire)
 }
 
+#[derive(Clone)]
+struct RecentDebugError {
+    at: u64,
+    thread: u32,
+    severity: i32,
+    id: i32,
+    occurrence: u64,
+    message: Arc<str>,
+}
+
+#[derive(Clone, Default)]
+struct DebugErrors {
+    recent: VecDeque<RecentDebugError>,
+    by_id: HashMap<i32, (u64, RecentDebugError)>,
+    observed: u64,
+    untracked_id: u64,
+}
+
+static DEBUG_ERRORS: LazyLock<Mutex<DebugErrors>> = LazyLock::new(|| Mutex::new(DebugErrors::default()));
+static DEBUG_CALLBACK_REGISTERED: AtomicBool = AtomicBool::new(false);
+static MISSED_DEBUG_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn report_debug_error_counts(split: u64) {
+    if !DEBUG_CALLBACK_REGISTERED.load(Ordering::Acquire) {
+        return;
+    }
+    let at = super::list_x::sync_trace_micros();
+    let (mut counts, observed, untracked_id) = match DEBUG_ERRORS.try_lock() {
+        Ok(errors) => (errors.by_id.iter().map(|(&id, (count, _))| (id, *count)).collect::<Vec<_>>(),
+            errors.observed, errors.untracked_id),
+        Err(_) => {
+            crate::xlog_warn!("D3D12 validation at wait split #{split} ({at} us trace time): counts unavailable");
+            return;
+        }
+    };
+    counts.sort_unstable();
+    crate::xlog_warn!("D3D12 validation at wait split #{split} ({at} us trace time): {observed} errors, {} missed on lock contention, {untracked_id} beyond ID capacity, counts {counts:?}",
+        MISSED_DEBUG_ERRORS.load(Ordering::Relaxed));
+}
+
+fn report_recent_debug_errors(at: u64) {
+    let errors = match DEBUG_ERRORS.try_lock() {
+        Ok(errors) => errors.clone(),
+        Err(_) => {
+            crate::xlog_warn!("D3D12 validation at removal: recent errors unavailable");
+            return;
+        }
+    };
+    crate::xlog_warn!("D3D12 validation at removal ({at} us trace time): {} errors, {} recent, {} overwritten, {} missed on lock contention, {} beyond ID capacity",
+        errors.observed, errors.recent.len(), errors.observed - errors.recent.len() as u64,
+        MISSED_DEBUG_ERRORS.load(Ordering::Relaxed), errors.untracked_id);
+    let log_error = |kind: &str, error: &RecentDebugError| {
+        let delta_ms = (error.at as f64 - at as f64) / 1000.0;
+        crate::xlog_warn!("D3D12 validation {kind} (id {}, severity {}, occurrence {}, {delta_ms:+.3} ms from removal, thread {}): {}",
+            error.id, error.severity, error.occurrence, error.thread, error.message);
+    };
+    for error in &errors.recent {
+        log_error("recent", error);
+    }
+    let mut last_by_id: Vec<_> = errors.by_id.values().collect();
+    last_by_id.sort_unstable_by_key(|(_, error)| error.id);
+    for (_, error) in last_by_id {
+        log_error("last by ID", error);
+    }
+}
+
 /// A debug layer message: errors and warnings into the log – the first 8 of each message id
 /// (3 000 in all). One cap for all of them (200) was used up in seconds by two per-frame state
 /// errors of a retail game, long before the message that came with its device removal.
@@ -1035,15 +1107,45 @@ unsafe extern "system" fn debug_message(_category: D3D12_MESSAGE_CATEGORY, sever
     if severity.0 > D3D12_MESSAGE_SEVERITY_WARNING.0 {
         return;
     }
-    {
-        let mut g = PER_ID.lock().unwrap();
-        let n = g.get_or_insert_with(HashMap::new).entry(id.0).or_insert(0);
-        *n += 1;
-        if *n > 8 {
-            return;
+    if severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 && super::list_x::sync_trace_on() {
+        let at = super::list_x::sync_trace_micros();
+        if let Ok(mut errors) = DEBUG_ERRORS.try_lock() {
+            let bytes: &[u8] = if text.is_null() { &[] } else { text.as_bytes() };
+            let message = String::from_utf8_lossy(&bytes[..bytes.len().min(2048)]);
+            errors.observed += 1;
+            let error = RecentDebugError {
+                at,
+                thread: windows_sys::Win32::System::Threading::GetCurrentThreadId(),
+                severity: severity.0,
+                id: id.0,
+                occurrence: errors.observed,
+                message: Arc::from(message.as_ref()),
+            };
+            if let Some((count, last)) = errors.by_id.get_mut(&id.0) {
+                *count += 1;
+                if error.at >= last.at {
+                    *last = error.clone();
+                }
+            } else if errors.by_id.len() < 128 {
+                errors.by_id.insert(id.0, (1, error.clone()));
+            } else {
+                errors.untracked_id += 1;
+            }
+            if errors.recent.len() == 32 {
+                errors.recent.pop_front();
+            }
+            errors.recent.push_back(error);
+        } else {
+            MISSED_DEBUG_ERRORS.fetch_add(1, Ordering::Relaxed);
         }
     }
-    if N.fetch_add(1, Ordering::Relaxed) >= 3000 {
+    let occurrence = {
+        let mut g = PER_ID.lock().unwrap();
+        let n = g.get_or_insert_with(HashMap::new).entry(id.0).or_insert(0);
+        *n = n.saturating_add(1);
+        *n
+    };
+    if occurrence > 8 || N.fetch_add(1, Ordering::Relaxed) >= 3000 {
         return;
     }
     let t = if text.is_null() { String::new() } else { String::from_utf8_lossy(text.as_bytes()).into_owned() };
@@ -12247,12 +12349,17 @@ pub fn log_device_removed() {
     if DONE.swap(true, Ordering::AcqRel) {
         return;
     }
+    let validation_at = (DEBUG_CALLBACK_REGISTERED.load(Ordering::Acquire) && super::list_x::sync_trace_on())
+        .then(super::list_x::sync_trace_micros);
     crate::xlog_error!("D3D12 device removed: {:#x} {}", e.code().0 as u32, e.message());
     // (to rule the system's memory in or out: a removal with no fault of the GPU's had 30 GB of
     // commit left)
     let (commit, limit) = crate::host::system_commit();
     if limit != 0 {
         crate::xlog_error!("system commit at the removal: {} of {} MB ({} MB left)", commit >> 20, limit >> 20, limit.saturating_sub(commit) >> 20);
+    }
+    if let Some(at) = validation_at {
+        report_recent_debug_errors(at);
     }
     super::list_x::dump_device_removal_sync_trace();
     unsafe {
