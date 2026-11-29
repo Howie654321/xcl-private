@@ -106,6 +106,26 @@ pub fn local_segment() -> Option<Segment> {
     video_memory(super::real::device_raw()).0
 }
 
+/// The commit Windows charges for the process's D3D12 heaps: both DXGI segments less the coherent
+/// UMA windows that DXGI already counts alongside `"UMA window"` on `Kind::Commit`; 0 when either
+/// DXGI segment is unknown.
+fn heap_charge(local: Option<Segment>, non_local: Option<Segment>, uma_dxgi_shared: u64) -> u64 {
+    match (local, non_local) {
+        (Some(l), Some(n)) => l.usage.saturating_add(n.usage).saturating_sub(uma_dxgi_shared),
+        _ => 0,
+    }
+}
+
+/// Where DXGI counts coherent system-memory UMA windows: non-local on a discrete GPU, or local on
+/// a single-segment adapter (no non-local budget: an integrated GPU).
+fn uma_segment(non_local: Option<Segment>) -> Kind {
+    if non_local.is_some_and(|n| n.budget > 0) {
+        Kind::NonLocal
+    } else {
+        Kind::Video
+    }
+}
+
 pub fn snapshot() -> Snapshot {
     let raw = super::real::device_raw();
     let device = raw as usize;
@@ -114,11 +134,14 @@ pub fn snapshot() -> Snapshot {
     let (pools, mapped, retired, sparse_commit) = super::sparse::memory_bytes_for(device);
     let (_, committed_textures) = super::title_textures::committed_bytes_for(device);
     let (local, non_local) = video_memory(raw);
-    let uma = crate::gpu::uma::get().map_or(0, |u| u64::try_from(u.size()).unwrap_or(u64::MAX));
+    let uma = crate::gpu::uma::existing().map_or(0, |u| u64::try_from(u.size()).unwrap_or(u64::MAX));
+    let (uma_non_local, uma_local) = super::real::uma_dxgi_bytes_for(device);
+    let uma_dxgi_shared = uma_non_local.saturating_add(uma_local);
     let b = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
-    let parts = vec![
+    let mut parts = vec![
         Part { owner: "UMA window", kind: Kind::Commit, bytes: uma },
         Part { owner: "sparse CPU copy", kind: Kind::Commit, bytes: b(sparse_commit) },
+        Part { owner: "D3D12 heaps", kind: Kind::Commit, bytes: heap_charge(local, non_local, uma_dxgi_shared) },
         Part { owner: "target pages", kind: Kind::Video, bytes: b(pages) },
         Part { owner: "target pools free", kind: Kind::Video, bytes: b(page_pools.saturating_sub(pages)) },
         Part { owner: "arenas", kind: Kind::Video, bytes: b(arenas) },
@@ -126,7 +149,11 @@ pub fn snapshot() -> Snapshot {
         Part { owner: "sparse pools free", kind: Kind::Video, bytes: b(pools.saturating_sub(mapped)) },
         Part { owner: "sparse pools retired", kind: Kind::Video, bytes: b(retired) },
         Part { owner: "tracked committed sampled textures", kind: Kind::Video, bytes: committed_textures },
+        Part { owner: "UMA window", kind: uma_segment(non_local), bytes: uma_non_local },
     ];
+    if uma_local > 0 {
+        parts.push(Part { owner: "UMA window (local)", kind: Kind::Video, bytes: uma_local });
+    }
     Snapshot { commit: process_commit(), local, non_local, parts }
 }
 
@@ -188,6 +215,50 @@ mod tests {
     }
 
     #[test]
+    fn heap_charge_and_uma_segment_avoid_double_counting() {
+        const M: u64 = 1 << 20;
+        let local = Some(Segment { usage: 6_000 * M, budget: 7_200 * M });
+        let non_local = Some(Segment { usage: 4_500 * M, budget: 16_000 * M });
+        // Discrete GPU: coherent UMA window lives in non-local, and is subtracted once from D3D12 heaps commit.
+        assert_eq!(uma_segment(non_local), Kind::NonLocal);
+        assert_eq!(heap_charge(local, non_local, 4_096 * M), 6_404 * M);
+        // Mixed UMA window (e.g. 512 MiB GPU_UPLOAD + 3584 MiB CUSTOM L0): total shared = 4096 MiB subtracted once.
+        assert_eq!(heap_charge(local, non_local, 512 * M + 3_584 * M), 6_404 * M);
+        // Shadowed or unimported window (shared = 0): full local + non-local charged to D3D12 heaps.
+        assert_eq!(heap_charge(local, non_local, 0), 10_500 * M);
+        // Never underflows when shared exceeds stale/smaller DXGI totals, and 0 when either segment is unknown.
+        assert_eq!(heap_charge(Some(Segment { usage: 100 * M, budget: 1 }), non_local, 8_000 * M), 0);
+        assert_eq!(heap_charge(local, None, 4_096 * M), 0);
+        assert_eq!(heap_charge(None, non_local, 4_096 * M), 0);
+        // Single-segment adapter (integrated GPU, non-local budget 0) or unknown non-local: UMA lives on local.
+        assert_eq!(uma_segment(Some(Segment { usage: 0, budget: 0 })), Kind::Video);
+        assert_eq!(uma_segment(None), Kind::Video);
+    }
+
+    #[test]
+    fn snapshot_does_not_initialize_uma() {
+        const CHILD: &str = "XCL_TEST_MEMORY_SNAPSHOT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "hle::d3d12x::memory_report::tests::snapshot_does_not_initialize_uma", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        assert!(crate::gpu::uma::existing().is_none());
+        let s = snapshot();
+        assert!(crate::gpu::uma::existing().is_none(), "a memory snapshot allocated the UMA window");
+        assert_eq!(s.parts.iter().find(|p| p.kind == Kind::Commit && p.owner == "UMA window").unwrap().bytes, 0);
+    }
+
+    #[test]
     fn device_snapshot_has_budget_and_all_owners() {
         if super::super::backend() != super::super::Backend::Real {
             return crate::gpu::recomp::runner::skip_test("no GPU");
@@ -195,8 +266,10 @@ mod tests {
         let s = snapshot();
         assert!(s.local.expect("local video memory").budget > 0, "{}", s.line());
         assert!(s.commit.is_some());
-        for owner in ["UMA window", "sparse CPU copy", "target pages", "target pools free", "arenas", "sparse tiles", "sparse pools free", "sparse pools retired", "tracked committed sampled textures"] {
+        for owner in ["UMA window", "sparse CPU copy", "D3D12 heaps", "target pages", "target pools free", "arenas", "sparse tiles", "sparse pools free", "sparse pools retired", "tracked committed sampled textures"] {
             assert!(s.parts.iter().any(|p| p.owner == owner), "{owner} missing: {}", s.line());
         }
+        let dxgi_uma_kind = uma_segment(s.non_local);
+        assert!(s.parts.iter().any(|p| p.kind == dxgi_uma_kind && p.owner == "UMA window"), "DXGI UMA window missing: {}", s.line());
     }
 }
