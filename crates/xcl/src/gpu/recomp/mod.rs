@@ -535,6 +535,12 @@ pub fn interface(blob: &[u8], sh: &super::xbox::XboxShader, f: &super::xbox::Fss
     }
 }
 
+/// Diagnostic mode for Xbox shaders that traverse their own acceleration structures.
+pub(crate) fn force_bvh_miss() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("XCL_BVH_FORCE_MISS").as_deref() == Ok("1"))
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     pub mode: Mode,

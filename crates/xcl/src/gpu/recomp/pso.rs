@@ -36,6 +36,7 @@ pub(crate) struct ComputePolicyKey {
     pub precise_x64_masks: bool,
     pub wave64_spin: bool,
     pub safe_barrier: bool,
+    pub force_bvh_miss: bool,
     pub direct_compact: Option<bool>,
     pub direct_compact_nest: Option<String>,
     pub direct_piece_limit: usize,
@@ -56,6 +57,7 @@ pub(crate) fn compute_policy_key() -> ComputePolicyKey {
         precise_x64_masks: std::env::var_os("XCL_X64_ALL_MASKS").is_none(),
         wave64_spin: std::env::var("XCL_WAVE64_SPIN").map_or(true, |v| v.trim() != "0"),
         safe_barrier: std::env::var("XCL_SAFE_BARRIER").map_or(true, |v| v.trim() != "0"),
+        force_bvh_miss: crate::gpu::recomp::force_bvh_miss(),
         // The HLSL path can route enormous compute programs through the direct translator too.
         direct_compact: crate::gpu::dxil::kernel::compact_mode(),
         direct_compact_nest: crate::gpu::dxil::kernel::compact_nest_tag(),
@@ -384,6 +386,7 @@ mod translated {
             } else { id };
             // `XCL_X_LDS_ORDER=0`: the split wave64 form without its LDS order, in both translators
             let id = if crate::gpu::recomp::emit::lds_order_wanted() { id } else { identity_for(&id.to_string(), "xcl-x-lds-order-0") };
+            let id = if crate::gpu::recomp::force_bvh_miss() { identity_for(&id.to_string(), "xcl-bvh-force-miss") } else { id };
             // `XCL_PER_LANE=1` (direct compute only): its entries under their own identity
             if Backend::current() != Backend::Hlsl && crate::gpu::recomp::lower_dxil::enabled() {
                 identity_for(&id.to_string(), concat!("xcl-per-lane-", env!("XCL_PER_LANE_SOURCE_ID")))

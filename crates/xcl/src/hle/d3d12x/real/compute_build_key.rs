@@ -154,6 +154,7 @@ mod tests {
             precise_x64_masks: true,
             wave64_spin: true,
             safe_barrier: true,
+            force_bvh_miss: false,
             direct_compact: None,
             direct_compact_nest: None,
             direct_piece_limit: 0,
@@ -196,6 +197,7 @@ mod tests {
         mutate_policy(|p| p.precise_x64_masks = false);
         mutate_policy(|p| p.wave64_spin = false);
         mutate_policy(|p| p.safe_barrier = false);
+        mutate_policy(|p| p.force_bvh_miss = true);
         mutate_policy(|p| p.direct_compact = Some(true));
         mutate_policy(|p| p.direct_compact_nest = Some("outer".into()));
         mutate_policy(|p| p.direct_piece_limit = 1);

@@ -81,6 +81,16 @@ impl Lw {
         self.s.op(55, "dot3", Some(f32), f32, &[a[0], a[1], a[2], b[0], b[1], b[2]], super::module::FnAttrs::ReadNone)
     }
 
+    fn write_bvh_miss(&mut self, ty: Value, out: [u32; 4]) {
+        let triangle = self.cmpc(Pred::ULt, ty, 4);
+        let box_miss = self.c(u32::MAX);
+        for (dst, bits) in out.into_iter().zip([0x7f80_0000, 0x3f80_0000, 0, 0]) {
+            let triangle_miss = self.c(bits);
+            let value = self.sel(triangle, triangle_miss, box_miss);
+            self.wr(dst, value);
+        }
+    }
+
     /// `bvh_intersect`: one BVH node → 4 result dwords (written to temporaries).
     #[allow(clippy::too_many_arguments)]
     fn bvh_intersect(&mut self, ty: Value, at: Value, tmax: Value, o: [Value; 3], dir: [Value; 3], inv: [Value; 3], sort: Value, out: [u32; 4]) -> LResult<()> {
@@ -895,6 +905,15 @@ impl Lw {
             let wide = base == "bvh64_intersect_ray";
             let r = |lw: &mut Lw, j: u64| lw.vreg(addr_reg(j));
             let node = r(self, 0);
+            if crate::gpu::recomp::force_bvh_miss() {
+                let ty = self.andc(node, 7);
+                let act = self.act();
+                return self.guarded(act, &mut |lw| {
+                    let outputs = std::array::from_fn(|c| VAR_VGPR + (vdata + c as u64) as u32);
+                    lw.write_bvh_miss(ty, outputs);
+                    Ok(())
+                });
+            }
             let node_hi = if wide { Some(r(self, 1)) } else { None };
             let k = if wide { 2 } else { 1 };
             let fl = |lw: &mut Lw, j: u64| {
@@ -956,13 +975,7 @@ impl Lw {
                     // window. Those zeros are not a box with four child IDs.
                     let window = lw.rd(VAR_WIN);
                     let valid = lw.cmpc(Pred::ULt, window, lw.mems.len() as u32);
-                    let tri = lw.cmpc(Pred::ULt, ty, 4);
-                    for (&t, bits) in out.iter().zip([0x7f80_0000, 0x3f80_0000, 0, 0]) {
-                        let triangle = lw.c(bits);
-                        let box_miss = lw.c(u32::MAX);
-                        let miss = lw.sel(tri, triangle, box_miss);
-                        lw.wr(t, miss);
-                    }
+                    lw.write_bvh_miss(ty, out);
                     lw.guarded(valid, &mut |lw| lw.bvh_intersect(ty, a, extent, origin, dir, inv, sort, out))?;
                 } else {
                     lw.bvh_intersect(ty, a, extent, origin, dir, inv, sort, out)?;

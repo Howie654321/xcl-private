@@ -362,6 +362,10 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   - `XCL_RT_TRACE=1`: log the first recorded dispatch per translated compute shader that contains
     an Xbox BVH ray-intersection instruction. This observes command recording. GPU completion and
     execution of conditional ray-intersection instructions require a GPU capture.
+  - `XCL_BVH_FORCE_MISS=1`: translate Xbox BVH intersection instructions as misses without
+    reading the traversal nodes. Shaders still run, including passes that build acceleration
+    structures. Use this diagnostic to measure the effect of traversal. Ray-dependent lighting
+    and reflections can change. Shader caches distinguish the two modes.
   - `XCL_WAIT_TIMEOUT_MS` and `XCL_GPU_WAIT_TIMEOUT_MS`, for diagnostics: the longest XCL waits
     for a `Wait32BitValueX` / `Wait64BitValueX` that nothing satisfies (2000 ms) and the
     watchdog for a GPU queue wait (5000 ms). A value that is not a number above 0 keeps the

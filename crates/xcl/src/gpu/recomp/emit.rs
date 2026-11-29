@@ -2556,6 +2556,14 @@ impl Em {
             let r = |s: &mut Self, j: u64| s.vreg(addr_reg(j));
             let wide = base == "bvh64_intersect_ray";
             let node = r(self, 0);
+            if super::force_bvh_miss() {
+                let t = self.t();
+                let act = self.act();
+                self.line(&format!("uint4 {t} = ({node} & 7u) < 4u ? uint4(0x7f800000u, 0x3f800000u, 0u, 0u) : uint4(0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu);"));
+                let st: Vec<String> = ["x", "y", "z", "w"].into_iter().enumerate().map(|(c, lane)| format!("{} = {t}.{lane};", self.vreg(vdata + c as u64))).collect();
+                self.line(&format!("if ({act}) {{ {} }}", st.join(" ")));
+                return Ok(());
+            }
             let node_hi = if wide { Some(r(self, 1)) } else { None };
             let k = if wide { 2 } else { 1 };
             let fl = |s: &mut Self, j: u64| format!("asfloat({})", r(s, j));

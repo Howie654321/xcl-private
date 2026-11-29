@@ -67,7 +67,8 @@ pub(super) fn recorded(pipeline: usize, command: &str) {
         if !probe.reported.insert(record) { return; }
         record
     };
-    crate::xlog_info!("D3D12.X: RT trace: recorded {command} for translated Xbox BVH compute shader {record:016x}");
+    let mode = if crate::gpu::recomp::force_bvh_miss() { " (forced misses)" } else { "" };
+    crate::xlog_info!("D3D12.X: RT trace: recorded {command} for translated Xbox BVH compute shader {record:016x}{mode}");
 }
 
 #[cfg(test)]
