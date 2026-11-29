@@ -7560,11 +7560,11 @@ mod tests {
         note_write64_recorded(list as *mut c_void, va, 0x619);
         let s = entry(&summary());
         assert!(s.contains(&format!("rec 0x619 by {list:#x} ")), "{s}");
-        assert!(s.contains("(executed no, reset no, released no)"), "{s}");
+        assert!(s.contains("(native Execute returned no, executed no, reset no, released no)"), "{s}");
         trace_list(list, ListEvent::Reset);
         on_release(list);
         let s = entry(&summary());
-        assert!(s.contains("(executed no, reset +"), "{s}");
+        assert!(s.contains(", executed no, reset +"), "{s}");
         assert!(s.contains(", released no)"), "{s}");
 
         // a Reset, an unrelated recording on the list, and its execute
@@ -7576,8 +7576,8 @@ mod tests {
         unsafe { execute_submission_plan_on(std::ptr::null_mut(), &plan, |chunk| drop(chunk.submit_effects(std::ptr::null_mut()))) };
         let s = summary();
         assert!(entry(&s).contains("rec 0x61a by "), "{s}");
-        assert!(entry(&s).contains("(executed no, reset +"), "{s}");
-        assert!(entry_of(other, &s).contains("(executed +"), "{s}");
+        assert!(entry(&s).contains(", executed no, reset +"), "{s}");
+        assert!(entry_of(other, &s).contains(", executed +"), "{s}");
 
         // a new recording (after the Reset that ends the executed one), a Release, and a list at
         // the same address that records and is executed
@@ -7589,8 +7589,8 @@ mod tests {
         unsafe { execute_submission_plan_on(std::ptr::null_mut(), &plan, |chunk| drop(chunk.submit_effects(std::ptr::null_mut()))) };
         let s = summary();
         assert!(entry(&s).contains("rec 0x61b by "), "{s}");
-        assert!(entry(&s).contains("(executed no, reset no, released +"), "{s}");
-        assert!(entry_of(other, &s).contains("(executed +"), "{s}");
+        assert!(entry(&s).contains(", executed no, reset no, released +"), "{s}");
+        assert!(entry_of(other, &s).contains(", executed +"), "{s}");
 
         // Planning snapshots the exact generation. A Reset and new recording before publication
         // must not redirect the old submission's Executed event to the new recording.
@@ -7602,9 +7602,9 @@ mod tests {
         unsafe { execute_submission_plan_on(std::ptr::null_mut(), &captured, |chunk| drop(chunk.submit_effects(std::ptr::null_mut()))) };
         let s = summary();
         assert!(entry(&s).contains("rec 0x61c by "), "{s}");
-        assert!(entry(&s).contains("(executed +") && entry(&s).contains(", reset +"), "{s}");
+        assert!(entry(&s).contains(", executed +") && entry(&s).contains(", reset +"), "{s}");
         assert!(entry_of(other, &s).contains("rec 0x3 by "), "{s}");
-        assert!(entry_of(other, &s).contains("(executed no, reset no, released no)"), "{s}");
+        assert!(entry_of(other, &s).contains(", executed no, reset no, released no)"), "{s}");
 
         if let Some(gr) = SYNC_GRAPH.lock().unwrap().as_mut() {
             gr.cells.remove(&va);
