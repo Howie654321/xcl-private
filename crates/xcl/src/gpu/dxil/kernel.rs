@@ -137,7 +137,12 @@ pub fn translate_vertex(code: &[u8], o: KernelOptions, vs: &VsInterface) -> Resu
 
 /// A pixel shader (the recompiler's `Mode::Pixel`; wave-size independent).
 pub fn translate_pixel(code: &[u8], o: KernelOptions, ps: &PsInterface) -> Result<Kernel, String> {
-    translate_entry(code, o, Entry::Pixel(ps.clone()), None, None)
+    translate_pixel_rt32(code, o, ps, 0)
+}
+
+/// `translate_pixel` with a bitmask of 32-bit-channel render targets (`ps_rt32_mask`).
+pub fn translate_pixel_rt32(code: &[u8], o: KernelOptions, ps: &PsInterface, ps_rt32_mask: u8) -> Result<Kernel, String> {
+    translate_entry_with(code, o, Entry::Pixel(ps.clone()), None, None, Vec::new(), ps_rt32_mask)
 }
 
 /// A geometry-mode (ES+GS) program: the compute pass that writes one mesh record per
@@ -206,7 +211,7 @@ pub fn translate_compute(code: &[u8], o: KernelOptions, cs: &CsInterface) -> Res
 
 /// `translate_compute` with the constant data after the program (`translate_entry_rodata`).
 pub fn translate_compute_rodata(code: &[u8], o: KernelOptions, cs: &CsInterface, rodata: &[(u32, Vec<u32>)]) -> Result<Kernel, String> {
-    translate_entry_with(code, o, Entry::Compute(cs.clone()), compact_mode(), None, rodata.to_vec())
+    translate_entry_with(code, o, Entry::Compute(cs.clone()), compact_mode(), None, rodata.to_vec(), 0)
 }
 
 fn translate_entry(
@@ -216,7 +221,7 @@ fn translate_entry(
     compact: Option<bool>,
     nest: Option<super::compact::Nest>,
 ) -> Result<Kernel, String> {
-    translate_entry_with(code, o, entry, compact, nest, Vec::new())
+    translate_entry_with(code, o, entry, compact, nest, Vec::new(), 0)
 }
 
 /// A program at `entry` with the constant data the console compiler put after it in the code
@@ -225,8 +230,12 @@ fn translate_entry(
 /// module carries (`Lw::rodata_loads`). The compact form as `translate_full` /
 /// `translate_compute` take it.
 pub fn translate_entry_rodata(code: &[u8], o: KernelOptions, entry: Entry, rodata: &[(u32, Vec<u32>)]) -> Result<Kernel, String> {
+    translate_entry_rodata_rt32(code, o, entry, rodata, 0)
+}
+
+pub fn translate_entry_rodata_rt32(code: &[u8], o: KernelOptions, entry: Entry, rodata: &[(u32, Vec<u32>)], ps_rt32_mask: u8) -> Result<Kernel, String> {
     let compact = if matches!(entry, Entry::Kernel | Entry::Compute(_)) { compact_mode() } else { None };
-    translate_entry_with(code, o, entry, compact, None, rodata.to_vec())
+    translate_entry_with(code, o, entry, compact, None, rodata.to_vec(), ps_rt32_mask)
 }
 
 fn translate_entry_with(
@@ -236,6 +245,7 @@ fn translate_entry_with(
     compact: Option<bool>,
     nest: Option<super::compact::Nest>,
     rodata: Vec<(u32, Vec<u32>)>,
+    ps_rt32_mask: u8,
 ) -> Result<Kernel, String> {
     // SSA construction recurses along the CFG (one level per guarded memory access between
     // a register's definition and its use): a thread with a large stack for big programs
@@ -248,7 +258,7 @@ fn translate_entry_with(
         .spawn(move || {
             #[cfg(test)]
             super::module::NO_SELECT_FOLD.with(|c| c.set(no_select_fold));
-            translate_on_this_thread(&code, o, entry, compact, nest, rodata)
+            translate_on_this_thread(&code, o, entry, compact, nest, rodata, ps_rt32_mask)
         })
         .map_err(|e| format!("translator thread: {e}"))?
         .join()
@@ -280,15 +290,19 @@ fn translate_on_this_thread(
     compact: Option<bool>,
     nest: Option<super::compact::Nest>,
     rodata: Vec<(u32, Vec<u32>)>,
+    ps_rt32_mask: u8,
 ) -> Result<Kernel, String> {
     let geo = match &entry {
         Entry::Geometry(g) => Some(g.clone()),
         _ => None,
     };
-    let cfg = match &geo {
+    let mut cfg = match &geo {
         Some(g) => Cfg::build_geometry(code, g.gs_start)?,
         None => Cfg::build(code)?,
     };
+    if matches!(entry, Entry::Pixel(_)) {
+        crate::gpu::recomp::patch_ps_32bit_exports(&mut cfg.insts, ps_rt32_mask);
+    }
     let kernel = matches!(entry, Entry::Kernel);
     let follow_loads = matches!(entry, Entry::Kernel | Entry::Compute(_));
     let gfx = matches!(entry, Entry::Vertex(_) | Entry::Pixel(_));
