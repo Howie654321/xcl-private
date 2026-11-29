@@ -289,12 +289,11 @@ fn geometry_es_inputs_validate_and_run_with_heap_windows() {
     assert_eq!(out[0x100 / 4 + 3], 0, "lane past nv gets 0");
 }
 
-/// ES jump + GS emitting 3 vertices per primitive: two `MSG_GS` emits (`0x22`) followed by
+/// GS-only program emitting 3 vertices per primitive: two `MSG_GS` emits (`0x22`) followed by
 /// `s_sendmsg final_simm` (e.g. `0x23` = `MSG_GS_DONE | EMIT` or `0x33` = `MSG_GS_DONE | EMIT_CUT`).
 fn msg_gs_done_program(final_simm: u64) -> (Vec<u8>, GsInterface) {
     let e = |n: &str, enc: &str, f: &[(&str, u64)], lit: Option<u32>| encode(n, enc, f, lit).unwrap_or_else(|x| panic!("{n}: {x}"));
     const V: u64 = 256;
-    let es = e("S_SETPC_B64", "ENC_SOP1", &[("SSRC0", 6)], None);
     let mut gs: Vec<Vec<u8>> = Vec::new();
     gs.push(e("S_BFE_U32", "ENC_SOP2", &[("SDST", 0), ("SSRC0", 3), ("SSRC1", 255)], Some(0x80008)));
     gs.push(e("S_BFM_B64", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 0), ("SSRC1", 128)], None));
@@ -316,15 +315,14 @@ fn msg_gs_done_program(final_simm: u64) -> (Vec<u8>, GsInterface) {
         es_outputs: vec![sig("SV_Position", 1, 0, 3)],
         outputs: vec![sig("SV_Position", 1, 0, 3)],
         max_vertex_count: 3,
-        gs_start: Some(es.len() as u64),
+        gs_start: Some(0),
     };
-    let mut code = es;
-    code.extend(gs.concat());
-    (code, g)
+    (gs.concat(), g)
 }
 
 /// `MSG_GS_DONE` (`msg == 3`) with `op == EMIT` (`0x23`) or `EMIT_CUT` (`0x33`) on stream 0 emits
-/// in DXIL (`waveActiveOp` sums `emitted`); `op == 0` (`0x03`) and `stream != 0` (`0x123`) fold to 0.
+/// in DXIL (`waveActiveOp` sums non-zero `emitted`); `op == 0` (`0x03`) and `stream != 0` (`0x123`)
+/// leave `emitted` constant 0.
 #[test]
 fn msg_gs_done_emits_in_dxil() {
     let e = |n: &str, enc: &str, f: &[(&str, u64)]| encode(n, enc, f, None).unwrap_or_else(|x| panic!("{n}: {x}"));
@@ -336,13 +334,18 @@ fn msg_gs_done_emits_in_dxil() {
         gs_start: Some(0),
     };
     for (simm, expect_emit) in [(0x23, true), (0x33, true), (0x03, false), (0x123, false)] {
-        let mut code = e("S_SENDMSG", "ENC_SOPP", &[("SIMM16", simm)]);
+        let mut code = e("V_MOV_B32", "ENC_VOP1", &[("VDST", 50), ("SRC0", 2)]);
+        code.extend(e("DS_WRITE_B32", "ENC_DS", &[("ADDR", 50), ("DATA0", 50)]));
+        code.extend(e("S_SENDMSG", "ENC_SOPP", &[("SIMM16", simm)]));
         code.extend(e("S_ENDPGM", "ENC_SOPP", &[]));
         let k = translate_geometry(&code, opts(true, 1), &g).expect("translate geometry");
         super::validate::validate(&k.dxil).expect("validate geometry");
         let dis = super::validate::disassemble(&k.dxil).expect("disassemble geometry");
-        let active_ops = dis.matches("call i32 @dx.op.waveActiveOp.i32(").count();
-        assert_eq!(active_ops, if expect_emit { 2 } else { 1 }, "simm={simm:#x}:\n{dis}");
+        let first_sum = dis
+            .lines()
+            .find(|l| l.contains("call i32 @dx.op.waveActiveOp.i32(i32 119,"))
+            .unwrap_or_else(|| panic!("simm={simm:#x}: missing waveActiveOp:\n{dis}"));
+        assert_eq!(!first_sum.contains("(i32 119, i32 0,"), expect_emit, "simm={simm:#x}:\n{first_sum}");
     }
 }
 

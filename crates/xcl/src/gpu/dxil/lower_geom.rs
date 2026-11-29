@@ -325,7 +325,6 @@ mod tests {
         }
         const V: u64 = 256;
         let ps = dxc::compile("float4 main(float4 p : SV_Position) : SV_Target0 { return 1; }", "main", "ps_6_6", &[]).unwrap();
-        let es = enc("S_SETPC_B64", "ENC_SOP1", &[("SSRC0", 6)], None);
         let gs_pro = [
             enc("S_BFE_U32", "ENC_SOP2", &[("SDST", 0), ("SSRC0", 3), ("SSRC1", 255)], Some(0x80008)),
             enc("S_BFM_B64", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 0), ("SSRC1", 128)], None),
@@ -333,13 +332,13 @@ mod tests {
             enc("V_MBCNT_HI_U32_B32", "ENC_VOP3", &[("VDST", 20), ("SRC0", 193), ("SRC1", V + 20)], None),
         ].concat();
         // (a) 15 lanes x 20 verts = 300 > 256: lane 12 straddles (16 verts -> 14 valid tris), lanes 13..14 -> 0
-        let mut a = [es.clone(), gs_pro.clone(), enc("V_MAD_U32_U24", "ENC_VOP3", &[("VDST", 50), ("SRC0", V + 20), ("SRC1", 255), ("SRC2", 2)], Some(320)), enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 128)], None)].concat();
+        let mut a = [gs_pro.clone(), enc("V_MAD_U32_U24", "ENC_VOP3", &[("VDST", 50), ("SRC0", V + 20), ("SRC1", 255), ("SRC2", 2)], Some(320)), enc("S_MOV_B32", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 128)], None)].concat();
         let top = a.len();
         a.extend([enc("DS_WRITE_B32", "ENC_DS", &[("ADDR", 50), ("DATA0", 20)], None), enc("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 50), ("SRC0", 144), ("VSRC1", 50)], None), enc("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 0x22)], None), enc("S_ADD_U32", "ENC_SOP2", &[("SDST", 4), ("SSRC0", 4), ("SSRC1", 129)], None), enc("S_CMP_LT_U32", "ENC_SOPC", &[("SSRC0", 4), ("SSRC1", 148)], None)].concat());
         let back = ((top as i64 - a.len() as i64 - 4) / 4) as i16 as u16 as u64;
         a.extend([enc("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", back)], None), enc("S_ENDPGM", "ENC_SOPP", &[], None)].concat());
         // (b) 2 lanes: lane 0 emits 3x with no LDS store; lane 1 stores 3 verts (0x11110000..2) and emits 3x
-        let mut b = [es, gs_pro, enc("V_CMP_NE_U32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 20)], None), enc("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 106)], None), enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 50), ("SRC0", 2)], None)].concat();
+        let mut b = [gs_pro, enc("V_CMP_NE_U32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 20)], None), enc("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 106)], None), enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 50), ("SRC0", 2)], None)].concat();
         for k in 0..3u32 { b.extend([enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 51), ("SRC0", 255)], Some(0x1111_0000 + k)), enc("DS_WRITE_B32", "ENC_DS", &[("ADDR", 50), ("DATA0", 51), ("OFFSET0", (k * 16) as u64)], None)].concat()); }
         b.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 8)], None));
         for _ in 0..3 { b.extend(enc("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 0x22)], None)); }
@@ -347,7 +346,7 @@ mod tests {
         let mut forms = vec![true];
         if runner::wave64_supported() == Ok(true) { forms.push(false); }
         let run = |code: &[u8], mvc: u32, prims: u32, split: bool| {
-            let g = gs_iface(mvc, 4);
+            let g = gs_iface(mvc, 0);
             let r = g.record();
             let (rd, ms) = (r.record_dwords(), dxc::compile(&mesh_passthrough(&r), "main", "ms_6_6", &[]).unwrap());
             let dxil = translate_geometry(code, KernelOptions { wave64: true, split, mem_windows: 1, sampler_base: 0 }, &g).unwrap().dxil;
