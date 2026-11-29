@@ -2280,6 +2280,21 @@ pub(super) fn set_test_buffer_delta(res: usize, delta: Option<u64>) {
     }
 }
 
+#[cfg(test)]
+pub(super) fn set_test_console_buffer(res: usize, entry: Option<(usize, usize)>) {
+    let mut g = UMA_BUFFERS.lock().unwrap();
+    match entry {
+        Some((p, n)) => {
+            g.get_or_insert_with(HashMap::new).insert(res, (p, n, false));
+        }
+        None => {
+            if let Some(m) = g.as_mut() {
+                m.remove(&res);
+            }
+        }
+    }
+}
+
 /// Whether the PC's Map works on `res`: not a reserved resource, and its heap has CPU pages.
 unsafe fn pc_can_map(res: *mut c_void) -> bool {
     !is_reserved(res) && pc_mappable(heap_properties(res))
