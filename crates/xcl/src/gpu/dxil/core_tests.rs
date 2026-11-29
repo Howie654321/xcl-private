@@ -886,8 +886,16 @@ fn loop_counts(dis: &str) -> (usize, usize, Option<(String, Vec<String>, Vec<Str
     let v = def(&format!("extractvalue %dx.types.ResRet.i32 {}, 0", name(load)));
     let z = def(&format!("= icmp eq i32 {v}, 0"));
     let cap = def(&format!("= select i1 {z}, i32 65536, i32 %"));
-    let at_entry = dis.lines().filter(|l| l.contains(" = phi i32 ") && l.contains(&format!("[ {cap}, %0 ]"))).map(name).collect();
-    let again = main_blocks(dis).into_iter().filter(|(b, _, _)| b != "%0" && dis.contains(&format!("[ {cap}, {b} ]"))).map(|(b, _, _)| b).collect();
+    // The entry region: %0 and the blocks all of whose predecessors are in it (a prologue's
+    // branches and their join run once, before any loop; a loop head has a back edge from outside it).
+    let blocks = main_blocks(dis);
+    let mut entry: std::collections::BTreeSet<String> = std::collections::BTreeSet::from(["%0".to_string()]);
+    while let Some(b) = blocks.iter().find(|(b, preds, _)| !entry.contains(b) && !preds.is_empty() && preds.iter().all(|p| entry.contains(p))) {
+        entry.insert(b.0.clone());
+    }
+    let from = |b: &str| format!("[ {cap}, {b} ]");
+    let at_entry = dis.lines().filter(|l| l.contains(" = phi i32 ") && entry.iter().any(|b| l.contains(&from(b)))).map(name).collect();
+    let again = blocks.iter().filter(|(b, _, _)| !entry.contains(b) && dis.contains(&from(b))).map(|(b, _, _)| b.clone()).collect();
     (1, subs, Some((cap, at_entry, again)))
 }
 

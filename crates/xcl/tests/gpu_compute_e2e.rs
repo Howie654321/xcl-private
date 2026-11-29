@@ -309,8 +309,9 @@ fn offline_split_compute_pipeline_is_reused_by_a_second_process() {
 }
 
 /// A title's preparation worker (`XCL_PRECOMPILE_PARENT`) leaves the whole form of a split
-/// program in the driver cache besides its pieces: the title needs it at a split program's first
-/// ExecuteIndirect, and builds it there itself when it is missing.
+/// program in the driver cache. With no earlier run's ExecuteIndirect record of it, the worker
+/// defers the pieces once that whole form is reusable: the runtime tries the whole pipeline
+/// first (`prepare_compute_variants`).
 #[test]
 fn a_preparation_worker_also_builds_a_split_programs_whole_form() {
     use std::{fs, process::Command};
@@ -344,16 +345,19 @@ fn a_preparation_worker_also_builds_a_split_programs_whole_form() {
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(out.status.success(), "{text}
 {}", String::from_utf8_lossy(&out.stderr));
+    // (a deferred chain is one of two or more pieces: the program was split)
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains(" 1 deferred chains;"), "the split program's pieces were deferred: {err}");
     let files: Vec<_> = fs::read_dir(cache.join("driver")).unwrap().flatten().map(|e| e.path()).collect();
     let is_piece = |p: &std::path::Path| {
         p.extension().is_some_and(|e| e == "pso") && p.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".chain.pso"))
     };
     let pieces = files.iter().filter(|p| is_piece(p)).count();
     let whole = files.iter().filter(|p| p.extension().is_some_and(|e| e == "pso") && !is_piece(p)).count();
-    assert!(pieces >= 2, "a blob for each split piece: {files:?}\n{text}");
+    assert_eq!(pieces, 0, "the pieces wait while the whole form is reusable: {files:?}\n{text}");
     assert_eq!(whole, 1, "one blob for the whole form: {files:?}\n{text}");
-    assert!(text.contains(&format!("pipelines made on the GPU {}, refused 0", pieces + whole)), "the whole form was not built: {text}");
-    assert_eq!(files.len(), pieces + whole, "only a blob for each piece and the whole form: {files:?}
+    assert!(text.contains("pipelines made on the GPU 1, refused 0"), "the whole form was not built: {text}");
+    assert_eq!(files.len(), 1, "only a blob for the whole form: {files:?}
 {text}");
     assert!(files.iter().all(|p| p.metadata().unwrap().len() > 0));
     let _ = fs::remove_dir_all(&dir);

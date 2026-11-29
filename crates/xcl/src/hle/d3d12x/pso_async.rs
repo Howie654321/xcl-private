@@ -10085,8 +10085,9 @@ mod used_tests {
         let (known, unknown) = (0x7E57_7001usize, 0x7E57_7002usize);
         let (known_key, unknown_key) = (0x5EED_0001u64, 0x5EED_0002u64);
         used::earlier_run_used(known_key);
-        submit_lazy(known, false, Box::new(|| 0x4321), known_key);
-        submit_lazy(unknown, false, Box::new(|| 0x4322), unknown_key);
+        // compute: graphics preload follows recorded descriptors, not shader keys (`submit_as`)
+        submit_lazy(known, true, Box::new(|| 0x4321), known_key);
+        submit_lazy(unknown, true, Box::new(|| 0x4322), unknown_key);
         let start = std::time::Instant::now();
         while is_pending(known) && start.elapsed() < std::time::Duration::from_secs(10) {
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -10294,14 +10295,16 @@ mod used_tests {
     fn lazy_pipelines_and_the_waits_for_them_are_counted() {
         let before = stats();
         let (first_use, ahead) = (0x7E57_C001usize, 0x7E57_C002usize);
-        submit_lazy(first_use, true, Box::new(|| {
+        // the graphics one is built at its first use: graphics preload follows recorded
+        // descriptors, not shader keys (`submit_as`)
+        submit_lazy(first_use, false, Box::new(|| {
             std::thread::sleep(std::time::Duration::from_millis(5));
             note_huge();
             0x6161
         }), 0);
         let key = 0x5EED_C002u64;
         used::earlier_run_used(key);
-        submit_lazy(ahead, false, Box::new(|| 0x6262), key);
+        submit_lazy(ahead, true, Box::new(|| 0x6262), key);
         let start = std::time::Instant::now();
         while is_pending(ahead) && start.elapsed() < std::time::Duration::from_secs(10) {
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -10344,34 +10347,27 @@ mod used_tests {
         released(standin);
     }
 
-    /// A lazy graphics pipeline of shaders no run used yet is translated, then built, with no
-    /// bind – when commit is free.
+    /// A lazy graphics pipeline of shaders no run used yet, with no recorded descriptor, is
+    /// neither translated nor built ahead of its first use: a shader set alone can match
+    /// unrelated pipelines, so graphics preload waits for an exact recipe (`submit_as`,
+    /// `on_first_use_graphics`).
     #[test]
-    fn a_lazy_graphics_pipeline_is_translated_then_built_ahead_of_its_first_use() {
+    fn a_lazy_graphics_pipeline_without_a_recorded_descriptor_is_not_built_ahead() {
         let standin = 0x7E57_C010usize;
         let warmed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let w = warmed.clone();
-        let room = ahead_room();
         submit_lazy_keyed_with(
             standin,
             false,
-            Box::new(move || if w.load(Ordering::Acquire) { 0x6464 } else { 1 }),
+            Box::new(|| 0x6464),
             0x5EED_C010,
             None,
-            Some(Box::new(move || warmed.store(true, Ordering::Release))),
+            Some(Box::new(move || w.store(true, Ordering::Release))),
             0,
         );
-        let start = std::time::Instant::now();
-        let limit = std::time::Duration::from_secs(if room { 10 } else { 1 });
-        while is_pending(standin) && start.elapsed() < limit {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        if room {
-            assert!(!is_pending(standin), "built with no bind");
-            assert_eq!(resolve(standin), 0x6464, "translated before the driver built it");
-        } else {
-            assert!(is_pending(standin), "short of commit: not built ahead");
-        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(is_pending(standin), "not built with no bind");
+        assert!(!warmed.load(Ordering::Acquire), "not translated with no bind");
         released(standin);
     }
 
@@ -10743,7 +10739,7 @@ mod used_tests {
             let key = 0x5EED_A200u64 + k as u64;
             used::earlier_run_used(key);
             let (tx, g) = (p_tx.clone(), p_gate.clone());
-            submit_lazy(standin, false, Box::new(move || {
+            submit_lazy(standin, true, Box::new(move || {
                 let _ = tx.send(());
                 let mut open = g.0.lock().unwrap();
                 while !*open {
@@ -10761,7 +10757,7 @@ mod used_tests {
         used::earlier_run_used(key_p);
         let (ran_p, dropped_p) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (ran_job, flag_p) = (ran_p.clone(), DropFlag(dropped_p.clone()));
-        submit_lazy(target_p, false, Box::new(move || {
+        submit_lazy(target_p, true, Box::new(move || {
             let _keep = &flag_p;
             ran_job.store(true, Ordering::Release);
             0xA2FF
