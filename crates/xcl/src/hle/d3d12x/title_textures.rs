@@ -4559,10 +4559,14 @@ pub(super) mod tests {
             let _queue_uploads = DirectQueueUploads::new(&queue);
             let (item, _mem) = r8_item(&texture, 0x3C);
             own_work(|| submit_on(dev, &queue, &[item])).unwrap();
-            assert_eq!(
-                super::super::vram::waited_for_test(raw_device as usize, key),
-                mapped,
-                "the title queue's upload must wait for the page mappings made before it"
+            // Other tests and late releases map and unmap pages on the same device meanwhile, so
+            // the upload waits for the value at its submit: at least the mapping made above, and
+            // no more than the device has reached.
+            let waited = super::super::vram::waited_for_test(raw_device as usize, key);
+            let now = super::super::vram::mapping_value_for_test(raw_device as usize);
+            assert!(
+                mapped <= waited && waited <= now,
+                "the title queue's upload must wait for the page mappings made before it (made {mapped}, waited for {waited}, device at {now})"
             );
             assert_eq!(read_r8(dev, &queue, &texture), vec![0x3C; 64 * 64]);
         }

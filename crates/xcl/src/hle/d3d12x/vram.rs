@@ -2838,6 +2838,13 @@ pub(super) unsafe fn note_mapping_for_test(dev: &ID3D12Device) -> Option<u64> {
     Some(pages.value)
 }
 
+/// The page mapping value of `dev` now: every mapping and unmapping on the device raises it.
+#[cfg(test)]
+pub(super) fn mapping_value_for_test(dev: usize) -> u64 {
+    let g = PAGES.lock().unwrap();
+    g.get(&dev).and_then(|p| p.as_ref()).map_or(0, |p| p.value)
+}
+
 /// The page mapping value `queue` was last made to wait for on `dev` (`before_execute`).
 #[cfg(test)]
 pub(super) fn waited_for_test(dev: usize, queue: usize) -> u64 {
