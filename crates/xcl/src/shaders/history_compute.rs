@@ -1,4 +1,4 @@
-//! A small native library for expensive whole compute pipelines used by a title.
+//! A small native library for expensive compute pipelines used by a title.
 
 use super::pipeline_library::{self, NativeLibrary};
 use std::collections::HashSet;
@@ -10,8 +10,9 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12PipelineState, D3D12_COMPUTE_PIPELINE_STATE_DESC,
 };
 
-// The largest cached programs still spent hundreds of milliseconds in native creation.
-pub(crate) const MIN_DXIL_BYTES: usize = 800_000;
+// DXIL size alone does not predict driver time. Retain only measured slow creations.
+pub(crate) const MIN_DXIL_BYTES: usize = 32 << 10;
+const MIN_BUILD_TIME: Duration = Duration::from_millis(200);
 const MAX_BYTES: usize = 32 << 20;
 const MAX_ADDITIONS: usize = 256;
 const MAX_SNAPSHOTS: usize = 2;
@@ -89,7 +90,10 @@ pub(crate) fn load(
     Some(cache.library.load_compute(name, desc))
 }
 
-pub(crate) fn remember(name: &str, pipeline: &ID3D12PipelineState) {
+pub(crate) fn remember(name: &str, pipeline: &ID3D12PipelineState, build_time: Duration) {
+    if build_time < MIN_BUILD_TIME {
+        return;
+    }
     let Some(cache) = CACHE.get() else { return };
     let mut writes = cache.writes.lock().unwrap();
     if writes.full || writes.snapshots == MAX_SNAPSHOTS || writes.attempted.len() == MAX_ADDITIONS

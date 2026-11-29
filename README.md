@@ -282,9 +282,9 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   to skip startup preparation, or `XCL_PREPARE_GRAPHICS=0` to skip optional graphics history.
   Set `shader_preparation = "used"` or `XCL_PREPARE=used` to prepare compute shaders and
   exact graphics recipes recorded by earlier runs. `XCL_GFX_VARIANT_PRELOAD=1` also records
-  related exact graphics recipes. On adapters that support native pipeline libraries, large
-  whole compute PSOs are retained for later launches. `XCL_HISTORY_COMPUTE_LIBRARY=0` disables
-  that library and leaves shader preparation and individual driver blobs available.
+  related exact graphics recipes. On adapters that support native pipeline libraries, slow
+  whole compute PSOs and the compute passes of two-pass pipelines are retained for later launches.
+  `XCL_HISTORY_COMPUTE_LIBRARY=0` disables that library and leaves individual driver blobs available.
   Each optional native pipeline worker pass in `used` mode has a 45-second budget.
   Set `XCL_PREPARE_USED_NATIVE_SECONDS=0` to allow the worker passes to run to completion.
   Full or staged-corpus preparation retains its completion requirements.

@@ -6292,7 +6292,7 @@ unsafe fn compute_container_exact(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE
     }
     if hr >= 0 && use_history && !ppv.is_null() {
         if let Some(pipeline) = ID3D12PipelineState::from_raw_borrowed(&*ppv) {
-            crate::shaders::history_compute::remember(&library_name, pipeline);
+            crate::shaders::history_compute::remember(&library_name, pipeline, persist_took);
         }
     }
     (hr, in_driver, reused)
@@ -9375,13 +9375,30 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
     // Reuse the compiled driver blob of the compute pass across all `(MS/GS, PS)` pipelines that
     // share `tp.cs` (in memory and on disk), matching `translated_compute_pso_once`.
     let ckey = compute_blob_key_for(&tp.cs, rs as usize, 0, node_mask);
-    let library_compute = crate::shaders::pipeline_library::load_compute(
-        &driver_cache::name_for_root_node(&tp.cs, 0, false, &tp.samplers, node_mask),
-        &cdesc,
-    );
+    let cname = driver_cache::name_for_root_node(&tp.cs, 0, false, &tp.samplers, node_mask);
+    let use_history = tp.cs.len() >= crate::shaders::history_compute::MIN_DXIL_BYTES;
+    let mut library_compute = crate::shaders::pipeline_library::load_compute(&cname, &cdesc);
+    let mut library_compute_time = std::time::Duration::ZERO;
+    if library_compute.is_none() && use_history {
+        let started = std::time::Instant::now();
+        match crate::shaders::history_compute::load(&cname, &cdesc) {
+            Some(Ok(pso)) => {
+                library_compute_time = started.elapsed();
+                crate::xlog_info!("Pipeline library: history hit for compute pass {cname} ({} ms)", library_compute_time.as_millis());
+                library_compute = Some(pso);
+            }
+            Some(Err(error)) => {
+                let status = cached_creation_status(this, error.code().0);
+                if pso_device_lost(status) {
+                    return status;
+                }
+            }
+            None => {}
+        }
+    }
     let compute_from_library = library_compute.is_some();
     let mut ccached = if compute_from_library { None } else { compute_blob(ckey) };
-    let cdisk = driver_cache::path_for_root_node(&tp.cs, 0, false, &tp.samplers, node_mask);
+    let cdisk = driver_cache::path_for_name(&cname);
     let cfrom_disk = !compute_from_library && ccached.is_none();
     let mut cloaded = None;
     if cfrom_disk {
@@ -9397,12 +9414,16 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
     let iid = pc_iid(Kind::PipelineState);
     let mut compute: *mut c_void = library_compute.map_or(std::ptr::null_mut(), |pso| pso.into_raw());
     let (mut hc, mut cin_driver) = if compute_from_library {
-        (S_OK, std::time::Duration::ZERO)
+        (S_OK, library_compute_time)
     } else { driver_compile_identified("compute pass", tp.cs.len(), false, None, ccached.is_some(), || {
         driver_pso(fc, this, &cdesc as *const _ as *const c_void, &iid, &mut compute)
     }) };
     let mut cpersist_took = cin_driver;
     if hc < 0 && ccached.is_some() {
+        hc = cached_creation_status(this, hc);
+        if !stale_cached_pso_refusal(hc) {
+            return hc;
+        }
         if let Some(expected) = rejected_cgeneration.as_ref() {
             forget_compute_blob_if(ckey, expected);
         }
@@ -9420,6 +9441,11 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
         cpersist_took = took;
     }
     let creused = compute_from_library || (hc >= 0 && ccached.is_some() && cdesc.CachedPSO.CachedBlobSizeInBytes != 0);
+    if hc >= 0 && use_history && !compute_from_library {
+        if let Some(pipeline) = ID3D12PipelineState::from_raw_borrowed(&compute) {
+            crate::shaders::history_compute::remember(&cname, pipeline, cpersist_took);
+        }
+    }
     if creused {
         if let Some(blob) = ccached.as_ref() {
             crate::shaders::warm_replay::accepted(cdisk.as_deref(), blob);
