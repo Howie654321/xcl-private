@@ -111,7 +111,10 @@ mod placeholders;
 pub mod lazy;
 pub const MEM_TITLE: u32 = 0x4000_0000;
 const STD_ALLOC_MASK: u32 = 0x1000 | 0x2000 | 0x8_0000 | 0x10_0000 | 0x20_0000 | 0x100_0000;
-const STD_PROTECT_MASK: u32 = 0xFF | 0x100 | 0x200 | 0x400;
+/// Standard Win32 page access + PAGE_GUARD (0x100). Strips console PAGE_GRAPHICS_* bits as well
+/// as PAGE_NOCACHE (0x200) and PAGE_WRITECOMBINE (0x400) so CPU-side texture/buffer upload scans
+/// do not read uncached host memory on PC.
+const STD_PROTECT_MASK: u32 = 0xFF | 0x100;
 
 static WARNED_FLAGS: AtomicU32 = AtomicU32::new(0);
 
@@ -3465,6 +3468,10 @@ mod tests {
         assert_eq!(sanitize_alloc_type(MEM_TITLE), 0x3000);
         assert_eq!(sanitize_protect(0x1000_0004), 0x04);
         assert_eq!(sanitize_protect(0x2000_0000), mem::PAGE_READWRITE);
+        // PAGE_NOCACHE (0x200), PAGE_WRITECOMBINE (0x400) and PAGE_GRAPHICS_* bits go; PAGE_GUARD (0x100) stays
+        assert_eq!(sanitize_protect(0x2404), mem::PAGE_READWRITE);
+        assert_eq!(sanitize_protect(0x1204), mem::PAGE_READWRITE);
+        assert_eq!(sanitize_protect(mem::PAGE_READWRITE | mem::PAGE_GUARD), mem::PAGE_READWRITE | mem::PAGE_GUARD);
         unsafe {
             let p = VirtualAlloc(std::ptr::null(), 0x10000, MEM_GRAPHICS | MEM_TITLE | 0x3000, 0x0400_0004);
             assert!(!p.is_null());
