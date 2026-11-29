@@ -21,19 +21,24 @@ struct IndirectUsed {
 }
 
 static INDIRECT_USED: OnceLock<IndirectUsed> = OnceLock::new();
-static EARLIER_INDIRECT_USED: LazyLock<HashSet<u64>> = LazyLock::new(|| {
+static EARLIER_INDIRECT_USED: LazyLock<HashMap<u64, usize>> = LazyLock::new(|| {
     if cfg!(test) {
-        HashSet::new()
+        HashMap::new()
     } else {
-        parse_used(&std::fs::read_to_string(indirect_used_path()).unwrap_or_default())
+        parse_used_order(&std::fs::read_to_string(indirect_used_path()).unwrap_or_default())
     }
 });
 
-fn parse_used(text: &str) -> HashSet<u64> {
-    text.lines()
+fn parse_used_order(text: &str) -> HashMap<u64, usize> {
+    let mut order = HashMap::new();
+    for record in text.lines()
         .filter_map(|line| u64::from_str_radix(line.trim(), 16).ok())
         .filter(|&record| record != 0)
-        .collect()
+    {
+        let rank = order.len();
+        order.entry(record).or_insert(rank);
+    }
+    order
 }
 
 fn indirect_used_path() -> std::path::PathBuf {
@@ -46,7 +51,7 @@ fn indirect_used() -> &'static IndirectUsed {
             return IndirectUsed { now: Journal::memory(HashSet::new()) };
         }
         let path = indirect_used_path();
-        let now = Journal::file(path, EARLIER_INDIRECT_USED.clone());
+        let now = Journal::file(path, earlier_indirect_used());
         IndirectUsed { now }
     })
 }
@@ -58,7 +63,11 @@ fn note_indirect_use(chain: &Chain) {
 }
 
 pub(crate) fn earlier_indirect_used() -> HashSet<u64> {
-    EARLIER_INDIRECT_USED.clone()
+    EARLIER_INDIRECT_USED.keys().copied().collect()
+}
+
+pub(crate) fn earlier_indirect_order() -> &'static HashMap<u64, usize> {
+    &EARLIER_INDIRECT_USED
 }
 
 pub(crate) fn shutdown_indirect_used(timeout: std::time::Duration) {
@@ -442,7 +451,7 @@ pub(super) unsafe fn build(this: *mut c_void, create: PsoFn, desc: &D3D12_COMPUT
     retain_indirect_plan(plan.clone());
     // Initialize the journal on this preparation worker, never on the first recording call.
     let _ = indirect_used();
-    if EARLIER_INDIRECT_USED.contains(&record) && indirect_blobs_present(&chain, &plan) {
+    if EARLIER_INDIRECT_USED.contains_key(&record) && indirect_blobs_present(&chain, &plan) {
         request_indirect(&chain);
     }
     PROGRAMS.fetch_add(1, Ordering::Relaxed);
@@ -800,8 +809,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn indirect_used_records_parse_unique_nonzero_hex() {
-        assert_eq!(parse_used("1\n0000000000000002\ninvalid\n0\n1\n"), [1, 2].into());
+    fn indirect_history_ranks_distinct_nonzero_records_by_first_use() {
+        assert_eq!(
+            parse_used_order("2\n0000000000000001\ninvalid\n0\n2\n3\n"),
+            HashMap::from([(2, 0), (1, 1), (3, 2)]),
+        );
     }
 
     #[test]

@@ -2795,6 +2795,7 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
         crate::hle::d3d12x::pso_async::parse_used_pipeline_order(&text)
     }).unwrap_or_default();
     let indirect = history.then(crate::hle::d3d12x::real::earlier_indirect_split_records);
+    let indirect_order = history.then(crate::hle::d3d12x::real::earlier_indirect_split_order);
     let used = history.then(|| {
         let mut used: HashSet<_> = order.keys().copied().collect();
         let previous = used.len();
@@ -2821,7 +2822,8 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
         let result = if (workers > 1 || history) && matches!(input, Input::Pack { .. }) {
             let ranked = Mutex::new(Vec::new());
             precompile(input, usize::MAX, windows, None, only, false, used.as_ref(), indirect.as_ref(), None,
-                std::time::Instant::now(), Some(progress), coverage.as_ref(), Some(ComputeRecords::Collect(&ranked, &order)))
+                std::time::Instant::now(), Some(progress), coverage.as_ref(),
+                Some(ComputeRecords::Collect(&ranked, &order, indirect_order)))
                 .and_then(|()| {
                     if progress.cancel.load(Ordering::Relaxed) { return Err("Shader preparation cancelled".into()); }
                     let mut ranked = ranked.into_inner().unwrap();
@@ -2891,7 +2893,7 @@ fn compute_worker_order(ranked: &[(bool, usize, usize)], workers: usize) -> Vec<
 
 #[derive(Clone, Copy)]
 enum ComputeRecords<'a> {
-    Collect(&'a Mutex<Vec<(bool, usize, usize)>>, &'a HashMap<u64, usize>),
+    Collect(&'a Mutex<Vec<(bool, usize, usize)>>, &'a HashMap<u64, usize>, Option<&'a HashMap<u64, usize>>),
     Work(&'a [usize]),
 }
 
@@ -3650,7 +3652,7 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                             continue;
                         }
                     } else {
-                        if let Some(ComputeRecords::Collect(_, order)) = compute_records {
+                        if let Some(ComputeRecords::Collect(_, order, _)) = compute_records {
                             rank = keys.iter().filter_map(|key| order.get(key).copied()).min().unwrap_or(usize::MAX - 1);
                         }
                         matched.lock().unwrap().extend(keys);
@@ -3683,9 +3685,11 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                             Ok(false) => {}
                         }
                     }
-                    if let Some(ComputeRecords::Collect(ranked, _)) = compute_records {
-                        let ordinary = indirect.is_none_or(|known| !used_indirect_split(&blob, known));
-                        ranked.lock().unwrap().push((ordinary, rank, i));
+                    if let Some(ComputeRecords::Collect(ranked, _, indirect_order)) = compute_records {
+                        // Rank these variants by when an indirect dispatch needed them,
+                        // independently of when the title initially bound their pipelines.
+                        let indirect_rank = indirect_order.and_then(|order| order.get(&shader::fnv64(&blob)).copied());
+                        ranked.lock().unwrap().push((indirect_rank.is_none(), indirect_rank.unwrap_or(rank), i));
                     }
                     match recomp::pso::console_to_dxil_in(&blob, recomp::pso::Stage::Compute, 0, split, windows) {
                         Ok(c) => {
