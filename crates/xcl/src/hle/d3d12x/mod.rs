@@ -47,6 +47,7 @@ mod pso_manifest;
 pub mod real;
 mod scatter;
 mod shader_cache_session;
+mod shader_code_probe;
 mod sharded;
 mod small_tex;
 pub mod sparse;

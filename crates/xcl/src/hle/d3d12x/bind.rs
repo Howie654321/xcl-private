@@ -3802,6 +3802,7 @@ unsafe fn execute_indirect_snapshot(
     match bind_abi_resolved(this, list, raw_pso, pso, gfx) {
         Ok(b) => {
             let mut whole = None;
+            let mut whole_code = None;
             if compute {
                 // a wave-local remapped program runs its whole form: the GPU's group counts
                 // cannot be scaled
@@ -3821,7 +3822,10 @@ unsafe fn execute_indirect_snapshot(
                 }
                 match super::real::dispatch_chain::whole_ready(pso) {
                     Ok(super::real::dispatch_chain::Whole::Plain) => {}
-                    Ok(super::real::dispatch_chain::Whole::Ready(w)) => whole = Some(w),
+                    Ok(super::real::dispatch_chain::Whole::Ready(w, code)) => {
+                        whole = Some(w);
+                        whole_code = code;
+                    }
                     Ok(super::real::dispatch_chain::Whole::Late) => {
                         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                         let n = N.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3880,6 +3884,9 @@ unsafe fn execute_indirect_snapshot(
             }
             if compute && dispatches && max != 0 {
                 super::raytrace_probe::recorded(pso, "ExecuteIndirect");
+            }
+            if let Some(code) = whole_code.filter(|_| max == 1 && count_buf == 0 && barriers && signature.dispatch_only().is_some()) {
+                super::list_x::note_split_code(this, std::iter::once(code));
             }
             super::gpu_profile::end(this, t);
         }

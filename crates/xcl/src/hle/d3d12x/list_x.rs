@@ -920,6 +920,7 @@ struct ListState {
     texture_writes: Vec<super::title_textures::GpuWrite>,
     /// Ordered state transitions of tracked textures in this physical segment.
     texture_transitions: Vec<super::title_textures::Transition>,
+    split_code: Vec<super::shader_code_probe::Tag>,
     /// A translated draw/dispatch in this physical segment successfully bound the shared view heap.
     uses_shared_view_heap: bool,
     /// Bottom-of-pipe immediates into a window the GPU has a copy of: (address, value, bytes).
@@ -1290,6 +1291,32 @@ pub(super) fn clear_texture_transitions(list: usize) {
     }
 }
 
+pub(super) fn note_split_code(list: *mut c_void, tags: impl Iterator<Item = super::shader_code_probe::Tag>) {
+    let mut tags = tags.peekable();
+    if tags.peek().is_none() {
+        return;
+    }
+    let mut lists = LISTS.lock().unwrap();
+    let Some(state) = lists.as_mut().and_then(|lists| lists.get_mut(&(list as usize))) else {
+        super::shader_code_probe::lost();
+        return;
+    };
+    if !matches!(state.list_type, Some(D3D12_COMMAND_LIST_TYPE_DIRECT | D3D12_COMMAND_LIST_TYPE_COMPUTE)) {
+        super::shader_code_probe::lost();
+        return;
+    }
+    for tag in tags {
+        if state.split_code.iter().any(|known| (known.chain, known.lane) == (tag.chain, tag.lane)) {
+            continue;
+        }
+        if state.split_code.len() >= super::shader_code_probe::MAX_LIST_TAGS {
+            super::shader_code_probe::lost();
+            continue;
+        }
+        state.split_code.push(tag);
+    }
+}
+
 struct KickoffEffects {
     waits: Vec<PendingWait>,
     /// GPU writes and immediates into windows read back after the submit (`ListState::clear_sparse_writes`)
@@ -1300,6 +1327,7 @@ struct KickoffEffects {
     write64_signals: Vec<(u64, u64)>,
     cpu_writes: Vec<super::cpu_writes::Write>,
     native_generations: Vec<super::pso_async::NativeGeneration>,
+    split_code: Vec<super::shader_code_probe::Tag>,
 }
 
 fn take_kickoff_effects(state: &mut ListState) -> KickoffEffects {
@@ -1312,6 +1340,7 @@ fn take_kickoff_effects(state: &mut ListState) -> KickoffEffects {
         write64_signals: state.clear_write64_signals(),
         cpu_writes: std::mem::take(&mut state.cpu_writes),
         native_generations: state.take_native_generations(),
+        split_code: std::mem::take(&mut state.split_code),
     };
     state.written_ranges.clear();
     state.segment_write_producers.clear();
@@ -1466,6 +1495,7 @@ pub(super) struct SegmentEffects {
     uses_shared_view_heap: bool,
     cpu_writes: Vec<super::cpu_writes::Write>,
     native_generations: Vec<super::pso_async::NativeGeneration>,
+    split_code: Vec<super::shader_code_probe::Tag>,
     wait_split_trace: [u64; 2],
 }
 
@@ -1508,6 +1538,7 @@ impl SubmissionPlan {
                         uses_shared_view_heap: s.uses_shared_view_heap,
                         cpu_writes: s.cpu_writes.clone(),
                         native_generations: s.native_generations.clone(),
+                        split_code: s.split_code.clone(),
                         wait_split_trace: s.wait_split_trace,
                     })
                     .unwrap_or_default()
@@ -1595,6 +1626,10 @@ impl<'a> SubmissionChunk<'a> {
         self.effects.iter().any(|effects| !effects.native_generations.is_empty())
     }
 
+    pub(super) fn split_code(self) -> impl Clone + Iterator<Item = &'a super::shader_code_probe::Tag> {
+        self.effects.iter().flat_map(|effects| effects.split_code.iter())
+    }
+
     pub(super) unsafe fn submit_effects(self, queue: *mut c_void) -> Option<super::cpu_writes::Completion> {
         // The immutable submission plan is now the production path, so record execution here
         // after its caller has successfully submitted this exact chunk. The legacy
@@ -1618,6 +1653,7 @@ pub(super) unsafe fn submit_title_chunk<'a>(
     protect_shared_view: bool,
     protect_native_generations: bool,
     native_generations: impl Iterator<Item = &'a super::pso_async::NativeGeneration>,
+    split_code: impl Clone + Iterator<Item = &'a super::shader_code_probe::Tag>,
     prepare: impl FnOnce(),
     execute: impl FnOnce(),
 ) -> bool {
@@ -1633,7 +1669,13 @@ pub(super) unsafe fn submit_title_chunk<'a>(
         if let Some(split_lists) = &split_lists {
             sync_trace(|| format!("queue {queue:p} entering native execute for {split_lists}"));
         }
+        if super::shader_code_probe::enabled() {
+            super::shader_code_probe::note(split_code.clone(), false);
+        }
         execute();
+        if super::shader_code_probe::enabled() {
+            super::shader_code_probe::note(split_code, true);
+        }
         if let Some(split_lists) = &split_lists {
             sync_trace(|| format!("queue {queue:p} native execute returned for {split_lists}"));
         }
@@ -2326,12 +2368,20 @@ enum ListEvent {
 /// Notes `event` on the recording `list` has open, when it recorded a `Write64BitValue*`. A Reset
 /// or a Release ends the recording: what comes to the list (or its address) after is another's.
 fn trace_list(list: usize, event: ListEvent) {
-    if !sync_state_tracing() {
+    let trace_sync = sync_state_tracing();
+    let reset_code = matches!(event, ListEvent::Reset | ListEvent::Released) && super::shader_code_probe::enabled();
+    if !trace_sync && !reset_code {
         return;
     }
     let t = {
         let mut g = LISTS.lock().unwrap();
         let Some(state) = g.as_mut().and_then(|m| m.get_mut(&list)) else { return };
+        if reset_code {
+            state.split_code.clear();
+        }
+        if !trace_sync {
+            return;
+        }
         match event {
             ListEvent::NativeReturned(..) | ListEvent::Executed => state.write64_trace.clone(),
             ListEvent::Reset | ListEvent::Released => state.write64_trace.take(),
@@ -4525,6 +4575,7 @@ unsafe fn try_split_for_wait(list: *mut c_void, placement: WaitPlacement) -> Opt
         sync_trace(|| format!("recorded wait split #{n} after {why}: producer list {list:p}, continuation {next_pc:p}"));
         if n <= 2 {
             real::report_debug_error_counts(n);
+            super::shader_code_probe::report(if n == 1 { "wait split 1" } else { "wait split 2" });
         }
     }
     if n <= 4 || (n.is_power_of_two() && n <= 256) {
@@ -5453,6 +5504,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     if close_hr < 0 {
         if let Some(effects) = preclose_effects {
             restore_kickoff_native_generations(this as usize, effects.native_generations);
+            note_split_code(this, effects.split_code.into_iter());
         }
         if let Some((wrapper, standby)) = standby {
             super::title_list::fail_closed(wrapper, this, standby, true);
@@ -5462,12 +5514,12 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     let effects = match preclose_effects {
         Some(effects) => effects,
         None => LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(this as usize))).map(take_kickoff_effects).unwrap_or(KickoffEffects {
-            waits: Vec::new(), sparse_writes: (Vec::new(), Vec::new()), texture_writes: Vec::new(), texture_transitions: Vec::new(), uses_shared_view_heap: false, write64_signals: Vec::new(), cpu_writes: Vec::new(), native_generations: Vec::new(),
+            waits: Vec::new(), sparse_writes: (Vec::new(), Vec::new()), texture_writes: Vec::new(), texture_transitions: Vec::new(), uses_shared_view_heap: false, write64_signals: Vec::new(), cpu_writes: Vec::new(), native_generations: Vec::new(), split_code: Vec::new(),
         }),
     };
     let KickoffEffects {
         waits, sparse_writes, texture_writes, texture_transitions, uses_shared_view_heap,
-        write64_signals, cpu_writes, native_generations,
+        write64_signals, cpu_writes, native_generations, split_code,
     } = effects;
     let kickoff_wrapper = super::title_list::wrapper_of(this);
     if let Some(wrapper) = kickoff_wrapper {
@@ -5504,6 +5556,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
                         track_shared_view_epochs && chunk.uses_shared_view_heap(),
                         chunk.has_native_generations(),
                         chunk.native_generations(),
+                        chunk.split_code(),
                         || {},
                         || {
                             exec(q_raw, lists.len() as u32, lists.as_ptr());
@@ -5552,6 +5605,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
             track_shared_view_epochs && uses_shared_view_heap,
             !native_generations.is_empty(),
             native_generations.iter(),
+            split_code.iter(),
             || {},
             || {
                 exec(q_raw, 1, one.as_ptr());
@@ -7233,6 +7287,7 @@ mod tests {
                 false,
                 false,
                 std::iter::empty::<&super::super::pso_async::NativeGeneration>(),
+                std::iter::empty::<&super::super::shader_code_probe::Tag>(),
                 || prepared.store(true, Ordering::Release),
                 || executed.store(true, Ordering::Release),
             )

@@ -6169,7 +6169,7 @@ unsafe fn translated_compute_pso_once(this: *mut c_void, f: PsoFn, desc: *const 
             return Some(Ok(0));
         }
     }
-    let (rs, (hr, in_driver, reused)) = match warm {
+    let (rs, (hr, in_driver, reused, _)) = match warm {
         Some(hit) => hit,
         None => {
             let Some(rs) = abi_rs_for(this, &compiled.samplers) else { return Some(Err(())) };
@@ -6290,7 +6290,7 @@ pub(super) mod remap_fallback {
                 };
                 let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { NodeMask: job_fb.node, Flags: job_fb.flags, ..Default::default() };
                 let mut raw = std::ptr::null_mut();
-                let (hr, _, _) = compute_container(job_fb.device.as_raw(), job_fb.create, &desc,
+                let (hr, _, _, _) = compute_container(job_fb.device.as_raw(), job_fb.create, &desc,
                     job_fb.signature.as_raw(), &dxil, &job_fb.samplers, job_fb.record,
                     &pc_iid(Kind::PipelineState), &mut raw, ComputeBuild::Whole);
                 job_status.store(hr, Ordering::Release);
@@ -6324,7 +6324,7 @@ fn uses_prepared_compute_node(node: u32, device: &ID3D12Device) -> bool {
 
 unsafe fn compute_container(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE_PIPELINE_STATE_DESC, rs: *mut c_void,
     dxil: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], record: u64, riid: *const GUID,
-    ppv: *mut *mut c_void, mode: ComputeBuild) -> (HRESULT, std::time::Duration, bool) {
+    ppv: *mut *mut c_void, mode: ComputeBuild) -> (HRESULT, std::time::Duration, bool, Option<usize>) {
     let cached_only = mode == ComputeBuild::CachedWhole;
     if ID3D12Device::from_raw_borrowed(&this)
         .is_some_and(|device| uses_prepared_compute_node(d.NodeMask, device))
@@ -6356,7 +6356,7 @@ unsafe fn compute_container(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE_PIPEL
 
 unsafe fn compute_container_exact(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE_PIPELINE_STATE_DESC, rs: *mut c_void,
     dxil: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], record: u64, riid: *const GUID,
-    ppv: *mut *mut c_void, mode: ComputeBuild, cached_only: bool) -> (HRESULT, std::time::Duration, bool) {
+    ppv: *mut *mut c_void, mode: ComputeBuild, cached_only: bool) -> (HRESULT, std::time::Duration, bool, Option<usize>) {
     let mut copy: D3D12_COMPUTE_PIPELINE_STATE_DESC = std::ptr::read(d);
     copy.pRootSignature = std::mem::transmute::<*mut c_void, std::mem::ManuallyDrop<Option<ID3D12RootSignature>>>(rs);
     copy.CS = bytecode(dxil);
@@ -6374,7 +6374,7 @@ unsafe fn compute_container_exact(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE
         if let Some(pso) = crate::shaders::pipeline_library::load_compute(&library_name, &copy) {
             *ppv = pso.into_raw();
             adopt(*ppv, Kind::PipelineState);
-            return (S_OK, std::time::Duration::ZERO, true);
+            return (S_OK, std::time::Duration::ZERO, true, None);
         }
         if use_history {
             let started = std::time::Instant::now();
@@ -6385,12 +6385,12 @@ unsafe fn compute_container_exact(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE
                         *ppv = pso.into_raw();
                         adopt(*ppv, Kind::PipelineState);
                         crate::xlog_info!("Pipeline library: history hit for compute record {record:016x} ({} ms)", took.as_millis());
-                        return (S_OK, took, true);
+                        return (S_OK, took, true, None);
                     }
                     Err(error) => {
                         let status = cached_creation_status(this, error.code().0);
                         if pso_device_lost(status) {
-                            return (status, took, false);
+                            return (status, took, false, None);
                         }
                     }
                 }
@@ -6413,7 +6413,7 @@ unsafe fn compute_container_exact(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE
     if let Some(b) = &cached {
         copy.CachedPSO = D3D12_CACHED_PIPELINE_STATE { pCachedBlob: b.as_ptr() as *const c_void, CachedBlobSizeInBytes: b.len() };
     } else if cached_only {
-        return (E_INVALIDARG, std::time::Duration::ZERO, false);
+        return (E_INVALIDARG, std::time::Duration::ZERO, false, None);
     }
     // in the background, a few at a time and within the commit headroom the program asks for
     let (mut hr, mut in_driver) = driver_compile_identified(
@@ -6428,7 +6428,7 @@ unsafe fn compute_container_exact(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE
     if hr < 0 && cached.is_some() {
         hr = cached_creation_status(this, hr);
         if !stale_cached_pso_refusal(hr) {
-            return (hr, in_driver, false);
+            return (hr, in_driver, false, None);
         }
         // a blob the driver does not take (another root signature at the same address…): compiled
         if let Some(expected) = rejected_generation.as_ref() {
@@ -6438,7 +6438,7 @@ unsafe fn compute_container_exact(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE
             driver_cache::note(false, loaded.take());
         }
         if cached_only {
-            return (hr, in_driver, false);
+            return (hr, in_driver, false, None);
         }
         copy.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
         let (retried, took) = driver_compile_identified(
@@ -6454,19 +6454,24 @@ unsafe fn compute_container_exact(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE
         persist_took = took;
     }
     let reused = hr >= 0 && cached.is_some() && copy.CachedPSO.CachedBlobSizeInBytes != 0;
-    if hr >= 0 && !reused {
+    let blob_bytes = if hr >= 0 && !reused {
         keep_driver_blob_at(&COMPUTE_BLOBS, COMPUTE_BLOBS_MAX, key, dxil.len(), disk.as_deref(), persist_took,
-            driver_cache::compute_keep_threshold(), || read_pso_cached_blob(*ppv));
-    } else if reused && from_disk {
-        COMPUTE_BLOBS.admit(key, cached.as_ref().unwrap().clone(), COMPUTE_BLOBS_MAX);
-        driver_cache::note(true, loaded.take());
-    }
+            driver_cache::compute_keep_threshold(), || read_pso_cached_blob(*ppv)).map(|blob| blob.len())
+    } else if reused {
+        if from_disk {
+            COMPUTE_BLOBS.admit(key, cached.as_ref().unwrap().clone(), COMPUTE_BLOBS_MAX);
+            driver_cache::note(true, loaded.take());
+        }
+        Some(copy.CachedPSO.CachedBlobSizeInBytes)
+    } else {
+        None
+    };
     if hr >= 0 && use_history && !ppv.is_null() {
         if let Some(pipeline) = ID3D12PipelineState::from_raw_borrowed(&*ppv) {
             crate::shaders::history_compute::remember(&library_name, pipeline, persist_took);
         }
     }
-    (hr, in_driver, reused)
+    (hr, in_driver, reused, blob_bytes)
 }
 
 /// The blobs of `COMPUTE_BLOBS`, kept on disk between runs.
@@ -11930,6 +11935,7 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
                 track_shared_view_epochs && chunk.uses_shared_view_heap(),
                 chunk.has_native_generations(),
                 chunk.native_generations(),
+                chunk.split_code(),
                 || {
                     // a list still on the GPU from its previous submit: that one first (the PC does
                     // not take a list again before then)
@@ -12361,6 +12367,7 @@ pub fn log_device_removed() {
     if let Some(at) = validation_at {
         report_recent_debug_errors(at);
     }
+    super::shader_code_probe::report("device removal");
     super::list_x::dump_device_removal_sync_trace();
     unsafe {
         // (DRED 1.2: 3 hung, 6 fault, 7 page fault; 0 when the removal did not come from work
