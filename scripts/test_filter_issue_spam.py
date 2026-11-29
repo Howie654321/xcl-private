@@ -54,9 +54,13 @@ class FakeGitHubClient(fis.GitHubClient):
         return self._issue
 
     def list_recent_issues(
-        self, repo: str, since: datetime, per_page: int = 50
+        self,
+        repo: str,
+        since: datetime,
+        per_page: int = 50,
+        max_pages: int = 1,
     ) -> list[dict[str, Any]]:
-        self.calls.append(("list_recent_issues", (repo, per_page)))
+        self.calls.append(("list_recent_issues", (repo, per_page, max_pages)))
         return self._recent
 
     def neutralize_and_close_issue(
@@ -69,6 +73,10 @@ class FakeGitHubClient(fis.GitHubClient):
 
     def add_spam_label(self, repo: str, number: int) -> None:
         self.calls.append(("label", (repo, number)))
+
+    def block_org_user(self, org: str, username: str) -> bool:
+        self.calls.append(("block_org_user", (org, username)))
+        return True
 
 
 class TestAnalyzeIssue(unittest.TestCase):
@@ -300,6 +308,87 @@ class TestProcessIssue(unittest.TestCase):
         verdict = fis.process_issue(client, "xcl-dev/xcl", 3407)
         self.assertFalse(verdict.is_spam)
         self.assertEqual(verdict.reasons, ("already_neutralized",))
+
+    def test_high_confidence_spam_triggers_org_block(self) -> None:
+        issue = _make_issue(
+            number=3410,
+            title="🎮 [GUIDE] Sample PC — Download & Guide",
+            body="https://bit.ly/malware",
+            author="spam_bot_99",
+        )
+        client = FakeGitHubClient(issue)
+        verdict = fis.process_issue(client, "xcl-dev/xcl", 3410, org_block_client=client)
+        self.assertTrue(verdict.is_spam)
+        self.assertIn(("block_org_user", ("xcl-dev", "spam_bot_99")), client.calls)
+
+    def test_borderline_additive_spam_does_not_org_block(self) -> None:
+        issue = _make_issue(
+            number=3411,
+            title="Some package",
+            body="Download now from https://bit.ly/foo 🔥🚀✅",
+            author="maybe_user",
+        )
+        verdict = fis.analyze_issue(issue)
+        self.assertTrue(verdict.is_spam)
+        self.assertFalse(verdict.hard_trigger)
+        self.assertLess(verdict.score, fis.ORG_BLOCK_SCORE_THRESHOLD)
+        self.assertFalse(fis.should_org_block(issue, verdict))
+
+    def test_bot_account_never_org_blocked(self) -> None:
+        issue = _make_issue(
+            number=3412,
+            title="[GUIDE] Free Download",
+            author="some-helper[bot]",
+        )
+        verdict = fis.analyze_issue(issue)
+        self.assertFalse(fis.should_org_block(issue, verdict))
+
+    def test_backfill_blocks_unique_spammers_and_skips_legit(self) -> None:
+        recent = [
+            _make_issue(
+                number=3401,
+                title="🎮 [GUIDE] Sample PC — Download & Guide",
+                body="removed (malware)",
+                author="spammer_a",
+                state="closed",
+            ),
+            _make_issue(
+                number=3402,
+                title="🎮 [GUIDE] Sample PC — Download & Guide",
+                body=fis.NEUTRALIZED_BODY,
+                author="spammer_a",
+                state="closed",
+                locked=True,
+            ),
+            _make_issue(
+                number=3403,
+                title="🎮 [GUIDE] Sample PC — Download & Guide",
+                body="https://bit.ly/malware",
+                author="spammer_b",
+                state="open",
+            ),
+            _make_issue(
+                number=3404,
+                title="Shader crash on startup",
+                body="### What happens\nCrashes with D3D12 error. Attached report.json.",
+                author="real_user",
+                state="open",
+            ),
+        ]
+        client = FakeGitHubClient(recent[0], recent=recent)
+        blocked = fis.backfill_recent_spam(
+            client, "xcl-dev/xcl", 24, org_block_client=client
+        )
+        self.assertEqual(blocked, ["spammer_a", "spammer_b"])
+        self.assertIn(("block_org_user", ("xcl-dev", "spammer_a")), client.calls)
+        self.assertIn(("block_org_user", ("xcl-dev", "spammer_b")), client.calls)
+        self.assertNotIn(("block_org_user", ("xcl-dev", "real_user")), client.calls)
+        # Already neutralized #3402 should not be re-neutralized, while #3403 should be.
+        neutralized_nums = [
+            c[1][1] for c in client.calls if c[0] == "neutralize_and_close"
+        ]
+        self.assertIn(3403, neutralized_nums)
+        self.assertNotIn(3402, neutralized_nums)
 
 
 if __name__ == "__main__":
