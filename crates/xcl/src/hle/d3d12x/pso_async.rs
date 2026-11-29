@@ -4897,7 +4897,15 @@ fn ahead_cap_of(v: Option<&str>) -> usize {
 const AHEAD_FREE: u64 = 8 << 30;
 
 fn ahead_room() -> bool {
-    ahead_cap() > 0 && super::real::big_compile_commit_free(AHEAD_FREE)
+    ahead_room_for(
+        ahead_cap() > 0,
+        || super::real::big_compile_commit_free(AHEAD_FREE),
+        || queue().has_ranked_preloads_queued(),
+    )
+}
+
+fn ahead_room_for(enabled: bool, commit_free: impl FnOnce() -> bool, ranked_preloads_queued: impl FnOnce() -> bool) -> bool {
+    enabled && commit_free() && !ranked_preloads_queued()
 }
 
 /// pipelines no earlier run used: translated ahead, built ahead by the backlog (`ahead_cap`);
@@ -12501,6 +12509,7 @@ pub fn counts() -> (usize, usize, usize) {
 
 #[cfg(test)]
 mod backlog_tests {
+    use std::cell::Cell;
     use super::*;
 
     /// A graphics pipeline for the backlog (`warm`: with its translation on its own), never built;
@@ -12607,6 +12616,34 @@ mod backlog_tests {
         assert_eq!(ahead_cap_of(Some(" 0 ")), 0, "XCL_PSO_AHEAD=0: off");
         assert_eq!(ahead_cap_of(Some("100")), 100);
         assert_eq!(ahead_cap_of(Some("lots")), 4096);
+    }
+
+    #[test]
+    fn ranked_preloads_defer_unknown_build_ahead() {
+        let commit_calls = Cell::new(0);
+        let ranked_calls = Cell::new(0);
+        let probe = |enabled, free, ranked| ahead_room_for(
+            enabled,
+            || { commit_calls.set(commit_calls.get() + 1); free },
+            || { ranked_calls.set(ranked_calls.get() + 1); ranked },
+        );
+        assert!(!probe(false, true, false));
+        assert_eq!((commit_calls.get(), ranked_calls.get()), (0, 0), "disabled build-ahead does no probing");
+        assert!(!probe(true, false, false));
+        assert_eq!((commit_calls.get(), ranked_calls.get()), (1, 0), "low commit does not scan the queue");
+        assert!(probe(true, true, false));
+        assert!(!probe(true, true, true), "proven earlier-use work takes priority");
+
+        let mut b = Backlog::default();
+        let spared = pending_compute(3);
+        spared.sent.store(true, Ordering::Release);
+        b.spared.push_back(spared);
+        b.push(pending_compute(4));
+        let (build, step) = b.next(false, true).expect("a bound spared pipeline is still built");
+        assert_eq!(build.record, 3);
+        assert!(matches!(step, Step::Build { ahead: false, new_compute: true }));
+        b.built(true);
+        assert!(b.next(false, true).is_none(), "unknown speculative work stays deferred");
     }
 
     /// Compute pipelines have a lane of their own, before the graphics ones; they are built only

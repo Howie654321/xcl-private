@@ -479,6 +479,14 @@ impl BuildQueue {
         self.inner.ranked_preloads.snapshot()
     }
 
+    /// Whether a proven earlier-use pipeline is still waiting in the preload band. Running jobs
+    /// have already left `jobs`; stale tickets from cancellation or promotion do not count.
+    pub(super) fn has_ranked_preloads_queued(&self) -> bool {
+        self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).jobs.values().any(|job| {
+            job.priority == Priority::Preload && job.preload_rank.is_some()
+        })
+    }
+
     pub(super) fn worker_between(&self, low: Priority, high: Priority) -> Worker {
         Worker { inner: self.inner.clone(), low, high }
     }
@@ -588,6 +596,28 @@ mod tests {
             q.ranked_preload_stats(),
             RankedPreloadSnapshot { submissions: 2, started: 2, promoted: 0 },
         );
+    }
+
+    #[test]
+    fn only_queued_ranked_preloads_are_reported() {
+        let q = BuildQueue::new();
+        let unranked = q.submit_ranked(Priority::Preload, None, Box::new(|| {})).unwrap();
+        assert!(!q.has_ranked_preloads_queued());
+
+        let promoted = q.submit_ranked(Priority::Preload, Some(1), Box::new(|| {})).unwrap();
+        assert!(q.has_ranked_preloads_queued());
+        assert!(promoted.promote(Priority::Foreground));
+        assert!(!q.has_ranked_preloads_queued(), "a promoted job left the preload band");
+
+        let cancelled = q.submit_ranked(Priority::Preload, Some(2), Box::new(|| {})).unwrap();
+        assert!(q.has_ranked_preloads_queued());
+        assert!(cancelled.cancel());
+        assert!(!q.has_ranked_preloads_queued(), "a cancelled job left the authoritative queue");
+
+        q.submit_ranked(Priority::Preload, Some(3), Box::new(|| {})).unwrap();
+        assert!(q.try_run_one_between(Priority::Preload, Priority::Preload));
+        assert!(!q.has_ranked_preloads_queued(), "a dequeued job is already running, not queued");
+        assert_eq!(unranked.status(), JobStatus::Queued, "the ranked job ran before unranked work");
     }
 
     #[test]
