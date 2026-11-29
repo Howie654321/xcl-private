@@ -29,6 +29,8 @@ pub const VAR_WIN: u32 = VAR_BUDGET + 2;
 /// never arrived" flag (`xcl_xk`, `xcl_x_dead`)
 pub const VAR_XK: u32 = VAR_BUDGET + 3;
 pub const VAR_XDEAD: u32 = VAR_BUDGET + 4;
+/// multi-wave safe barrier: whether this hardware wave is still counted in `XCL_BAR_ALIVE`
+pub const VAR_BAR_ALIVE: u32 = VAR_BUDGET + 7;
 /// split form: LDS written since the halves last met (the recompiler's `xcl_x_lw`, `Lw::lds_in_order`)
 pub const VAR_XLW: u32 = VAR_BUDGET + 6;
 /// `tw0 + 1` of the last image store / atomic through the k-th T# of `Lw::img_writes` (16
@@ -128,6 +130,9 @@ impl Init {
         }
         if var == super::lower_round::VAR_F32_MODE {
             return s.m.i32c(super::lower_round::MODE_INIT);
+        }
+        if var == VAR_BAR_ALIVE {
+            return s.m.i32c(1);
         }
         if var == VAR_FP16_RM || var == VAR_WIN || var == VAR_XK || var == VAR_XDEAD || var == VAR_XLW || (VAR_IMG_WRITE..VAR_IMG_WRITE + 16).contains(&var) {
             return s.m.i32c(0);
@@ -291,6 +296,9 @@ pub struct Lw {
     /// hardware waves of a compute or mesh thread group (None: another kind of entry), as the
     /// HLSL emitter's `compute_or_mesh_hw_waves`
     pub barrier_waves: Option<u32>,
+    /// multi-wave early-exit-safe `s_barrier` counters: `(groupshared, base)` where `base` is
+    /// `XCL_BAR_ALIVE` and `base + 1` is `XCL_BAR_STATE` (`(gen: 20, arrived: 12)`).
+    pub safe_bar: Option<(super::ops::GroupShared, u32)>,
     /// console waves per group, this thread's console wave and its partner half's lanes
     pub waves: u32,
     pub cw: Value,
@@ -1087,19 +1095,15 @@ impl Lw {
     fn sopp(&mut self, d: &Decoded, name: &str) -> LResult<()> {
         match name {
             "s_barrier" => {
-                // A compute or mesh group of several hardware waves: this barrier waits for
-                // every one of them at a barrier, and a console wave that has left – s_endpgm
-                // behind a branch around the barrier, the loop budget – or that ran one barrier
-                // fewer never arrives. On the console the waves left go on; on NVIDIA they wait
-                // for ever and the GPU hangs (`recomp::emit::PRELUDE_SAFE_BARRIER`). A retail
-                // title's mesh programs all have it: the first wave of a group whose vertex or
-                // primitive count is 0 runs a barrier the other waves branch around, then the
-                // one they all run. The HLSL path counts the waves still there
-                // (`xcl_s_barrier`): such a program is left to it.
-                if self.barrier_waves.is_some_and(|w| w > 1) && crate::gpu::recomp::emit::safe_barrier_wanted() {
-                    return err(d, "s_barrier in a group of several hardware waves");
+                // A compute or mesh group of several hardware waves uses the early-exit-safe,
+                // bounded LDS arrival barrier (`safe_barrier_sync`, matching `PRELUDE_SAFE_BARRIER`),
+                // so a console wave that left early (`s_endpgm` / loop budget) or skipped a barrier
+                // never hangs the remaining waves on PC hardware.
+                if self.safe_bar.is_some() {
+                    self.safe_barrier_sync();
+                } else {
+                    self.s.barrier(super::ops::barrier::GROUP_SYNC);
                 }
-                self.s.barrier(super::ops::barrier::GROUP_SYNC);
                 // (split form: both halves made their LDS writes before it)
                 self.lds_met();
                 Ok(())
