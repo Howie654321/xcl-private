@@ -1302,6 +1302,40 @@ pub(super) fn bound_pso(this: *mut c_void) -> usize {
     with(this, |s| s.pso)
 }
 
+/// Remap any superseded targets named in the first 256 slots of each descriptor table in `layout`
+/// / `args`. Only called when `placements::any_superseded()` is true.
+unsafe fn note_superseded_in_tables(u: &crate::gpu::uma::Uma, layout: Option<&Layout>, args: &[u8]) {
+    let Some(layout) = layout else { return };
+    const TABLE_SLOTS: usize = 256;
+    let mut table = [0u8; TABLE_SLOTS * 32];
+    for p in &layout.params {
+        let Param::Table { at } = *p else { continue };
+        let at = at as usize;
+        let Some(word) = args.get(at..at + 4) else { continue };
+        let offset = u32::from_le_bytes(word.try_into().unwrap()) as usize;
+        if offset == 0 {
+            continue;
+        }
+        let addr = u.base() + offset;
+        if u.in_committed_window(addr, table.len()) {
+            std::ptr::copy_nonoverlapping(addr as *const u8, table.as_mut_ptr(), table.len());
+        } else {
+            table.fill(0);
+            super::title_textures::read_committed_into(addr, &mut table);
+        }
+        for slot in table.chunks_exact(32) {
+            let index = u32::from_le_bytes(slot[..4].try_into().unwrap());
+            if slot[15] >> 4 < 8 || index == 0 {
+                continue;
+            }
+            let res = super::console_heap::named_by_index(index);
+            if res != 0 && res != super::console_heap::GONE {
+                super::placements::note_use(res);
+            }
+        }
+    }
+}
+
 /// `XCL_DUMP_TARGETS`: the resources the first 16 slots of each descriptor table of `this`'s
 /// graphics arguments name, each once (as `trace_reads_of_watched` reads them).
 pub(super) fn table_resources(this: *mut c_void) -> Vec<usize> {
@@ -5220,6 +5254,9 @@ unsafe fn bind_abi_with_root_resolved(
     let prepared = prepare_abi_state(this, u, gfx, user_sgprs)?;
     let PreparedAbiState { layout, args, inline, table_at, io_at, res_at, allocator, heaps } = prepared;
     want_root_views(layout.as_deref(), &args, super::view_want::Path::RootView);
+    if super::placements::any_superseded() {
+        note_superseded_in_tables(u, layout.as_deref(), &args);
+    }
     std::ptr::copy_nonoverlapping(args[inline..].as_ptr(), table_at as *mut u8, args.len() - inline);
     let io = prepared_abi_io(layout.as_deref(), &args, table_at, gfx, user_sgprs, u.base(), heaps, limits, groups, group_limit);
     let io_bytes = io.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>();
