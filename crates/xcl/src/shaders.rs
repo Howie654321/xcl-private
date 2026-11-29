@@ -3106,11 +3106,45 @@ fn graphics_variants_follow_first_use_instead_of_sorting_by_dump_bytes() {
     assert_eq!(history, [vec![9], vec![4], vec![1], vec![6]]);
 }
 
+/// Give recorded mesh pipelines part of the same startup budget. A long run of earlier menu
+/// graphics recipes can otherwise consume every worker before any mesh recipe is reached.
+fn graphics_worker_parts(buildable: &[usize], workers: usize, first_use: usize, is_mesh: impl Fn(usize) -> bool) -> Vec<Vec<usize>> {
+    let first_use_end = buildable.partition_point(|&index| index < first_use);
+    let (known, extra) = buildable.split_at(first_use_end);
+    let mesh_count = known.iter().filter(|&&index| is_mesh(index)).count();
+    let ordinary_count = known.len() - mesh_count;
+    if workers < 2 || mesh_count == 0 || ordinary_count == 0 {
+        return (0..workers).map(|i| buildable.iter().copied().skip(i).step_by(workers).collect()).collect();
+    }
+    let mesh_workers = (workers / 3).max(1).max(workers.saturating_sub(ordinary_count)).min(mesh_count).min(workers - 1);
+    let ordinary_workers = workers - mesh_workers;
+    let mut parts = vec![Vec::new(); workers];
+    for (i, index) in known.iter().copied().filter(|&index| !is_mesh(index)).enumerate() {
+        parts[i % ordinary_workers].push(index);
+    }
+    for (i, index) in known.iter().copied().filter(|&index| is_mesh(index)).enumerate() {
+        parts[ordinary_workers + i % mesh_workers].push(index);
+    }
+    for (i, &index) in extra.iter().enumerate() {
+        parts[i % workers].push(index);
+    }
+    crate::xlog_info!("Shader preparation: {mesh_workers} of {workers} workers start with {mesh_count} recorded mesh recipes");
+    parts
+}
+
+#[cfg(test)]
+#[test]
+fn recorded_mesh_and_ordinary_graphics_each_get_workers_before_variants() {
+    let parts = graphics_worker_parts(&[0, 1, 2, 3, 4, 5, 6, 7, 8], 3, 6, |index| (3..=6).contains(&index));
+    assert_eq!(parts, [vec![0, 2, 6], vec![1, 7], vec![3, 4, 5, 8]]);
+}
+
 fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress: &LaunchPreparation, staged_graphics: Option<&Path>, history: bool) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let path = progress.graphics_history.clone().unwrap_or_else(gfx_records::path);
     let legacy = progress.shared_history("used-graphics-pipelines", "bin");
     let mut local = if path.try_exists().map_err(|e| e.to_string())? { gfx_records::read_history_payloads(&path)? } else { Vec::new() };
+    let first_use_payloads = local.len();
     if staged_graphics.is_none() && path != legacy && gfx_records::variant_preload_enabled() {
         let variants = gfx_records::read(&gfx_records::variant_history_path(&path));
         let used = local.len();
@@ -3118,8 +3152,9 @@ fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress:
         crate::xlog_info!("Shader preparation: {appended} captured graphics variants follow {used} first-use history records");
     }
     let mut records = Vec::new();
+    let mut first_use_recipes = 0;
     let mut embedded = std::collections::HashMap::new();
-    for payload in local {
+    for (index, payload) in local.into_iter().enumerate() {
         match gfx_records::decode(&payload).ok_or("Unrecognized graphics history entry")? {
             gfx_records::Entry::Shader(key, code) => {
                 if crate::hle::d3d12x::real::shader_key(&code) != key {
@@ -3127,7 +3162,10 @@ fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress:
                 }
                 embedded.insert(key, code);
             }
-            entry => if let Some(record) = GraphicsHistoryRecord::from_entry(entry) { records.push((payload, record)); },
+            entry => if let Some(record) = GraphicsHistoryRecord::from_entry(entry) {
+                records.push((payload, record));
+                if index < first_use_payloads { first_use_recipes += 1; }
+            },
         }
     }
     let mut local_count = records.len();
@@ -3163,13 +3201,14 @@ fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress:
     if shared_missing != 0 { crate::xlog_info!("Shader preparation: {shared_missing} shared graphics recipes have no matching shaders in this title"); }
     if buildable.is_empty() { return Ok(()); }
     let workers = workers.clamp(1, buildable.len());
+    let first_use = if history { first_use_recipes } else { 0 };
+    let parts = graphics_worker_parts(&buildable, workers, first_use, |index| matches!(&records[index].1, GraphicsHistoryRecord::Mesh(_)));
     // each worker's part, with the shaders it needs (removed when they are done)
     let mut jobs = Vec::new();
-    for i in 0..workers {
+    for (i, part) in parts.into_iter().enumerate() {
         let path = std::env::temp_dir().join(format!("xcl-prepare-{}-{i}.bin", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let mut w = gfx_records::Writer::open(&path, u64::MAX).map_err(|e| format!("{}: {e}", path.display()))?;
-        let part: Vec<usize> = buildable.iter().copied().skip(i).step_by(workers).collect();
         let mut keys = HashSet::new();
         for &k in &part {
             w.add(&records[k].0).map_err(|e| format!("{}: {e}", path.display()))?;
