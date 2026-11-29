@@ -360,16 +360,21 @@ fn build_indirect(chain: &Arc<Chain>) -> Result<Arc<IndirectChain>, HRESULT> {
 }
 
 fn indirect_blobs_present(chain: &Chain, plan: &DispatchChain) -> bool {
-    plan.pieces.iter().map(Vec::as_slice).chain([chain.whole_code.as_slice()]).all(|dxil| {
+    let node = chain.builder.node;
+    let can_reuse_prepared = super::uses_prepared_compute_node(node, &chain.builder.device);
+    let has_blob = |dxil: &[u8], node| {
         super::driver_cache::path_for_chain_root_node(
             dxil,
             chain.builder.flags.0,
             super::driver_cache::ChainRoot::IndirectCbv,
             &chain.builder.samplers,
-            chain.builder.node,
+            node,
         )
         .and_then(|path| std::fs::metadata(path).ok())
         .is_some_and(|metadata| metadata.len() != 0)
+    };
+    plan.pieces.iter().map(Vec::as_slice).chain([chain.whole_code.as_slice()]).all(|dxil| {
+        (can_reuse_prepared && has_blob(dxil, 0)) || has_blob(dxil, node)
     })
 }
 

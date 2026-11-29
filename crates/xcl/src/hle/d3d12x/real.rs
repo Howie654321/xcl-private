@@ -6214,32 +6214,45 @@ enum ComputeBuild {
     IndirectChain,
 }
 
+fn uses_prepared_compute_node(node: u32, device: &ID3D12Device) -> bool {
+    node == 1 && unsafe { device.GetNodeCount() } == 1
+}
+
 unsafe fn compute_container(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE_PIPELINE_STATE_DESC, rs: *mut c_void,
     dxil: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], record: u64, riid: *const GUID,
     ppv: *mut *mut c_void, mode: ComputeBuild) -> (HRESULT, std::time::Duration, bool) {
-    if matches!(mode, ComputeBuild::Whole | ComputeBuild::CachedWhole)
-        && d.NodeMask == 1
-        && ID3D12Device::from_raw_borrowed(&this).is_some_and(|device| device.GetNodeCount() == 1)
+    let cached_only = mode == ComputeBuild::CachedWhole;
+    if ID3D12Device::from_raw_borrowed(&this)
+        .is_some_and(|device| uses_prepared_compute_node(d.NodeMask, device))
     {
         // The console names its only node explicitly. The prepared Windows descriptor uses zero.
+        // Keep each chain's root identity and accept old blobs built with the original mask.
         let mut single_node = std::ptr::read(d);
         single_node.NodeMask = 0;
-        let prepared = compute_container_exact(this, f, &single_node, rs, dxil, samplers, record, riid, ppv, ComputeBuild::CachedWhole);
+        let prepared = compute_container_exact(this, f, &single_node, rs, dxil, samplers, record, riid, ppv, mode, true);
+        if prepared.0 >= 0 && matches!(mode, ComputeBuild::DirectChain | ComputeBuild::IndirectChain)
+            && dxil.len() >= huge_pso_bytes()
+        {
+            static NOTED: AtomicBool = AtomicBool::new(false);
+            if !NOTED.swap(true, Ordering::Relaxed) {
+                crate::xlog_info!("D3D12.X: reused a single-node preload for compute chain record {record:016x}");
+            }
+        }
         if prepared.0 >= 0 || !stale_cached_pso_refusal(prepared.0) {
             return prepared;
         }
-        let legacy = compute_container_exact(this, f, d, rs, dxil, samplers, record, riid, ppv, ComputeBuild::CachedWhole);
-        if legacy.0 >= 0 || !stale_cached_pso_refusal(legacy.0) || mode == ComputeBuild::CachedWhole {
+        let legacy = compute_container_exact(this, f, d, rs, dxil, samplers, record, riid, ppv, mode, true);
+        if legacy.0 >= 0 || !stale_cached_pso_refusal(legacy.0) || cached_only {
             return legacy;
         }
-        return compute_container_exact(this, f, &single_node, rs, dxil, samplers, record, riid, ppv, mode);
+        return compute_container_exact(this, f, &single_node, rs, dxil, samplers, record, riid, ppv, mode, false);
     }
-    compute_container_exact(this, f, d, rs, dxil, samplers, record, riid, ppv, mode)
+    compute_container_exact(this, f, d, rs, dxil, samplers, record, riid, ppv, mode, cached_only)
 }
 
 unsafe fn compute_container_exact(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE_PIPELINE_STATE_DESC, rs: *mut c_void,
     dxil: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], record: u64, riid: *const GUID,
-    ppv: *mut *mut c_void, mode: ComputeBuild) -> (HRESULT, std::time::Duration, bool) {
+    ppv: *mut *mut c_void, mode: ComputeBuild, cached_only: bool) -> (HRESULT, std::time::Duration, bool) {
     let mut copy: D3D12_COMPUTE_PIPELINE_STATE_DESC = std::ptr::read(d);
     copy.pRootSignature = std::mem::transmute::<*mut c_void, std::mem::ManuallyDrop<Option<ID3D12RootSignature>>>(rs);
     copy.CS = bytecode(dxil);
@@ -6295,7 +6308,7 @@ unsafe fn compute_container_exact(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE
     let rejected_generation = cached.clone();
     if let Some(b) = &cached {
         copy.CachedPSO = D3D12_CACHED_PIPELINE_STATE { pCachedBlob: b.as_ptr() as *const c_void, CachedBlobSizeInBytes: b.len() };
-    } else if mode == ComputeBuild::CachedWhole {
+    } else if cached_only {
         return (E_INVALIDARG, std::time::Duration::ZERO, false);
     }
     // in the background, a few at a time and within the commit headroom the program asks for
@@ -6320,7 +6333,7 @@ unsafe fn compute_container_exact(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE
         if from_disk {
             driver_cache::note(false, loaded.take());
         }
-        if mode == ComputeBuild::CachedWhole {
+        if cached_only {
             return (hr, in_driver, false);
         }
         copy.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
