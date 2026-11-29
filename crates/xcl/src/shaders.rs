@@ -1965,6 +1965,8 @@ mod pipeline_cap_tests {
     fn stale_blob_cannot_bypass_the_offline_pipeline_cap() {
         use super::{Pipelines, recomp, Ordering};
         use std::time::{Instant, SystemTime, UNIX_EPOCH};
+        // Pipelines::make* stores into the process-wide library builder that the library tests begin.
+        let _serial = crate::shaders::pipeline_library::BUILD_TEST.lock().unwrap_or_else(|e| e.into_inner());
 
         struct Scratch(std::path::PathBuf);
         impl Drop for Scratch {
@@ -2010,6 +2012,7 @@ mod pipeline_cap_tests {
         use std::sync::Arc;
         use std::time::{SystemTime, UNIX_EPOCH};
         use windows::Win32::Graphics::Direct3D12::*;
+        let _serial = crate::shaders::pipeline_library::BUILD_TEST.lock().unwrap_or_else(|e| e.into_inner());
 
         struct Scratch(std::path::PathBuf);
         impl Drop for Scratch {
@@ -4435,6 +4438,7 @@ mod tests {
             recomp::runner::skip_test(&e);
             return;
         }
+        let _serial = crate::shaders::pipeline_library::BUILD_TEST.lock().unwrap_or_else(|e| e.into_inner());
         struct Temp(std::path::PathBuf);
         impl Drop for Temp {
             fn drop(&mut self) {
