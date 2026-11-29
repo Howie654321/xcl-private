@@ -133,10 +133,9 @@ fn bits(n: usize) -> u32 {
 
 /// A constant table of 32-bit words.
 fn table(lw: &mut Lw, name: &str, words: &[u32]) -> Value {
-    let vals: Vec<Value> = words.iter().map(|&w| lw.c(w)).collect();
     let i32 = lw.s.m.i32();
     let at = lw.s.m.array(words.len() as u64, i32);
-    let init = lw.s.m.aggregate(at, &vals);
+    let init = lw.s.m.const_data_i32(words);
     lw.s.m.global(name, at, 0, Some(init), true, 4)
 }
 

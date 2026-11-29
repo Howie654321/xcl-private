@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use super::bitstream::{signed, BitWriter};
+use super::bitstream::{signed, AbbrevOp, BitWriter};
 
 mod opt;
 #[cfg(test)]
@@ -60,6 +60,9 @@ enum ConstDef {
     Undef(Ty),
     Null(Ty),
     Aggregate(Ty, Vec<Value>),
+    /// Packed `i32` constant array (`CST_CODE_DATA = 22`), avoiding per-element `CST_CODE_INTEGER`
+    /// interning for large lookup tables (e.g. `compact.rs`).
+    DataI32(Ty, Vec<u32>),
 }
 
 #[derive(Clone)]
@@ -462,6 +465,16 @@ impl Module {
         self.constant(ConstDef::Aggregate(ty, elems.to_vec()))
     }
 
+    /// Packed `[N x i32]` constant data array (`CST_CODE_DATA`), avoiding interning each element.
+    pub fn const_data_i32(&mut self, words: &[u32]) -> Value {
+        let i32 = self.i32();
+        let at = self.array(words.len() as u64, i32);
+        if words.is_empty() {
+            return self.null(at);
+        }
+        self.constant(ConstDef::DataI32(at, words.to_vec()))
+    }
+
     // ---- functions and globals
 
     /// Declares (or finds) a function by name.
@@ -511,7 +524,12 @@ impl Module {
                 self.ptr(t, 0)
             }
             Value::Const(c) => match &self.consts[c as usize] {
-                ConstDef::Int(t, _) | ConstDef::Float(t, _) | ConstDef::Undef(t) | ConstDef::Null(t) | ConstDef::Aggregate(t, _) => *t,
+                ConstDef::Int(t, _)
+                | ConstDef::Float(t, _)
+                | ConstDef::Undef(t)
+                | ConstDef::Null(t)
+                | ConstDef::Aggregate(t, _)
+                | ConstDef::DataI32(t, _) => *t,
             },
             Value::Inst(i) => self.insts[i as usize].ty,
         }
@@ -964,24 +982,40 @@ impl Module {
 
         // Module-level constants.
         if n_consts > 0 {
+            const ABBREV_CST_INT: &[AbbrevOp] = &[AbbrevOp::Literal(CST_CODE_INTEGER as u64), AbbrevOp::Vbr(6)];
+            const ABBREV_CST_F32: &[AbbrevOp] = &[AbbrevOp::Literal(CST_CODE_FLOAT as u64), AbbrevOp::Fixed(32)];
+            const ABBREV_CST_DATA: &[AbbrevOp] = &[AbbrevOp::Literal(CST_CODE_DATA as u64), AbbrevOp::ArrayFixed(32)];
             w.enter_block(BLOCK_CONSTANTS);
+            let ab_int = w.define_abbrev(ABBREV_CST_INT);
+            let ab_f32 = w.define_abbrev(ABBREV_CST_F32);
+            let ab_data = w.define_abbrev(ABBREV_CST_DATA);
             let mut cur_ty = None;
             for c in self.consts.iter().enumerate().filter(|(i, _)| cused[*i]).map(|x| x.1) {
                 let t = match c {
-                    ConstDef::Int(t, _) | ConstDef::Float(t, _) | ConstDef::Undef(t) | ConstDef::Null(t) | ConstDef::Aggregate(t, _) => *t,
+                    ConstDef::Int(t, _)
+                    | ConstDef::Float(t, _)
+                    | ConstDef::Undef(t)
+                    | ConstDef::Null(t)
+                    | ConstDef::Aggregate(t, _)
+                    | ConstDef::DataI32(t, _) => *t,
                 };
                 if cur_ty != Some(t) {
                     w.record(CST_CODE_SETTYPE, &[t.0 as u64]);
                     cur_ty = Some(t);
                 }
                 match c {
-                    ConstDef::Int(_, v) => w.record(CST_CODE_INTEGER, &[signed(*v)]),
+                    ConstDef::Int(_, v) => w.emit_abbrev(ab_int, ABBREV_CST_INT, &[signed(*v)]),
+                    ConstDef::Float(_, bits) if *bits <= u32::MAX as u64 => w.emit_abbrev(ab_f32, ABBREV_CST_F32, &[*bits]),
                     ConstDef::Float(_, bits) => w.record(CST_CODE_FLOAT, &[*bits]),
                     ConstDef::Undef(_) => w.record(CST_CODE_UNDEF, &[]),
                     ConstDef::Null(_) => w.record(CST_CODE_NULL, &[]),
                     ConstDef::Aggregate(_, e) => {
                         let ops: Vec<u64> = e.iter().map(|&v| abs(v)).collect();
                         w.record(CST_CODE_AGGREGATE, &ops)
+                    }
+                    ConstDef::DataI32(_, words) => {
+                        let ops: Vec<u64> = words.iter().map(|&x| x as u64).collect();
+                        w.emit_abbrev(ab_data, ABBREV_CST_DATA, &ops);
                     }
                 }
             }
@@ -1023,15 +1057,16 @@ impl Module {
         }
         w.end_block();
 
-        // The entry's body.
-        w.enter_block(BLOCK_FUNCTION);
+        // The entry's body (abbrev width 4 -> 12 user abbreviations for hot DXIL opcodes).
+        w.enter_block_with_width(BLOCK_FUNCTION, 4);
+        let ab = FuncAbbrevs::define(&mut w);
         w.record(FUNC_CODE_DECLAREBLOCKS, &[order.len() as u64]);
         let mut inst_id = inst_base;
         let mut operands = Vec::new();
         for &b in &order {
             for k in 0..self.blocks[b].len() {
                 let i = self.blocks[b][k] as usize;
-                self.write_inst(&mut w, i, inst_id, &abs, &pos, &mut operands);
+                self.write_inst(&mut w, &ab, i, inst_id, &abs, &pos, &mut operands);
                 if !self.is_void(self.insts[i].ty) {
                     inst_id += 1;
                 }
@@ -1230,6 +1265,7 @@ impl Module {
     fn write_inst(
         &self,
         w: &mut BitWriter,
+        ab: &FuncAbbrevs,
         i: usize,
         inst_id: u64,
         abs: &dyn Fn(Value) -> u64,
@@ -1255,21 +1291,22 @@ impl Module {
         ops.clear();
         match &self.insts[i].op {
             Op::Bin(op, a, b, flags) => {
-                ops.extend_from_slice(&[rel(*a), rel(*b), *op as u64]);
-                if *flags != 0 {
-                    ops.push(*flags);
+                if *flags == 0 {
+                    w.emit_abbrev(ab.binop, ABBREV_BINOP, &[rel(*a), rel(*b), *op as u64]);
+                } else {
+                    ops.extend_from_slice(&[rel(*a), rel(*b), *op as u64, *flags]);
+                    w.record(FUNC_CODE_INST_BINOP, ops);
                 }
-                w.record(FUNC_CODE_INST_BINOP, ops)
             }
-            Op::Cast(op, v, t) => w.record(FUNC_CODE_INST_CAST, &[rel(*v), t.0 as u64, *op as u64]),
-            Op::Cmp(p, a, b) => w.record(FUNC_CODE_INST_CMP2, &[rel(*a), rel(*b), *p as u64]),
-            Op::Select(c, t, f) => w.record(FUNC_CODE_INST_VSELECT, &[rel(*t), rel(*f), rel(*c)]),
-            Op::Extract(a, idx) => w.record(FUNC_CODE_INST_EXTRACTVAL, &[rel(*a), *idx as u64]),
+            Op::Cast(op, v, t) => w.emit_abbrev(ab.cast, ABBREV_CAST, &[rel(*v), t.0 as u64, *op as u64]),
+            Op::Cmp(p, a, b) => w.emit_abbrev(ab.cmp2, ABBREV_CMP2, &[rel(*a), rel(*b), *p as u64]),
+            Op::Select(c, t, f) => w.emit_abbrev(ab.vselect, ABBREV_VSELECT, &[rel(*t), rel(*f), rel(*c)]),
+            Op::Extract(a, idx) => w.emit_abbrev(ab.extract, ABBREV_EXTRACT, &[rel(*a), *idx as u64]),
             Op::Call(f, args) => {
                 let fd = &self.funcs[*f as usize];
-                ops.extend_from_slice(&[0, 1 << 15, fd.ty.0 as u64, rel(Value::Func(*f))]);
+                ops.extend_from_slice(&[fd.ty.0 as u64, rel(Value::Func(*f))]);
                 ops.extend(args.iter().map(|&a| rel(a)));
-                w.record(FUNC_CODE_INST_CALL, ops)
+                w.emit_abbrev(ab.call, ABBREV_CALL, ops);
             }
             Op::Phi(inc) => {
                 ops.push(self.insts[i].ty.0 as u64);
@@ -1278,22 +1315,30 @@ impl Module {
                     ops.push(signed(inst_id as i64 - abs(v) as i64));
                     ops.push(bb(b));
                 }
-                w.record(FUNC_CODE_INST_PHI, ops)
+                w.emit_abbrev(ab.phi, ABBREV_PHI, ops);
             }
             Op::Load(p, align) => {
                 let a = if *align == 0 { 0 } else { align.trailing_zeros() as u64 + 1 };
-                w.record(FUNC_CODE_INST_LOAD, &[rel(*p), self.insts[i].ty.0 as u64, a, 0])
+                if a == 3 {
+                    w.emit_abbrev(ab.load, ABBREV_LOAD, &[rel(*p), self.insts[i].ty.0 as u64]);
+                } else {
+                    w.record(FUNC_CODE_INST_LOAD, &[rel(*p), self.insts[i].ty.0 as u64, a, 0]);
+                }
             }
             Op::Store(p, v, align) => {
                 let a = if *align == 0 { 0 } else { align.trailing_zeros() as u64 + 1 };
-                w.record(FUNC_CODE_INST_STORE, &[rel(*p), rel(*v), a, 0])
+                if a == 3 {
+                    w.emit_abbrev(ab.store, ABBREV_STORE, &[rel(*p), rel(*v)]);
+                } else {
+                    w.record(FUNC_CODE_INST_STORE, &[rel(*p), rel(*v), a, 0]);
+                }
             }
             Op::Gep(p, idx) => {
                 let pt = self.value_ty(*p);
                 let (src, _) = self.pointee_of(pt).unwrap_or((pt, 0));
-                ops.extend_from_slice(&[1, src.0 as u64, rel(*p)]);
+                ops.extend_from_slice(&[src.0 as u64, rel(*p)]);
                 ops.extend(idx.iter().map(|&v| rel(v)));
-                w.record(FUNC_CODE_INST_GEP, ops)
+                w.emit_abbrev(ab.gep, ABBREV_GEP, ops);
             }
             Op::AtomicRmw(op, p, v) => {
                 // [ptr, val, op, vol, ordering, synchscope (crossthread = 1)]
@@ -1309,8 +1354,8 @@ impl Module {
                 let a = align.trailing_zeros() as u64 + 1;
                 w.record(FUNC_CODE_INST_ALLOCA, &[t.0 as u64, i32t.0 as u64, abs(*n), a | 1 << 6])
             }
-            Op::Br(b) => w.record(FUNC_CODE_INST_BR, &[bb(*b)]),
-            Op::CondBr(c, t, f) => w.record(FUNC_CODE_INST_BR, &[bb(*t), bb(*f), rel(*c)]),
+            Op::Br(b) => w.emit_abbrev(ab.br, ABBREV_BR, &[bb(*b)]),
+            Op::CondBr(c, t, f) => w.emit_abbrev(ab.condbr, ABBREV_CONDBR, &[bb(*t), bb(*f), rel(*c)]),
             Op::Switch(v, d, cases) => {
                 ops.extend_from_slice(&[self.value_ty(*v).0 as u64, rel(*v), bb(*d)]);
                 for &(c, b) in cases {
@@ -1330,7 +1375,12 @@ impl Module {
             Value::Global(g) => self.globals[g as usize].ptr,
             Value::Func(f) => self.type_ids[&TypeDef::Ptr(self.funcs[f as usize].ty, 0)],
             Value::Const(c) => match &self.consts[c as usize] {
-                ConstDef::Int(t, _) | ConstDef::Float(t, _) | ConstDef::Undef(t) | ConstDef::Null(t) | ConstDef::Aggregate(t, _) => *t,
+                ConstDef::Int(t, _)
+                | ConstDef::Float(t, _)
+                | ConstDef::Undef(t)
+                | ConstDef::Null(t)
+                | ConstDef::Aggregate(t, _)
+                | ConstDef::DataI32(t, _) => *t,
             },
             Value::Inst(i) => self.insts[i as usize].ty,
         }
@@ -1389,6 +1439,7 @@ const CST_CODE_UNDEF: u32 = 3;
 const CST_CODE_INTEGER: u32 = 4;
 const CST_CODE_FLOAT: u32 = 6;
 const CST_CODE_AGGREGATE: u32 = 7;
+const CST_CODE_DATA: u32 = 22;
 
 const METADATA_STRING: u32 = 1;
 const METADATA_VALUE: u32 = 2;
@@ -1416,6 +1467,66 @@ const FUNC_CODE_INST_ATOMICRMW: u32 = 38;
 const FUNC_CODE_INST_GEP: u32 = 43;
 const FUNC_CODE_INST_STORE: u32 = 44;
 const FUNC_CODE_INST_CMPXCHG: u32 = 46;
+
+const ABBREV_BINOP: &[AbbrevOp] = &[AbbrevOp::Literal(FUNC_CODE_INST_BINOP as u64), AbbrevOp::Vbr(5), AbbrevOp::Vbr(5), AbbrevOp::Fixed(4)];
+const ABBREV_CAST: &[AbbrevOp] = &[AbbrevOp::Literal(FUNC_CODE_INST_CAST as u64), AbbrevOp::Vbr(5), AbbrevOp::Vbr(5), AbbrevOp::Fixed(4)];
+const ABBREV_CMP2: &[AbbrevOp] = &[AbbrevOp::Literal(FUNC_CODE_INST_CMP2 as u64), AbbrevOp::Vbr(5), AbbrevOp::Vbr(5), AbbrevOp::Fixed(6)];
+const ABBREV_VSELECT: &[AbbrevOp] = &[AbbrevOp::Literal(FUNC_CODE_INST_VSELECT as u64), AbbrevOp::Vbr(5), AbbrevOp::Vbr(5), AbbrevOp::Vbr(5)];
+const ABBREV_EXTRACT: &[AbbrevOp] = &[AbbrevOp::Literal(FUNC_CODE_INST_EXTRACTVAL as u64), AbbrevOp::Vbr(5), AbbrevOp::Vbr(4)];
+const ABBREV_LOAD: &[AbbrevOp] = &[AbbrevOp::Literal(FUNC_CODE_INST_LOAD as u64), AbbrevOp::Vbr(6), AbbrevOp::Vbr(5), AbbrevOp::Literal(3), AbbrevOp::Literal(0)];
+const ABBREV_STORE: &[AbbrevOp] = &[AbbrevOp::Literal(FUNC_CODE_INST_STORE as u64), AbbrevOp::Vbr(6), AbbrevOp::Vbr(5), AbbrevOp::Literal(3), AbbrevOp::Literal(0)];
+const ABBREV_BR: &[AbbrevOp] = &[AbbrevOp::Literal(FUNC_CODE_INST_BR as u64), AbbrevOp::Vbr(6)];
+const ABBREV_CONDBR: &[AbbrevOp] = &[AbbrevOp::Literal(FUNC_CODE_INST_BR as u64), AbbrevOp::Vbr(6), AbbrevOp::Vbr(6), AbbrevOp::Vbr(5)];
+const ABBREV_CALL: &[AbbrevOp] = &[
+    AbbrevOp::Literal(FUNC_CODE_INST_CALL as u64),
+    AbbrevOp::Literal(0),
+    AbbrevOp::Literal(1 << 15),
+    AbbrevOp::Vbr(5),
+    AbbrevOp::Vbr(6),
+    AbbrevOp::ArrayVbr(5),
+];
+const ABBREV_PHI: &[AbbrevOp] = &[AbbrevOp::Literal(FUNC_CODE_INST_PHI as u64), AbbrevOp::Vbr(5), AbbrevOp::ArrayVbr(6)];
+const ABBREV_GEP: &[AbbrevOp] = &[
+    AbbrevOp::Literal(FUNC_CODE_INST_GEP as u64),
+    AbbrevOp::Literal(1),
+    AbbrevOp::Vbr(5),
+    AbbrevOp::Vbr(5),
+    AbbrevOp::ArrayVbr(5),
+];
+
+struct FuncAbbrevs {
+    binop: u32,
+    cast: u32,
+    cmp2: u32,
+    vselect: u32,
+    extract: u32,
+    load: u32,
+    store: u32,
+    br: u32,
+    condbr: u32,
+    call: u32,
+    phi: u32,
+    gep: u32,
+}
+
+impl FuncAbbrevs {
+    fn define(w: &mut BitWriter) -> Self {
+        Self {
+            binop: w.define_abbrev(ABBREV_BINOP),
+            cast: w.define_abbrev(ABBREV_CAST),
+            cmp2: w.define_abbrev(ABBREV_CMP2),
+            vselect: w.define_abbrev(ABBREV_VSELECT),
+            extract: w.define_abbrev(ABBREV_EXTRACT),
+            load: w.define_abbrev(ABBREV_LOAD),
+            store: w.define_abbrev(ABBREV_STORE),
+            br: w.define_abbrev(ABBREV_BR),
+            condbr: w.define_abbrev(ABBREV_CONDBR),
+            call: w.define_abbrev(ABBREV_CALL),
+            phi: w.define_abbrev(ABBREV_PHI),
+            gep: w.define_abbrev(ABBREV_GEP),
+        }
+    }
+}
 
 // ------------------------------------------------------- introspection
 
@@ -1628,25 +1739,14 @@ mod tests {
     }
 
     fn symtab_names(bc: &[u8]) -> Vec<String> {
-        assert!(bc.starts_with(&[b'B', b'C', 0xC0, 0xDE]));
-        let (mut bit, mut w, mut blk, mut stack, mut out) = (32usize, 2u32, 0u32, Vec::new(), Vec::new());
-        let bits = |bit: &mut usize, n: u32| (0..n).fold(0u64, |v, k| { let b = (bc[*bit / 8] >> (*bit % 8)) & 1; *bit += 1; v | ((b as u64) << k) });
-        let vbr = |bit: &mut usize, n: u32| {
-            let (mut o, mut s, hi) = (0u64, 0u32, 1u64 << (n - 1));
-            loop { let c = bits(bit, n); o |= (c & (hi - 1)) << s; if c & hi == 0 { return o; } s += n - 1; }
-        };
-        while bit + w as usize <= bc.len() * 8 {
-            match bits(&mut bit, w) {
-                0 => { bit = (bit + 31) & !31; if let Some((pw, pb)) = stack.pop() { w = pw; blk = pb; } else { break; } }
-                1 => { let (id, nw) = (vbr(&mut bit, 8) as u32, vbr(&mut bit, 4) as u32); bit = ((bit + 31) & !31) + 32; stack.push((w, blk)); w = nw; blk = id; }
-                3 => {
-                    let (code, n) = (vbr(&mut bit, 6) as u32, vbr(&mut bit, 6) as usize);
-                    let ops: Vec<u64> = (0..n).map(|_| vbr(&mut bit, 6)).collect();
-                    if blk == BLOCK_VALUE_SYMTAB && code == VST_CODE_ENTRY { out.push(String::from_utf8(ops[1..].iter().map(|&x| x as u8).collect()).unwrap()); }
-                }
-                other => panic!("unexpected abbrev {other}"),
+        fn walk(b: &super::super::bitreader_tests::Block, out: &mut Vec<String>) {
+            if b.id == BLOCK_VALUE_SYMTAB {
+                out.extend(b.records_with(VST_CODE_ENTRY).iter().map(|ops| String::from_utf8(ops[1..].iter().map(|&x| x as u8).collect()).unwrap()));
             }
+            b.blocks.iter().for_each(|c| walk(c, out));
         }
+        let mut out = Vec::new();
+        walk(&super::super::bitreader_tests::parse(bc), &mut out);
         out
     }
 
