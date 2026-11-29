@@ -770,10 +770,9 @@ fn plane_view(view: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>, array: u16) -> D3
     v
 }
 
-/// (tests) Whether `res` is kept.
-#[cfg(test)]
+/// Whether `res` is kept (`barrier_groups`: its way into UNORDERED_ACCESS is `plan_barriers`'s).
 pub(super) fn kept(res: usize) -> bool {
-    OBJECTS.contains(res)
+    any_kept() && OBJECTS.contains(res)
 }
 
 /// (tests) The state line L2 gives for the buffer `res` is in, and whether that buffer has a

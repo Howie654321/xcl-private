@@ -4940,10 +4940,18 @@ unsafe fn emit_uav_barrier_pc(this: *mut c_void) {
 }
 
 /// command list #146 console compute/UAV barrier (used by `XboxBvhBuilder.dll` between BVH
-/// build passes): emits a global UAV barrier so UMA writes become visible to the next pass
-pub(super) unsafe extern "system" fn uav_barrier_x(this: *mut c_void, _n: u32, _barriers: *const c_void) {
+/// build passes and by titles using enhanced barriers): emits a global UAV barrier so UMA writes
+/// become visible to the next pass, and translates texture barrier groups into legacy transitions
+/// (`barrier_groups`) routed through `resource_barrier_x`.
+pub(super) unsafe extern "system" fn uav_barrier_x(this: *mut c_void, n: u32, barriers: *const c_void) {
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
     emit_uav_barrier_pc(this);
+    if super::barrier_groups::enabled() {
+        let moves = super::barrier_groups::transitions(n, barriers, list_type(this) == D3D12_COMMAND_LIST_TYPE_DIRECT);
+        if !moves.is_empty() {
+            resource_barrier_x(this, moves.len() as u32, moves.as_ptr());
+        }
+    }
 }
 
 /// A UAV barrier for all resources on `list`, where a list takes one (a copy list and a bundle
@@ -6353,6 +6361,8 @@ pub(super) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u3
             }
             // UAV writes before (or after) the transition: the same holds for the window buffers
             uav_transition |= (b[5] | b[6]) & UNORDERED_ACCESS != 0;
+            let res = (b[2] as u64 | (b[3] as u64) << 32) as usize;
+            super::barrier_groups::note_legacy_state(res, b[4], b[6]);
         }
         out.push(b);
     }

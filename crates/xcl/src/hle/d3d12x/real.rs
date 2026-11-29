@@ -2509,6 +2509,7 @@ unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
             super::small_tex::gone(this as usize);
         }
         super::depth_uav::forget(this as usize);
+        super::barrier_groups::forget(this as usize);
         let final_state = super::title_textures::forget(this as usize);
         super::lut3d::forget(this as usize);
         if !had_private_data {

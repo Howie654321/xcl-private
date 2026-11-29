@@ -11,6 +11,7 @@
 
 mod alloc_pool;
 pub use alloc_pool::AllocatorSubmitStats;
+mod barrier_groups;
 mod build_queue;
 pub mod bind;
 mod bvh_want;
