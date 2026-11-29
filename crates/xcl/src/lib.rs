@@ -23,6 +23,7 @@ pub mod loader;
 pub mod modules;
 pub mod pe;
 pub mod preflight;
+pub mod ram_budget;
 pub mod report;
 pub mod resolver;
 pub mod rpf;
