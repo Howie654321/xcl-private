@@ -13,7 +13,8 @@ use windows::Win32::Graphics::Direct3D12::{
 // DXIL size alone does not predict driver time. Retain only measured slow creations.
 pub(crate) const MIN_DXIL_BYTES: usize = 32 << 10;
 const MIN_BUILD_TIME: Duration = Duration::from_millis(200);
-const MAX_BYTES: usize = 32 << 20;
+const ADMISSION_LIMIT_BYTES: usize = 96 << 20;
+const MAX_BYTES: usize = 128 << 20;
 const MAX_ADDITIONS: usize = 256;
 const MAX_SNAPSHOTS: usize = 2;
 const QUIET: Duration = Duration::from_secs(6);
@@ -61,12 +62,13 @@ pub(crate) fn activate(device: &ID3D12Device) {
             }
         },
     };
+    let full = library.serialized_size() >= ADMISSION_LIMIT_BYTES;
     if CACHE.set(Cache {
         path,
         library,
         reopened,
         names: std::array::from_fn(|_| Mutex::new(())),
-        writes: Mutex::new(Writes::default()),
+        writes: Mutex::new(Writes { full, ..Writes::default() }),
     }).is_ok() {
         crate::xlog_info!("Pipeline library: title compute history {}", if reopened { "reopened" } else { "started empty" });
     }
@@ -105,7 +107,9 @@ pub(crate) fn remember(name: &str, pipeline: &ID3D12PipelineState, build_time: D
         return;
     }
     writes.added += 1;
-    writes.full = cache.library.serialized_size() >= MAX_BYTES;
+    // Leave room for the entry that crosses the admission limit. The driver
+    // reports the resulting size only after accepting the new pipeline.
+    writes.full = cache.library.serialized_size() >= ADMISSION_LIMIT_BYTES;
     writes.updated = Some(Instant::now());
     if !writes.saving {
         writes.saving = std::thread::Builder::new().name("xcl-compute-library".into())
@@ -124,7 +128,7 @@ fn save_after_quiet(cache: &Cache) {
             let bytes = if cache.library.serialized_size() <= MAX_BYTES {
                 cache.library.serialize().map_err(|error| error.to_string())
             } else {
-                Err("the serialized library exceeds its 32 MiB limit".into())
+                Err(format!("the serialized library exceeds its {} MiB limit", MAX_BYTES >> 20))
             };
             (writes.added, bytes)
         };
