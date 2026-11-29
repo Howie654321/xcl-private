@@ -2845,7 +2845,7 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
             if super::vram::level_pages() && super::vram::has_lazy_levels(d.res.as_raw() as usize) {
                 // (the queue waits for these mappings before the copies: `vram::before_execute`
                 // below; what a level's fresh pages held is another texture's, so all of it goes up)
-                if !map_levels_with_texels(&d.res, &subresources_in(d.src, &d.tex, d.pages.as_deref())).is_empty() {
+                if !map_levels_with_texels_in(&d.res, d.src, &d.tex, d.pages.as_deref()).is_empty() {
                     changed = None;
                 }
                 unmapped = super::vram::has_unmapped_levels(d.res.as_raw() as usize);
@@ -2966,20 +2966,56 @@ pub unsafe fn upload_and_wait(dev: &ID3D12Device, queue: &ID3D12CommandQueue, re
 /// `read_committed`). It keeps no pages, reads as zeros as it would with them, and its copy goes
 /// to tiles that are not mapped, which drops it (tiled resources tier 2). Returns the levels that
 /// got pages now (`vram::map_levels`).
+unsafe fn map_levels_from_present(r: &ID3D12Resource, count: usize, present: Vec<u32>) -> Vec<u32> {
+    // a level that had texels and has none now: the title took its memory, and it gives back its
+    // pages (this upload would only have written zeros to them)
+    let zero: Vec<u32> = (0..count as u32).filter(|l| !present.contains(l)).collect();
+    super::vram::unmap_levels(r, &zero);
+    super::vram::map_levels(r, Some(&present))
+}
+
+/// (`vram::level_pages`) Like `map_levels_with_texels`, checking each level's tiled bytes in place
+/// (`Chain::level_has_nonzero` / `volume_has_nonzero`) without allocating or detiling subresources.
+unsafe fn map_levels_with_texels_in(r: &ID3D12Resource, va: usize, tex: &xg::Texture, pages: Option<&texture_upload::PageMap>) -> Vec<u32> {
+    if !super::vram::has_lazy_levels(r.as_raw() as usize) {
+        return Vec::new();
+    }
+    let Some(tex) = tex.texels() else { return Vec::new() };
+    let c = &tex.chain;
+    let (count, present) = if tex.depth > 0 {
+        let present = texture_upload::read(pages, va, tex.size() as usize, |mem| {
+            (0..c.levels.len()).filter(|&i| c.volume_has_nonzero(mem, i)).map(|i| i as u32).collect()
+        });
+        (c.levels.len(), present)
+    } else {
+        let n = tex.array as usize * c.levels.len();
+        let mut present = Vec::new();
+        for s in 0..tex.array as usize {
+            texture_upload::read(pages, va + s * c.slice_bytes, c.slice_bytes, |slice| {
+                for i in 0..c.levels.len() {
+                    if c.level_has_nonzero(slice, i, s) {
+                        present.push((s * c.levels.len() + i) as u32);
+                    }
+                }
+            });
+        }
+        (n, present)
+    };
+    map_levels_from_present(r, count, present)
+}
+
+#[cfg(test)]
 unsafe fn map_levels_with_texels(r: &ID3D12Resource, subs: &[Subresource]) -> Vec<u32> {
     if !super::vram::has_lazy_levels(r.as_raw() as usize) {
         return Vec::new();
     }
     // (one slice: its subresources are its levels)
     let present: Vec<u32> = subs.iter().enumerate().filter(|(_, s)| !all_zero(&s.data)).map(|(i, _)| i as u32).collect();
-    // a level that had texels and has none now: the title took its memory, and it gives back its
-    // pages (this upload would only have written zeros to them)
-    let zero: Vec<u32> = (0..subs.len() as u32).filter(|l| !present.contains(l)).collect();
-    super::vram::unmap_levels(r, &zero);
-    super::vram::map_levels(r, Some(&present))
+    map_levels_from_present(r, subs.len(), present)
 }
 
 /// Whether every byte of `b` is zero (eight at a time: gigabytes a second where it is).
+#[cfg(test)]
 fn all_zero(b: &[u8]) -> bool {
     let mut words = b.chunks_exact(8);
     words.all(|w| u64::from_ne_bytes(w.try_into().unwrap()) == 0) && words.remainder().iter().all(|&x| x == 0)

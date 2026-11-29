@@ -531,6 +531,13 @@ pub struct MipLevel {
 /// depth slice of a thin 3D texture, or one layer of `layout.block_d` depth slices of a thick
 /// one (every level's z-slices of that layer). On the retail TTPF archive the space between
 /// textures is exactly this size for 909 of its 912 textures.
+/// Whether every byte of `b` is zero (word-at-a-time scan).
+#[inline]
+fn all_zero_bytes(b: &[u8]) -> bool {
+    let mut words = b.chunks_exact(8);
+    words.all(|w| u64::from_ne_bytes(w.try_into().unwrap()) == 0) && words.remainder().iter().all(|&x| x == 0)
+}
+
 #[derive(Clone, Debug)]
 pub struct Chain {
     pub layout: Layout,
@@ -688,6 +695,62 @@ impl Chain {
         }
         self.layout.detile_2d(src, &mut out, l.offset, l.width, l.height, l.pitch, l.origin, slice);
         out
+    }
+
+    /// Whether `detile_volume(mem, i)` contains any non-zero byte, without allocating or detiling.
+    pub fn volume_has_nonzero(&self, mem: &[u8], i: usize) -> bool {
+        let l = self.levels[i];
+        if l.width == 0 || l.height == 0 || l.depth == 0 || all_zero_bytes(mem) {
+            return false;
+        }
+        let e = 1usize << self.layout.elem_log2;
+        for z in 0..l.depth {
+            for y in 0..l.height {
+                for x in 0..l.width {
+                    let o = self.element_at_z(&l, x, y, z);
+                    if mem.get(o..o + e).is_some_and(|s| s.iter().any(|&b| b != 0)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether `detile_level(src, i, slice)` contains any non-zero byte, without allocating or
+    /// detiling the whole subresource.
+    pub fn level_has_nonzero(&self, src: &[u8], i: usize, slice: usize) -> bool {
+        let l = self.levels[i];
+        if l.width == 0 || l.height == 0 {
+            return false;
+        }
+        let r = self.level_bytes(i);
+        let raw = &src[r.start.min(src.len())..r.end.min(src.len())];
+        if all_zero_bytes(raw) {
+            return false;
+        }
+        let e = 1usize << self.layout.elem_log2;
+        if l.tail.is_none()
+            && l.origin == (0, 0)
+            && self.layout.block_d == 1
+            && l.width == l.pitch
+            && l.width.is_multiple_of(self.layout.block_w)
+            && l.height.is_multiple_of(self.layout.block_h)
+            && r.end <= src.len()
+            && r.len() == l.width * l.height * e
+        {
+            // Every byte in `raw` maps 1:1 to a texel of this level (no padding or shared tail).
+            return true;
+        }
+        for y in 0..l.height {
+            for x in 0..l.width {
+                let offset = l.offset + self.layout.offset_z(x + l.origin.0, y + l.origin.1, slice, l.pitch);
+                if src.get(offset..offset + e).is_some_and(|s| s.iter().any(|&b| b != 0)) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// The first level in the mip tail (the number of levels when there is none).
@@ -1437,6 +1500,86 @@ mod tests {
                     assert_eq!(tiled, want, "mode {mode} e {e} {cfg:?} xor {xor:#x}");
                     assert_eq!(chain.detile_level(&tiled, 0, 0), linear, "mode {mode} e {e} {cfg:?} xor {xor:#x}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn level_has_nonzero_matches_detile_across_mips_tails_and_padding() {
+        let cfg = configs()[0];
+        // Swizzled power-of-two mip chain with standalone levels and a shared mip tail.
+        for (mode, e) in [(9u32, 4u32), (10, 2), (0, 2)] {
+            let es = 1usize << e;
+            let layout = Layout::new(mode, e, cfg).unwrap();
+            let chain = Chain::new(layout, 256, 256, 1, 9);
+            let mut tiled = vec![0u8; chain.slice_bytes];
+
+            // All-zero texture: every level reports false.
+            for i in 0..chain.levels.len() {
+                assert!(!chain.level_has_nonzero(&tiled, i, 0));
+                assert!(all_zero_bytes(&chain.detile_level(&tiled, i, 0)));
+            }
+
+            // Populate only mip 0 (full-block standalone level) and one mip-tail level.
+            let tail = chain.first_tail();
+            let mut active = vec![0usize];
+            if tail < chain.levels.len() {
+                active.push(tail);
+            }
+            for &lvl in &active {
+                let l = chain.levels[lvl];
+                let mut lin = vec![0u8; l.width * l.height * es];
+                lin[(l.width * l.height - 1) * es] = 0x5A;
+                chain.tile_level(&mut tiled, lvl, 0, &lin);
+            }
+            for i in 0..chain.levels.len() {
+                let want = !all_zero_bytes(&chain.detile_level(&tiled, i, 0));
+                assert_eq!(chain.level_has_nonzero(&tiled, i, 0), want, "mode {mode} e {e} level {i}");
+                assert_eq!(want, active.contains(&i), "mode {mode} e {e} level {i}");
+            }
+        }
+
+        // Odd-sized texture: non-zero bytes strictly in padding must NOT trigger a false positive.
+        for (mode, e) in [(9u32, 2u32), (0, 2)] {
+            let es = 1usize << e;
+            let layout = Layout::new(mode, e, cfg).unwrap();
+            let chain = Chain::new(layout, 77, 45, 1, 1);
+            let l = chain.levels[0];
+            let mut tiled = vec![0xFFu8; chain.slice_bytes];
+            let zeros = vec![0u8; l.width * l.height * es];
+            chain.tile_level(&mut tiled, 0, 0, &zeros);
+            assert!(all_zero_bytes(&chain.detile_level(&tiled, 0, 0)));
+            assert!(!chain.level_has_nonzero(&tiled, 0, 0), "padding-only bytes must report false (mode {mode})");
+
+            let mut one = zeros;
+            one[(l.width * l.height - 1) * es] = 0x7F;
+            chain.tile_level(&mut tiled, 0, 0, &one);
+            assert!(chain.level_has_nonzero(&tiled, 0, 0), "active texel must report true (mode {mode})");
+        }
+    }
+
+    #[test]
+    fn volume_has_nonzero_matches_detile_volume() {
+        let cfg = configs()[0];
+        for (mode, e) in [(9u32, 2u32), (10, 2)] {
+            let es = 1usize << e;
+            let layout = Layout::new(mode, e, cfg).unwrap();
+            let chain = Chain::new_3d(layout, 32, 32, 16, 1, 4);
+            let layers = 16usize.div_ceil(layout.block_d);
+            let mut tiled = vec![0u8; layers * chain.slice_bytes];
+
+            for i in 0..chain.levels.len() {
+                assert!(!chain.volume_has_nonzero(&tiled, i));
+            }
+            let l1 = chain.levels[1];
+            let mut lin = vec![0u8; l1.width * l1.height * l1.depth * es];
+            lin[(l1.width * l1.height * (l1.depth - 1)) * es] = 0xC3;
+            chain.tile_volume(&mut tiled, 1, &lin);
+
+            for i in 0..chain.levels.len() {
+                let want = !all_zero_bytes(&chain.detile_volume(&tiled, i));
+                assert_eq!(chain.volume_has_nonzero(&tiled, i), want, "3D mode {mode} level {i}");
+                assert_eq!(want, i == 1);
             }
         }
     }
