@@ -279,6 +279,10 @@ fn console_to_dxil_in_with(blob: &[u8], stage: Stage, sampler_base: u32, split_w
 /// `XCL_TRANSLATED_CACHE=0` turns it off.
 pub(crate) fn translation_cache_identity() -> u64 { translated::identity() }
 
+pub(crate) fn legacy_translation_cache_identity() -> u64 {
+    translated::identity_from_source(env!("XCL_LEGACY_TRANSLATOR_SOURCE_ID"))
+}
+
 mod translated {
     use super::{Compiled, Stage};
     use std::path::{Path, PathBuf};
@@ -352,38 +356,38 @@ mod translated {
     /// Zero means the disk cache is disabled.
     pub(super) fn identity() -> u64 {
         static I: OnceLock<u64> = OnceLock::new();
-        *I.get_or_init(|| {
-            if std::env::var("XCL_TRANSLATED_CACHE").is_ok_and(|v| v == "0") {
-                return 0;
-            }
-            let id =             identity_with(
-                env!("XCL_TRANSLATOR_SOURCE_ID"),
-                super::dxc::toolchain_identity(),
-                Backend::current(),
-                direct_version(crate::gpu::dxil::kernel::TRANSLATOR_VERSION, env!("XCL_DIRECT_DXIL_SOURCE_ID")),
-            );
-            // `XCL_DIRECT_COMPACT=0` or `1`: the compact form forced off or on is another output
-            let id = match crate::gpu::dxil::kernel::compact_mode() {
-                Some(on) if Backend::current() != Backend::Hlsl => identity_for(&id.to_string(), if on { "xcl-direct-compact-1" } else { "xcl-direct-compact-0" }),
-                _ => id,
-            };
-            // `XCL_DIRECT_COMPACT_NEST`: a non-default nesting policy changes the compact IR
-            let id = match crate::gpu::dxil::kernel::compact_nest_tag() {
-                Some(tag) if Backend::current() != Backend::Hlsl => identity_for(&id.to_string(), &tag),
-                _ => id,
-            };
-            let id = if Backend::current() != Backend::Hlsl {
-                identity_for(&id.to_string(), &format!("dispatch-split-{}", crate::gpu::dxil::kernel::dispatch_piece_limit()))
-            } else { id };
-            // `XCL_X_LDS_ORDER=0`: the split wave64 form without its LDS order, in both translators
-            let id = if crate::gpu::recomp::emit::lds_order_wanted() { id } else { identity_for(&id.to_string(), "xcl-x-lds-order-0") };
-            // `XCL_PER_LANE=1` (direct compute only): its entries under their own identity
-            if Backend::current() != Backend::Hlsl && crate::gpu::recomp::lower_dxil::enabled() {
-                identity_for(&id.to_string(), concat!("xcl-per-lane-", env!("XCL_PER_LANE_SOURCE_ID")))
-            } else {
-                id
-            }
-        })
+        *I.get_or_init(|| identity_from_source(env!("XCL_TRANSLATOR_SOURCE_ID")))
+    }
+
+    pub(super) fn identity_from_source(source: &str) -> u64 {
+        if std::env::var("XCL_TRANSLATED_CACHE").is_ok_and(|v| v == "0") { return 0; }
+        let id = identity_with(
+            source,
+            super::dxc::toolchain_identity(),
+            Backend::current(),
+            direct_version(crate::gpu::dxil::kernel::TRANSLATOR_VERSION, env!("XCL_DIRECT_DXIL_SOURCE_ID")),
+        );
+        // `XCL_DIRECT_COMPACT=0` or `1`: the compact form forced off or on is another output
+        let id = match crate::gpu::dxil::kernel::compact_mode() {
+            Some(on) if Backend::current() != Backend::Hlsl => identity_for(&id.to_string(), if on { "xcl-direct-compact-1" } else { "xcl-direct-compact-0" }),
+            _ => id,
+        };
+        // `XCL_DIRECT_COMPACT_NEST`: a non-default nesting policy changes the compact IR
+        let id = match crate::gpu::dxil::kernel::compact_nest_tag() {
+            Some(tag) if Backend::current() != Backend::Hlsl => identity_for(&id.to_string(), &tag),
+            _ => id,
+        };
+        let id = if Backend::current() != Backend::Hlsl {
+            identity_for(&id.to_string(), &format!("dispatch-split-{}", crate::gpu::dxil::kernel::dispatch_piece_limit()))
+        } else { id };
+        // `XCL_X_LDS_ORDER=0`: the split wave64 form without its LDS order, in both translators
+        let id = if crate::gpu::recomp::emit::lds_order_wanted() { id } else { identity_for(&id.to_string(), "xcl-x-lds-order-0") };
+        // `XCL_PER_LANE=1` (direct compute only): its entries under their own identity
+        if Backend::current() != Backend::Hlsl && crate::gpu::recomp::lower_dxil::enabled() {
+            identity_for(&id.to_string(), concat!("xcl-per-lane-", env!("XCL_PER_LANE_SOURCE_ID")))
+        } else {
+            id
+        }
     }
 
     /// a second hash of the bytes, independent of `fnv64`'s

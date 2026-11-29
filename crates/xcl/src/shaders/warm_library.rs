@@ -118,6 +118,26 @@ fn semantic_changes(saved: &Compatibility, current: &Compatibility) -> Vec<Strin
     changed
 }
 
+fn compatible_identity_migration(saved: &Compatibility, expected: &Compatibility) -> bool {
+    let mut migrated = saved.clone();
+    if saved.settings == super::legacy_warm_settings_key() { migrated.settings = expected.settings; }
+    if saved.translation == crate::gpu::recomp::pso::legacy_translation_cache_identity() {
+        migrated.translation = expected.translation;
+    }
+    if saved.layout == u64::from_str_radix(env!("XCL_LEGACY_PIPELINE_LAYOUT_ID"), 16).expect("legacy pipeline layout id") {
+        migrated.layout = expected.layout;
+    }
+    migrated == *expected
+}
+
+fn identity_migration(name: &str, saved: &Compatibility, expected: &Compatibility, strict: bool) -> Result<bool, String> {
+    if saved == expected { return Ok(false) }
+    let reason = || format!("{name} identity changed ({})", semantic_changes(saved, expected).join(", "));
+    if strict { return Err(reason()) }
+    if compatible_identity_migration(saved, expected) { return Ok(true) }
+    Err(reason())
+}
+
 pub(crate) fn status(corpus: &Corpus, adapter: &str) -> Result<Vec<String>, String> {
     let pipelines = Pipelines::for_adapter(adapter)?;
     let (current_corpus, current) = expected(corpus, &pipelines.dev).ok_or("corpus or driver has no semantic identity")?;
@@ -127,7 +147,10 @@ pub(crate) fn status(corpus: &Corpus, adapter: &str) -> Result<Vec<String>, Stri
         None => format!("{name}: absent"),
         Some(saved) => {
             let changes = semantic_changes(&saved.compatibility, &current);
-            format!("{name}: {}", if changes.is_empty() { "compatible".to_owned() } else { changes.join(", ") })
+            let state = if changes.is_empty() { "compatible".to_owned() }
+                else if compatible_identity_migration(&saved.compatibility, &current) { format!("compatible after validated migration ({})", changes.join(", ")) }
+                else { changes.join(", ") };
+            format!("{name}: {state}")
         }
     };
     let file = |path: &Path, expected: Option<u64>| match (std::fs::metadata(path), expected) {
@@ -143,8 +166,11 @@ pub(crate) fn status(corpus: &Corpus, adapter: &str) -> Result<Vec<String>, Stri
     let exact = corpus_match && components_match
         && receipt.graphics.as_ref().is_none_or(|c| c.compatibility == current)
         && receipt.compute.as_ref().is_none_or(|c| c.compatibility == current);
+    let migratable = corpus_match && components_match
+        && receipt.graphics.as_ref().is_none_or(|c| compatible_identity_migration(&c.compatibility, &current))
+        && receipt.compute.as_ref().is_none_or(|c| compatible_identity_migration(&c.compatibility, &current));
     Ok(vec![
-        format!("pipeline cache: {}{}", if exact { "compatible" } else { "incompatible" }, if legacy { " (v1 receipt)" } else { "" }),
+        format!("pipeline cache: {}{}", if exact { "compatible" } else if migratable { "compatible after runtime validation (cache-only rejects identity changes)" } else { "incompatible" }, if legacy { " (v1 receipt)" } else { "" }),
         format!("corpus: {}", if corpus_match { "compatible" } else { "changed" }),
         component("graphics identity", &receipt.graphics),
         component("compute identity", &receipt.compute),
@@ -171,8 +197,8 @@ fn validate_set(dir: &Path, receipt: &Receipt, device: &ID3D12Device) -> Option<
     })
 }
 
-pub(crate) fn reuse(corpus: &Corpus, adapter: &str) -> bool {
-    match reuse_inner(corpus, adapter) {
+pub(crate) fn reuse(corpus: &Corpus, adapter: &str, strict_identity: bool) -> bool {
+    match reuse_inner(corpus, adapter, strict_identity) {
         Ok(ready) => {
             *READY.lock().unwrap() = Some(ready);
             true
@@ -184,25 +210,24 @@ pub(crate) fn reuse(corpus: &Corpus, adapter: &str) -> bool {
     }
 }
 
-fn reuse_inner(corpus: &Corpus, adapter: &str) -> Result<Ready, String> {
+fn reuse_inner(corpus: &Corpus, adapter: &str, strict_identity: bool) -> Result<Ready, String> {
     let pipelines = Pipelines::for_adapter(adapter)?;
     if !NativeLibrary::supported(&pipelines.dev) { return Err("driver does not support pipeline libraries".into()) }
     let (expected_corpus, expected) = expected(corpus, &pipelines.dev).ok_or("corpus or driver has no semantic identity")?;
     let (_, _, path) = paths(corpus.directory());
-    let (receipt, legacy) = read(corpus.directory()).ok_or("receipt missing or corrupt")?;
+    let (mut receipt, legacy) = read(corpus.directory()).ok_or("receipt missing or corrupt")?;
     if receipt.corpus != expected_corpus { return Err("receipt semantic identity changed (corpus)".into()) }
     let counts = corpus.counts();
     if (counts.0 != 0) != receipt.graphics.is_some() || (counts.1 != 0) != receipt.compute.is_some() {
         return Err("receipt component set differs from the corpus".into());
     }
-    for (name, component) in [("graphics", &receipt.graphics), ("compute", &receipt.compute)] {
-        if component.as_ref().is_some_and(|c| c.compatibility != expected) {
-            return Err(format!("{name} identity changed ({})", semantic_changes(&component.as_ref().unwrap().compatibility, &expected).join(", ")));
-        }
-    }
+    let migrate_graphics = receipt.graphics.as_ref().map(|c| identity_migration("graphics", &c.compatibility, &expected, strict_identity)).transpose()?.unwrap_or(false);
+    let migrate_compute = receipt.compute.as_ref().map(|c| identity_migration("compute", &c.compatibility, &expected, strict_identity)).transpose()?.unwrap_or(false);
+    if migrate_graphics { receipt.graphics.as_mut().unwrap().compatibility = expected.clone(); }
+    if migrate_compute { receipt.compute.as_mut().unwrap().compatibility = expected.clone(); }
     let ready = validate_set(corpus.directory(), &receipt, &pipelines.dev)
         .ok_or("serialized library missing, corrupt or incompatible")?;
-    if legacy {
+    if legacy || migrate_graphics || migrate_compute {
         let encoded = super::warm_replay::receipt_bytes(&receipt).ok_or("encoding migrated pipeline library receipt")?;
         super::pipeline_library::write_atomic(&path, &encoded).map_err(|e| format!("writing migrated pipeline library receipt: {e}"))?;
     }
@@ -273,6 +298,27 @@ mod tests {
         changed.driver ^= 1;
         let names = semantic_changes(&base, &changed).join(", ");
         for name in ["layout", "translation", "settings", "windows", "driver"] { assert!(names.contains(name)); }
+    }
+
+    #[test]
+    fn known_identity_changes_migrate_only_outside_strict_mode() {
+        let expected = compatibility(4, 7);
+        let mut saved = expected.clone();
+        saved.layout = u64::from_str_radix(env!("XCL_LEGACY_PIPELINE_LAYOUT_ID"), 16).unwrap();
+        saved.translation = crate::gpu::recomp::pso::legacy_translation_cache_identity();
+        saved.settings = super::super::legacy_warm_settings_key();
+        assert!(compatible_identity_migration(&saved, &expected));
+        assert_eq!(identity_migration("graphics", &saved, &expected, false), Ok(true));
+        assert!(identity_migration("graphics", &saved, &expected, true).is_err());
+    }
+
+    #[test]
+    fn unrelated_identity_changes_never_migrate() {
+        let expected = compatibility(4, 7);
+        let mut saved = expected.clone();
+        saved.driver ^= 1;
+        assert!(!compatible_identity_migration(&saved, &expected));
+        assert!(identity_migration("graphics", &saved, &expected, false).is_err());
     }
 
     #[test]
@@ -402,13 +448,13 @@ mod tests {
         let final_path = dir.join(COMPUTE);
         let valid = std::fs::read(&final_path).unwrap();
         std::fs::write(&final_path, b"corrupt").unwrap();
-        assert!(!reuse(&corpus, "auto"));
+        assert!(!reuse(&corpus, "auto", false));
         std::fs::remove_file(&final_path).unwrap();
-        assert!(!reuse(&corpus, "auto"));
+        assert!(!reuse(&corpus, "auto", false));
         std::fs::write(&final_path, valid).unwrap();
         std::fs::write(dir.join("identity"), "02".repeat(32)).unwrap();
         let changed = super::super::pso_corpus::summary(&root).unwrap().unwrap();
-        assert!(!reuse(&changed, "auto"));
+        assert!(!reuse(&changed, "auto", false));
         drop(ManuallyDrop::into_inner(desc.pRootSignature));
     }
 }
