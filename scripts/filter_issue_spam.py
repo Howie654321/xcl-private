@@ -663,6 +663,10 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         help="Scan recent issues from the last N hours and org-block spammers",
     )
+    target.add_argument(
+        "--block-users",
+        help="Comma-separated GitHub usernames to org-block directly",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -671,13 +675,32 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     token = os.environ.get("GITHUB_TOKEN", "")
-    if not token and not args.dry_run:
+    if not token and not args.dry_run and not args.block_users:
         print("GITHUB_TOKEN is required unless --dry-run is set", file=sys.stderr)
         return 2
 
     org_block_token = os.environ.get("SPAM_ORG_BLOCK_TOKEN", "").strip()
     client = GitHubClient(token)
     org_block_client = GitHubClient(org_block_token) if org_block_token else None
+
+    if args.block_users is not None:
+        users = [
+            u.strip().lstrip("@")
+            for u in args.block_users.split(",")
+            if u.strip() and not u.strip().lower().endswith("[bot]")
+        ]
+        if not org_block_client and not args.dry_run:
+            print("SPAM_ORG_BLOCK_TOKEN is required for --block-users", file=sys.stderr)
+            return 2
+        blocked = 0
+        for username in users:
+            if args.dry_run:
+                print(f"block-users: [dry-run] would block @{username}")
+                blocked += 1
+            elif _try_org_block(org_block_client, args.repo, username, "block-users"):
+                blocked += 1
+        print(f"block-users: done ({blocked}/{len(users)} accounts blocked)")
+        return 0 if blocked == len(users) else 1
 
     if args.backfill_hours is not None:
         backfill_recent_spam(
