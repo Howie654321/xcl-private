@@ -2503,16 +2503,15 @@ fn prepare_compute_variants(program: &recomp::pso::Compiled, defer_chains: bool,
     mut make: impl FnMut(&[u8], PipelineRoot) -> Result<bool, String>,
 ) -> Result<bool, String> {
     let chain = program.dispatch_chain.as_deref().filter(|c| c.pieces.len() >= 2);
-    if first_indirect_whole && chain.is_some() {
-        // ExecuteIndirect can require the whole program with the split pipeline's root,
-        // even when the normal whole pipeline is already in the driver cache.
-        make(&program.dxil, PipelineRoot::DirectChain)?;
-    }
+    // ExecuteIndirect can require the whole program with the split pipeline's root,
+    // even when the normal whole pipeline is already in the driver cache.
+    let warmed_indirect = first_indirect_whole && chain.is_some()
+        && make(&program.dxil, PipelineRoot::DirectChain).is_ok();
     let reusable = make(&program.dxil, PipelineRoot::Whole)?;
     let Some(chain) = chain else { return Ok(false) };
     if defer_chains && reusable { return Ok(true); }
     for piece in &chain.pieces { make(piece, PipelineRoot::DirectChain)?; }
-    if !first_indirect_whole { make(&program.dxil, PipelineRoot::DirectChain)?; }
+    if !warmed_indirect { make(&program.dxil, PipelineRoot::DirectChain)?; }
     Ok(false)
 }
 
@@ -2827,11 +2826,7 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
                     if progress.cancel.load(Ordering::Relaxed) { return Err("Shader preparation cancelled".into()); }
                     let mut ranked = ranked.into_inner().unwrap();
                     ranked.sort_unstable();
-                    let preferred = ranked.partition_point(|(other, _, _)| !other);
-                    if preferred != 0 {
-                        crate::xlog_info!("Shader preparation: {preferred} recorded indirect compute fallbacks go first");
-                    }
-                    let indices: Vec<_> = ranked.into_iter().map(|(_, _, index)| index).collect();
+                    let indices = compute_worker_order(&ranked, workers);
                     pipelines_in_workers(&pack, windows, workers, &indices, progress, history)
                 })
         } else {
@@ -2870,6 +2865,29 @@ struct ComputeCoverage<'a> {
 }
 
 const COMPUTE_RECORDS: &str = "XCL_PRECOMPILE_COMPUTE_RECORDS";
+
+/// Workers consume one position out of each group. Give recorded fallbacks their own
+/// workers so long native builds cannot occupy every worker before ordinary history starts.
+fn compute_worker_order(ranked: &[(bool, usize, usize)], workers: usize) -> Vec<usize> {
+    let preferred = ranked.partition_point(|(ordinary, _, _)| !ordinary);
+    let workers = workers.min(ranked.len());
+    if preferred == 0 || preferred == ranked.len() || workers < 2 {
+        return ranked.iter().map(|&(_, _, index)| index).collect();
+    }
+    let fallback_workers = (workers / 3).max(1).min(preferred);
+    let (fallbacks, ordinary) = ranked.split_at(preferred);
+    let mut fallbacks = fallbacks.iter();
+    let mut ordinary = ordinary.iter();
+    crate::xlog_info!("Shader preparation: {fallback_workers} of {workers} compute workers start with {preferred} recorded indirect fallbacks");
+    (0..ranked.len()).filter_map(|position| {
+        let record = if position % workers < fallback_workers {
+            fallbacks.next().or_else(|| ordinary.next())
+        } else {
+            ordinary.next().or_else(|| fallbacks.next())
+        };
+        record.map(|&(_, _, index)| index)
+    }).collect()
+}
 
 #[derive(Clone, Copy)]
 enum ComputeRecords<'a> {
@@ -4468,6 +4486,13 @@ mod tests {
             }
             assert_eq!(made, expected);
         }
+    }
+
+    #[test]
+    fn ordinary_compute_has_workers_while_indirect_fallbacks_compile() {
+        let ranked: Vec<_> = (0..14).map(|index| (index >= 5, index, index)).collect();
+        let order = compute_worker_order(&ranked, 6);
+        assert_eq!(order, [0, 1, 5, 6, 7, 8, 2, 3, 9, 10, 11, 12, 4, 13]);
     }
 
     pub(super) fn compute_sample() -> Vec<u8> {
