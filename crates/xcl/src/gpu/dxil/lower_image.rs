@@ -78,15 +78,82 @@ impl Lw {
         self.s.op(55, "dot3", Some(f32), f32, &[a[0], a[1], a[2], b[0], b[1], b[2]], super::module::FnAttrs::ReadNone)
     }
 
+    /// Move a finite float32 upward toward +inf by `g` ULPs (leaving NaN/Inf/g=0 unchanged).
+    fn bvh_grow_hi(&mut self, x: Value, g: Value) -> Value {
+        let u = self.bits(x);
+        let mag = self.andc(u, 0x7FFF_FFFF);
+        let g_nz = self.nz(g);
+        let finite = self.cmpc(Pred::ULt, mag, 0x7F80_0000);
+        let active = self.land(g_nz, finite);
+        let sign = self.andc(u, 0x8000_0000);
+        let is_neg_sign = self.nz(sign);
+        let mag_nz = self.nz(mag);
+        let neg = self.land(is_neg_sign, mag_nz);
+        let pos_sum = self.add(mag, g);
+        let pinf_u = self.c(0x7F80_0000);
+        let pos_clamped = self.umin(pos_sum, pinf_u);
+        let gt = self.cmp(Pred::UGt, mag, g);
+        let m_sub_g = self.sub(mag, g);
+        let neg_stay = self.orc(m_sub_g, 0x8000_0000);
+        let g_sub_m = self.sub(g, mag);
+        let neg_res = self.sel(gt, neg_stay, g_sub_m);
+        let grown = self.sel(neg, neg_res, pos_clamped);
+        let res = self.sel(active, grown, u);
+        self.f(res)
+    }
+
+    /// Move a finite float32 downward toward -inf by `g` ULPs (leaving NaN/Inf/g=0 unchanged).
+    fn bvh_grow_lo(&mut self, x: Value, g: Value) -> Value {
+        let u = self.bits(x);
+        let sign_bit = self.c(0x8000_0000);
+        let neg_u = self.xor(u, sign_bit);
+        let neg_x = self.f(neg_u);
+        let grown = self.bvh_grow_hi(neg_x, g);
+        let grown_u = self.bits(grown);
+        let back_u = self.xor(grown_u, sign_bit);
+        let g_nz = self.nz(g);
+        let res = self.sel(g_nz, back_u, u);
+        self.f(res)
+    }
+
     /// `bvh_intersect`: one BVH node → 4 result dwords (written to temporaries).
     #[allow(clippy::too_many_arguments)]
-    fn bvh_intersect(&mut self, ty: Value, at: Value, tmax: Value, o: [Value; 3], dir: [Value; 3], inv: [Value; 3], sort: Value, out: [u32; 4]) -> LResult<()> {
+    fn bvh_intersect(
+        &mut self,
+        ty: Value,
+        at: Value,
+        tmax: Value,
+        o: [Value; 3],
+        dir: [Value; 3],
+        inv: [Value; 3],
+        sort: Value,
+        grow: Value,
+        tri_ret: Value,
+        out: [u32; 4],
+    ) -> LResult<()> {
         let ones = self.c(u32::MAX);
-        for &t in &out {
-            self.wr(t, ones);
+        let is_tri = self.cmpc(Pred::ULe, ty, 3);
+        for (&t, bits) in out.iter().zip([0x7F80_0000u32, 0x3F80_0000, 0, 0]) {
+            let tri_miss = self.c(bits);
+            let miss = self.sel(is_tri, tri_miss, ones);
+            self.wr(t, miss);
         }
+        // NaN in origin/dir/inv/tmax or Inf in origin inactivates the ray (clean miss).
+        let mut bad_ray = self.isnan(tmax);
+        for c in 0..3 {
+            let onan = self.isnan(o[c]);
+            let oinf = self.isinf(o[c]);
+            let dnan = self.isnan(dir[c]);
+            let inan = self.isnan(inv[c]);
+            let b0 = self.lor(onan, oinf);
+            let b1 = self.lor(dnan, inan);
+            let bc = self.lor(b0, b1);
+            bad_ray = self.lor(bad_ray, bc);
+        }
+        let ray_ok = self.lnot(bad_ray);
         for box32 in [true, false] {
-            let is = self.cmpc(Pred::Eq, ty, if box32 { 5 } else { 4 });
+            let is_ty = self.cmpc(Pred::Eq, ty, if box32 { 5 } else { 4 });
+            let is = self.land(ray_ok, is_ty);
             self.guarded(is, &mut |lw| {
                 // Box32 is 28 contiguous dwords (4 children + 4×6 box floats);
                 // Box16 is 16 contiguous dwords (4 children + 4×3 packed f16 pairs).
@@ -123,15 +190,23 @@ impl Lw {
                         let mx = [lw.s.f16_to_f32(hy16), lw.s.f16_to_f32(h[2]), lw.s.f16_to_f32(hz16)];
                         (mn, mx)
                     };
-                    let d1 = lw.f3(mn, o, Lw::fsub);
+                    let cv = lw.cmpc(Pred::Ne, child[k], u32::MAX);
+                    let mut all = cv;
+                    for c in 0..3 {
+                        let le = lw.fcmp(Pred::FOLe, mn[c], mx[c]);
+                        all = lw.land(all, le);
+                    }
+                    let gmn = [lw.bvh_grow_lo(mn[0], grow), lw.bvh_grow_lo(mn[1], grow), lw.bvh_grow_lo(mn[2], grow)];
+                    let gmx = [lw.bvh_grow_hi(mx[0], grow), lw.bvh_grow_hi(mx[1], grow), lw.bvh_grow_hi(mx[2], grow)];
+                    let d1 = lw.f3(gmn, o, Lw::fsub);
                     let t1 = lw.f3(d1, inv, Lw::fmul);
-                    let d2 = lw.f3(mx, o, Lw::fsub);
+                    let d2 = lw.f3(gmx, o, Lw::fsub);
                     let t2 = lw.f3(d2, inv, Lw::fmul);
                     let mut lo = [pinf; 3];
                     let mut hi = [pinf; 3];
                     for c in 0..3 {
-                        let ge = lw.fcmp(Pred::FOGe, o[c], mn[c]);
-                        let le = lw.fcmp(Pred::FOLe, o[c], mx[c]);
+                        let ge = lw.fcmp(Pred::FOGe, o[c], gmn[c]);
+                        let le = lw.fcmp(Pred::FOLe, o[c], gmx[c]);
                         let slab = lw.land(ge, le);
                         let ii = lw.isinf(inv[c]);
                         let l0 = lw.sel(slab, ninf, pinf);
@@ -145,12 +220,6 @@ impl Lw {
                     let a = lw.fmax(a, lo[2]);
                     let b = lw.fmin(hi[0], hi[1]);
                     let b = lw.fmin(b, hi[2]);
-                    let cv = lw.cmpc(Pred::Ne, child[k], u32::MAX);
-                    let mut all = cv;
-                    for c in 0..3 {
-                        let le = lw.fcmp(Pred::FOLe, mn[c], mx[c]);
-                        all = lw.land(all, le);
-                    }
                     let ab = lw.fcmp(Pred::FOLe, a, b);
                     let z = lw.fc(0.0);
                     let b0 = lw.fcmp(Pred::FOGe, b, z);
@@ -177,7 +246,7 @@ impl Lw {
                 Ok(())
             })?;
         }
-        let tri = self.cmpc(Pred::ULe, ty, 3);
+        let tri = self.land(ray_ok, is_tri);
         self.guarded(tri, &mut |lw| {
             let t0 = lw.cmpc(Pred::Eq, ty, 0);
             let t1 = lw.cmpc(Pred::Eq, ty, 1);
@@ -247,7 +316,13 @@ impl Lw {
             let s1 = lw.andc(s1, 3);
             let bci = lw.pick4f(&bc, s0);
             let bcj = lw.pick4f(&bc, s1);
-            let res = [lw.bits(t), lw.bits(det), lw.bits(bci), lw.bits(bcj)];
+            let tri_id = lw.add(tw, ty);
+            let one = lw.c(1);
+            let bci_bits = lw.bits(bci);
+            let bcj_bits = lw.bits(bcj);
+            let w2 = lw.sel(tri_ret, bci_bits, tri_id);
+            let w3 = lw.sel(tri_ret, bcj_bits, one);
+            let res = [lw.bits(t), lw.bits(det), w2, w3];
             let miss = [lw.c(0x7F80_0000), lw.c(0x3F80_0000), lw.c(0), lw.c(0)];
             for k in 0..4 {
                 let v = lw.sel(hit, res[k], miss[k]);
@@ -912,7 +987,7 @@ impl Lw {
             } else {
                 ([fl(self, k + 4), fl(self, k + 5), fl(self, k + 6)], [fl(self, k + 7), fl(self, k + 8), fl(self, k + 9)])
             };
-            let (d0, d1) = (self.sreg(srsrc), self.sreg(srsrc + 1));
+            let (d0, d1, d3) = (self.sreg(srsrc), self.sreg(srsrc + 1), self.sreg(srsrc + 3));
             // address: ((d1 & 0xFF) << 32 | d0) << 8 + node offset (8-byte units); low 32 bits
             let nlo = self.andc(node, !7);
             let base_lo = self.shlc(d0, 8);
@@ -945,6 +1020,15 @@ impl Lw {
                 let s = self.lshrc(d1, 31);
                 self.nz(s)
             };
+            let grow = {
+                let g = self.lshrc(d1, 23);
+                self.andc(g, 0xFF)
+            };
+            let tri_ret = {
+                let m = self.lshrc(d3, 24);
+                let m = self.andc(m, 1);
+                self.nz(m)
+            };
             let act = self.act();
             let out = [self.tmp_var(), self.tmp_var(), self.tmp_var(), self.tmp_var()];
             self.guarded(act, &mut |lw| {
@@ -960,9 +1044,9 @@ impl Lw {
                         let miss = lw.sel(tri, triangle, box_miss);
                         lw.wr(t, miss);
                     }
-                    lw.guarded(valid, &mut |lw| lw.bvh_intersect(ty, a, extent, origin, dir, inv, sort, out))?;
+                    lw.guarded(valid, &mut |lw| lw.bvh_intersect(ty, a, extent, origin, dir, inv, sort, grow, tri_ret, out))?;
                 } else {
-                    lw.bvh_intersect(ty, a, extent, origin, dir, inv, sort, out)?;
+                    lw.bvh_intersect(ty, a, extent, origin, dir, inv, sort, grow, tri_ret, out)?;
                 }
                 for (c, &t) in out.iter().enumerate() {
                     let v = lw.rd(t);
