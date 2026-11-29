@@ -934,6 +934,8 @@ struct ListState {
     write64_trace: Option<Arc<Mutex<ListTrace>>>,
     /// External memory waits recorded on this list
     pending_waits: Vec<PendingWait>,
+    /// Diagnostic ordinals of the incoming and outgoing wait splits for this recording.
+    wait_split_trace: [u64; 2],
     /// bottom-of-pipe writes into memory the GPU does not see (`cpu_writes`)
     cpu_writes: Vec<super::cpu_writes::Write>,
     /// Dedicated 256-byte buffer holding the current predicate value (created lazily in COMMON state).
@@ -1083,6 +1085,7 @@ impl ListState {
     }
 
     fn clear_waits(&mut self) {
+        self.wait_split_trace = [0; 2];
         self.pending_waits.clear();
     }
 
@@ -1463,6 +1466,7 @@ pub(super) struct SegmentEffects {
     uses_shared_view_heap: bool,
     cpu_writes: Vec<super::cpu_writes::Write>,
     native_generations: Vec<super::pso_async::NativeGeneration>,
+    wait_split_trace: [u64; 2],
 }
 
 impl SegmentEffects {
@@ -1504,6 +1508,7 @@ impl SubmissionPlan {
                         uses_shared_view_heap: s.uses_shared_view_heap,
                         cpu_writes: s.cpu_writes.clone(),
                         native_generations: s.native_generations.clone(),
+                        wait_split_trace: s.wait_split_trace,
                     })
                     .unwrap_or_default()
             })
@@ -1564,6 +1569,16 @@ impl<'a> SubmissionChunk<'a> {
         self.lists
     }
 
+    pub(super) fn wait_split_traces(self) -> Vec<(usize, [u64; 2])> {
+        if !sync_trace_on() {
+            return Vec::new();
+        }
+        self.lists.iter().zip(self.effects).filter_map(|(&list, effects)| {
+            let split = effects.wait_split_trace;
+            (split != [0; 2]).then_some((list as usize, split))
+        }).collect()
+    }
+
     pub(super) fn needs_cpu_completion(self) -> bool {
         self.needs_cpu_completion
     }
@@ -1599,6 +1614,7 @@ pub(super) unsafe fn submit_title_chunk<'a>(
     gate: &mut super::alloc_pool::SubmissionGate,
     queue: *mut c_void,
     lists: &[*mut c_void],
+    splits: Vec<(usize, [u64; 2])>,
     protect_shared_view: bool,
     protect_native_generations: bool,
     native_generations: impl Iterator<Item = &'a super::pso_async::NativeGeneration>,
@@ -1608,13 +1624,33 @@ pub(super) unsafe fn submit_title_chunk<'a>(
     if any_recording_poisoned(lists) {
         return false;
     }
+    let split_lists = (!splits.is_empty()).then(|| {
+        splits.iter().map(|(list, [from, to])| {
+            format!("{list:#x} (from split #{from}, to split #{to})")
+        }).collect::<Vec<_>>().join(", ")
+    });
+    let execute = || {
+        if let Some(split_lists) = &split_lists {
+            sync_trace(|| format!("queue {queue:p} entering native execute for {split_lists}"));
+        }
+        execute();
+        if let Some(split_lists) = &split_lists {
+            sync_trace(|| format!("queue {queue:p} native execute returned for {split_lists}"));
+        }
+    };
     let track_gpu_completion = super::real::gpu_timing_on();
     if !protect_shared_view && !protect_native_generations {
         let submitted = gate.submit(queue, lists, prepare, execute);
-        if submitted && track_gpu_completion {
-            match super::alloc_pool::try_timing_receipt(queue) {
-                Some(receipt) => super::real::note_gpu_completion_receipt(receipt, lists.len(), queue as usize),
-                None => super::real::note_gpu_completion_receipt_failure(),
+        if submitted {
+            if track_gpu_completion {
+                let receipt = super::alloc_pool::try_timing_receipt(queue);
+                trace_wait_split_receipt(queue, split_lists.as_deref(), receipt.as_ref());
+                match receipt {
+                    Some(receipt) => super::real::note_gpu_completion_receipt(receipt, lists.len(), queue as usize),
+                    None => super::real::note_gpu_completion_receipt_failure(),
+                }
+            } else {
+                trace_wait_split_receipt(queue, split_lists.as_deref(), None);
             }
         }
         return submitted;
@@ -1631,16 +1667,20 @@ pub(super) unsafe fn submit_title_chunk<'a>(
         },
         execute,
     );
-    if track_gpu_completion {
-        match &submitted {
-            super::alloc_pool::ReceiptedSubmission::Executed(receipt) => {
+    match &submitted {
+        super::alloc_pool::ReceiptedSubmission::Executed(receipt) => {
+            trace_wait_split_receipt(queue, split_lists.as_deref(), Some(receipt));
+            if track_gpu_completion {
                 super::real::note_gpu_completion_receipt(receipt.clone(), lists.len(), queue as usize);
             }
-            super::alloc_pool::ReceiptedSubmission::ExecutedUntracked => {
+        }
+        super::alloc_pool::ReceiptedSubmission::ExecutedUntracked => {
+            trace_wait_split_receipt(queue, split_lists.as_deref(), None);
+            if track_gpu_completion {
                 super::real::note_gpu_completion_receipt_failure();
             }
-            super::alloc_pool::ReceiptedSubmission::NotExecuted => {}
         }
+        super::alloc_pool::ReceiptedSubmission::NotExecuted => {}
     }
     finish_title_submission(
         submitted,
@@ -2565,6 +2605,113 @@ fn sync_trace(what: impl FnOnce() -> String) {
         g.pop_front();
     }
     g.push_back((t, w));
+}
+
+fn capture_wait_splits(lists: &[*mut c_void]) -> Vec<(usize, [u64; 2])> {
+    if !sync_trace_on() {
+        return Vec::new();
+    }
+    let state = LISTS.lock().unwrap();
+    let Some(state) = state.as_ref() else { return Vec::new() };
+    lists.iter().filter_map(|&list| {
+        let split = state.get(&(list as usize))?.wait_split_trace;
+        (split != [0; 2]).then_some((list as usize, split))
+    }).collect()
+}
+
+struct WaitSplitFence {
+    queue: usize,
+    receipt: super::alloc_pool::SubmissionReceipt,
+    completed: Option<(Instant, u64)>,
+}
+
+static WAIT_SPLIT_FENCES: Mutex<std::collections::VecDeque<WaitSplitFence>> = Mutex::new(std::collections::VecDeque::new());
+
+/// Sample while submitting, since device removal can replace the completed value with MAX.
+fn observe_wait_split_fence(queue: usize, receipt: &super::alloc_pool::SubmissionReceipt, tagged: bool) -> u64 {
+    let observed = receipt.completed_value();
+    let now = Instant::now();
+    let mut evicted = None;
+    if let Ok(mut samples) = WAIT_SPLIT_FENCES.try_lock() {
+        let key = receipt.fence_identity();
+        if let Some(sample) = samples.iter_mut().find(|s| s.receipt.fence_identity() == key) {
+            if observed != u64::MAX && sample.completed.is_none_or(|(at, _)| at <= now) {
+                sample.completed = Some((now, observed));
+            }
+            if tagged && receipt.target_value() > sample.receipt.target_value() {
+                sample.receipt = receipt.clone();
+            }
+        } else if tagged {
+            if samples.len() == 16 {
+                evicted = samples.pop_front();
+            }
+            samples.push_back(WaitSplitFence {
+                queue, receipt: receipt.clone(),
+                completed: (observed != u64::MAX).then_some((now, observed)),
+            });
+        }
+    }
+    drop(evicted);
+    observed
+}
+
+pub(super) fn refresh_wait_split_fence(queue: usize, receipt: &super::alloc_pool::SubmissionReceipt) {
+    if sync_trace_on() && WAIT_SPLIT_FENCES.try_lock().is_ok_and(|samples| {
+        samples.iter().any(|s| s.receipt.fence_identity() == receipt.fence_identity())
+    }) {
+        observe_wait_split_fence(queue, receipt, false);
+    }
+}
+
+fn trace_wait_split_receipt(
+    queue: *mut c_void, lists: Option<&str>,
+    receipt: Option<&super::alloc_pool::SubmissionReceipt>,
+) {
+    let Some(lists) = lists else { return };
+    sync_trace(|| {
+        let mark = receipt.map_or_else(|| "no completion receipt".into(), |r| {
+            let completed = match observe_wait_split_fence(queue as usize, r, true) {
+                u64::MAX => "device-lost".into(),
+                done => format!("{done}"),
+            };
+            format!("fence generation {:#x}: target {}, observed completion {completed}", r.fence_identity(), r.target_value())
+        });
+        format!("queue {queue:p} submission receipt for {lists}; {mark}")
+    });
+}
+
+/// At removal, never wait for a submitter that may still be inside the driver.
+pub(super) fn dump_device_removal_sync_trace() {
+    if !sync_trace_on() {
+        return;
+    }
+    let tail: Vec<_> = match SYNC_TRACE.try_lock() {
+        Ok(ring) => ring.iter().rev().take(160).cloned().collect(),
+        Err(_) => {
+            crate::xlog_warn!("SYNC TRACE (device removal): ring unavailable");
+            return;
+        }
+    };
+    let last = tail.first().map_or(0, |(t, _)| *t);
+    crate::xlog_warn!("SYNC TRACE (device removal): last {} events, the last at 0:", tail.len());
+    for (t, event) in tail.into_iter().rev() {
+        crate::xlog_warn!("SYNC {:>9.3} {event}", (t as f64 - last as f64) / 1000.0);
+    }
+    let fences: Vec<_> = match WAIT_SPLIT_FENCES.try_lock() {
+        Ok(samples) => samples.iter().map(|s| (
+            s.queue, s.receipt.fence_identity(), s.receipt.target_value(), s.completed,
+        )).collect(),
+        Err(_) => {
+            crate::xlog_warn!("SYNC TRACE (device removal): split fence samples unavailable");
+            return;
+        }
+    };
+    for (queue, generation, target, completed) in fences {
+        let observed = completed.map_or_else(|| "no non-loss sample".into(), |(at, value)| {
+            format!("{value} observed {} ms ago", at.elapsed().as_millis())
+        });
+        crate::xlog_warn!("SYNC split queue {queue:#x}, fence generation {generation:#x}, target {target}, last completion {observed}");
+    }
 }
 
 /// Log the ring (`why`), `times` times in all for each reason's counter.
@@ -4362,6 +4509,17 @@ unsafe fn try_split_for_wait(list: *mut c_void, placement: WaitPlacement) -> Opt
     let next_pc = split_recording(list, reason)?;
     static SPLITS: AtomicU64 = AtomicU64::new(0);
     let n = SPLITS.fetch_add(1, Ordering::Relaxed) + 1;
+    if sync_trace_on() {
+        if let Some(state) = LISTS.lock().unwrap().as_mut() {
+            if let Some(preceding) = state.get_mut(&(list as usize)) {
+                preceding.wait_split_trace[1] = n;
+            }
+            if let Some(continuation) = state.get_mut(&(next_pc as usize)) {
+                continuation.wait_split_trace[0] = n;
+            }
+        }
+        sync_trace(|| format!("recorded wait split #{n} after {why}: producer list {list:p}, continuation {next_pc:p}"));
+    }
     if n <= 4 || (n.is_power_of_two() && n <= 256) {
         crate::xlog_info!("D3D12.X: split command list (type {}) around mid-list Wait after {why} (#{n})", list_type(next_pc).0);
     }
@@ -5335,6 +5493,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
                         &mut gate,
                         q_raw,
                         lists,
+                        chunk.wait_split_traces(),
                         track_shared_view_epochs && chunk.uses_shared_view_heap(),
                         chunk.has_native_generations(),
                         chunk.native_generations(),
@@ -5382,6 +5541,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
             &mut gate,
             q_raw,
             &one,
+            capture_wait_splits(&one),
             track_shared_view_epochs && uses_shared_view_heap,
             !native_generations.is_empty(),
             native_generations.iter(),
@@ -7062,6 +7222,7 @@ mod tests {
                 &mut gate,
                 std::ptr::null_mut(),
                 &[],
+                Vec::new(),
                 false,
                 false,
                 std::iter::empty::<&super::super::pso_async::NativeGeneration>(),
@@ -8284,6 +8445,7 @@ mod tests {
             let mut g = LISTS.lock().unwrap();
             let mut state = ListState {
                 pending_waits: vec![old_wait],
+                wait_split_trace: [2, 3],
                 write64_signals: vec![(0x4000, 4)],
                 sparse_writes: vec![(0x5000, 8)],
                 texture_writes: vec![super::super::title_textures::GpuWrite { res: 0x5500, generation: 4, subresource: 2 }],
@@ -8305,7 +8467,10 @@ mod tests {
         {
             let mut g = LISTS.lock().unwrap();
             let state = g.as_mut().unwrap().get_mut(&(list as usize)).unwrap();
+            state.clear_waits();
+            assert_eq!(state.wait_split_trace, [0; 2]);
             state.pending_waits = vec![PendingWait { value: 9, ..old_wait }];
+            state.wait_split_trace = [8, 9];
             state.write64_signals = vec![(0x4000, 9)];
             state.sparse_writes = vec![(0x7000, 16)];
             state.texture_writes = vec![super::super::title_textures::GpuWrite { res: 0x7500, generation: 9, subresource: 3 }];
@@ -8323,6 +8488,7 @@ mod tests {
 
         let effects = &plan.effects[0];
         assert_eq!(effects.waits, vec![old_wait]);
+        assert_eq!(effects.wait_split_trace, [2, 3]);
         assert_eq!(effects.write64_signals, vec![(0x4000, 4)]);
         assert_eq!(effects.sparse_writes, vec![(0x5000, 8)]);
         assert_eq!(effects.texture_writes, vec![super::super::title_textures::GpuWrite { res: 0x5500, generation: 4, subresource: 2 }]);

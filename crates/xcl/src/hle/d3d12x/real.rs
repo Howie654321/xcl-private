@@ -385,6 +385,7 @@ pub(super) fn note_gpu_completion_receipt(
     if !gpu_timing_on() {
         return;
     }
+    super::list_x::refresh_wait_split_fence(queue, &receipt);
     // Instrumentation must never serialize title submitters behind report collection.
     try_note_gpu_completion_receipt(
         &GPU_COMPLETION_TIMING,
@@ -11823,6 +11824,7 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
                 &mut gate,
                 this,
                 lists,
+                chunk.wait_split_traces(),
                 track_shared_view_epochs && chunk.uses_shared_view_heap(),
                 chunk.has_native_generations(),
                 chunk.native_generations(),
@@ -12252,6 +12254,7 @@ pub fn log_device_removed() {
     if limit != 0 {
         crate::xlog_error!("system commit at the removal: {} of {} MB ({} MB left)", commit >> 20, limit >> 20, limit.saturating_sub(commit) >> 20);
     }
+    super::list_x::dump_device_removal_sync_trace();
     unsafe {
         // (DRED 1.2: 3 hung, 6 fault, 7 page fault; 0 when the removal did not come from work
         // the GPU was doing – then there is no page fault and there are no breadcrumbs either)
