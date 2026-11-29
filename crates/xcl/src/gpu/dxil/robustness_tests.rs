@@ -96,47 +96,125 @@ fn translation_is_byte_identical_across_runs_and_threads() {
     }
 }
 
-/// A group barrier in a compute group of several hardware waves is not translated here: the
-/// plain barrier waits for waves that have left (the GPU hangs on NVIDIA), and only the HLSL
-/// path has the barrier that counts the waves still there.
+/// A group barrier in a compute or mesh group of several hardware waves translates directly
+/// using the early-exit-safe, bounded groupshared arrival barrier (`xcl_bar` / `xcl_lds`),
+/// while one-wave groups keep the plain `dx.op.barrier` without extra counters.
 #[test]
-fn a_group_barrier_of_several_hardware_waves_is_left_to_the_hlsl_path() {
+fn a_group_barrier_of_several_hardware_waves_uses_safe_barrier_directly() {
+    // (`XCL_SAFE_BARRIER=0`: the plain group barrier in both translators)
+    if !crate::gpu::recomp::emit::safe_barrier_wanted() {
+        return;
+    }
     let code = prog(&[("S_BARRIER", "ENC_SOPP", &[], None)]);
     let o = |wave64, split| KernelOptions { wave64, split, mem_windows: 1, sampler_base: 0 };
     let cs = |threads| CsInterface { threads, user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 1 };
-    let unsafe_groups = [
-        (true, true, [16, 16, 1]), (true, false, [16, 16, 1]), (false, false, [16, 16, 1]),
-        (true, true, [33, 1, 1]), (true, false, [65, 1, 1]), (false, false, [33, 1, 1]),
-    ];
-    for (wave64, split, threads) in unsafe_groups {
-        let translated = kernel::translate_compute(&code, o(wave64, split), &cs(threads));
-        if crate::gpu::recomp::emit::safe_barrier_wanted() {
-            let e = translated.err().unwrap_or_else(|| panic!("translated: wave64 {wave64}, split {split}, {threads:?}"));
-            assert!(e.contains("s_barrier in a group of several hardware waves"), "{e}");
-        } else {
-            translated.unwrap_or_else(|e| panic!("XCL_SAFE_BARRIER=0 refused wave64 {wave64}, split {split}, {threads:?}: {e}"));
-        }
+    // 16 x 16 threads: 8 hardware waves in the split form, 4 native 64-lane ones, 8 of a
+    // 32-lane program; and the two 32-lane halves of one console wave
+    for (wave64, split, threads) in [(true, true, [16, 16, 1]), (true, false, [16, 16, 1]), (false, false, [16, 16, 1]), (true, true, [64, 1, 1])] {
+        let k = kernel::translate_compute(&code, o(wave64, split), &cs(threads))
+            .unwrap_or_else(|e| panic!("failed to translate wave64 {wave64}, split {split}, {threads:?}: {e}"));
+        let dis = super::validate::disassemble(&k.dxil).expect("disassemble");
+        assert!(dis.contains("@xcl_bar = external addrspace(3) global [2 x i32]"), "expected safe barrier storage: {dis}");
+        assert!(dis.contains("cmpxchg"), "expected safe barrier cmpxchg: {dis}");
     }
-    // one hardware wave has nobody to wait for: translated as before
-    kernel::translate_compute(&code, o(true, false), &cs([63, 1, 1])).expect("a partial 64-lane wave");
-    kernel::translate_compute(&code, o(true, false), &cs([64, 1, 1])).expect("one 64-lane wave");
-    kernel::translate_compute(&code, o(false, false), &cs([31, 1, 1])).expect("a partial 32-lane wave");
-    kernel::translate_compute(&code, o(false, false), &cs([32, 1, 1])).expect("one 32-lane wave");
+    // one hardware wave has nobody to wait for: no safe-barrier counters needed
+    let one64 = kernel::translate_compute(&code, o(true, false), &cs([64, 1, 1])).expect("one 64-lane wave");
+    assert!(!super::validate::disassemble(&one64.dxil).expect("dis").contains("@xcl_bar"));
+    let one32 = kernel::translate_compute(&code, o(false, false), &cs([32, 1, 1])).expect("one 32-lane wave");
+    assert!(!super::validate::disassemble(&one32.dxil).expect("dis").contains("@xcl_bar"));
     // (the kernel form of the tests is no thread group of a title's: its barrier stays)
     kernel::translate(&code, o(true, true)).expect("kernel");
     // a mesh program's compute pass: two console waves a group, as a retail title's
     let ms = |threads| crate::gpu::recomp::MsInterface { outputs: vec![el("SV_Position", 0, 1, 3, 0, 0xF)], threads, max_vertices: 64, max_primitives: 64 };
-    for (wave64, split, threads) in [(true, true, 128), (true, false, 128), (false, false, 64)] {
-        let translated = kernel::translate_mesh(&code, o(wave64, split), &ms(threads));
-        if crate::gpu::recomp::emit::safe_barrier_wanted() {
-            let e = translated.err().unwrap_or_else(|| panic!("a mesh pass translated (wave64 {wave64}, split {split})"));
-            assert!(e.contains("s_barrier in a group of several hardware waves"), "{e}");
-        } else {
-            translated.unwrap_or_else(|e| panic!("XCL_SAFE_BARRIER=0 refused mesh wave64 {wave64}, split {split}: {e}"));
+    for split in [true, false] {
+        let k = kernel::translate_mesh(&code, o(true, split), &ms(128))
+            .unwrap_or_else(|e| panic!("mesh pass failed (split {split}): {e}"));
+        let dis = super::validate::disassemble(&k.dxil).expect("disassemble");
+        assert!(dis.contains("@xcl_bar = external addrspace(3) global [2 x i32]"), "mesh safe barrier storage (split {split}): {dis}");
+        assert!(dis.contains("cmpxchg"), "mesh safe barrier cmpxchg (split {split}): {dis}");
+    }
+    let one_ms = kernel::translate_mesh(&code, o(true, false), &ms(64)).expect("a mesh pass of one 64-lane wave");
+    assert!(!super::validate::disassemble(&one_ms.dxil).expect("dis").contains("@xcl_bar"));
+    // With LDS, safe barrier counters live inside xcl_lds[8189..8190] so total groupshared never
+    // exceeds D3D12's 32 KiB limit (no extra @xcl_bar allocation).
+    let with_lds = prog(&[
+        ("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 0)], None),
+        ("S_BARRIER", "ENC_SOPP", &[], None),
+        ("DS_READ_B32", "ENC_DS", &[("VDST", 2), ("ADDR", 1)], None),
+    ]);
+    for split in [true, false] {
+        let k = kernel::translate_mesh(&with_lds, o(true, split), &ms(128))
+            .unwrap_or_else(|e| panic!("mesh+LDS safe barrier failed (split {split}): {e}"));
+        let dis = super::validate::disassemble(&k.dxil).expect("disassemble");
+        assert!(dis.contains("@xcl_lds = external addrspace(3) global [8192 x i32]"), "expected xcl_lds: {dis}");
+        assert!(!dis.contains("@xcl_bar"), "LDS shader must not allocate extra @xcl_bar past 32 KiB: {dis}");
+        assert!(dis.contains("cmpxchg"), "expected safe barrier cmpxchg in LDS shader: {dis}");
+    }
+}
+
+/// The translator's own variables after the loop budget each have a slot of their own (the
+/// multi-wave barrier's once shared `VAR_F32_MODE`'s), below the image-store slots.
+#[test]
+fn the_translator_variables_have_slots_of_their_own() {
+    use super::lower::{VAR_BAR_ALIVE, VAR_BUDGET, VAR_FP16_RM, VAR_IMG_WRITE, VAR_WIN, VAR_XDEAD, VAR_XK, VAR_XLW};
+    use super::lower_round::VAR_F32_MODE;
+    let vars = [VAR_BUDGET, VAR_FP16_RM, VAR_WIN, VAR_XK, VAR_XDEAD, VAR_F32_MODE, VAR_XLW, VAR_BAR_ALIVE];
+    for (i, a) in vars.iter().enumerate() {
+        assert!(*a < VAR_IMG_WRITE, "slot {a} inside the image-store slots");
+        for b in &vars[i + 1..] {
+            assert_ne!(a, b, "two translator variables in slot {a}");
         }
     }
-    kernel::translate_mesh(&code, o(true, false), &ms(64)).expect("a mesh pass of one 64-lane wave");
-    kernel::translate_mesh(&code, o(false, false), &ms(32)).expect("a mesh pass of one 32-lane wave");
+}
+
+/// The barrier's count of waves still in the group has a variable of its own: a program that
+/// directs f32 rounding (so it keeps its MODE bits in a variable, `lower_round`) and sets them
+/// to 0 before a barrier (`s_round_mode 0` / `s_denorm_mode 0`) still waits for the other waves. The upper half of the group spins
+/// before its LDS write, so a wave that passed the barrier early reads LDS before it is written.
+#[test]
+fn gpu_a_multi_wave_barrier_after_the_f32_mode_is_set_to_zero_still_waits() {
+    use crate::gpu::recomp::{runner, KERNEL_SGPRS};
+    if !crate::gpu::recomp::emit::safe_barrier_wanted() {
+        return;
+    }
+    match runner::wave32_supported() {
+        Ok(true) => {}
+        Ok(false) => return runner::skip_test("no wave32"),
+        Err(e) => return runner::skip_test(&e),
+    }
+    const V: u64 = 256;
+    let code = prog(&[
+        ("S_DENORM_MODE", "ENC_SOPP", &[("SIMM16", 0)], None),
+        ("S_ROUND_MODE", "ENC_SOPP", &[("SIMM16", 0)], None),
+        ("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 20), ("SRC0", V)], None), // s20 = the wave's first thread
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 10), ("SSRC0", 128)], None),
+        ("S_CMP_LT_U32", "ENC_SOPC", &[("SSRC0", 20), ("SSRC1", 192)], None), // threads 0..63: no spin
+        ("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", 4)], None),
+        ("S_ADD_U32", "ENC_SOP2", &[("SDST", 10), ("SSRC0", 10), ("SSRC1", 129)], None),
+        ("S_CMP_LG_U32", "ENC_SOPC", &[("SSRC0", 10), ("SSRC1", 255)], Some(20_000)),
+        ("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", 0xFFFC)], None),
+        ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 130), ("VSRC1", 0)], None), // v1 = tid * 4
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 128)], None),
+        ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 255), ("VSRC1", 0)], Some(0x100)), // v6 = tid + 0x100
+        ("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 6)], None),
+        ("S_BARRIER", "ENC_SOPP", &[], None),
+        ("V_XOR_B32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 192), ("VSRC1", 0)], None), // v3 = tid ^ 64
+        ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 130), ("VSRC1", 3)], None),
+        ("DS_READ_B32", "ENC_DS", &[("VDST", 4), ("ADDR", 3)], None),
+        ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 1), ("DATA", 4), ("SADDR", 0x7D)], None),
+        // a directed rounding mode somewhere: the program keeps its f32 mode in a variable
+        ("S_ROUND_MODE", "ENC_SOPP", &[("SIMM16", 1)], None),
+    ]);
+    let threads = 128u32;
+    let cs = CsInterface { threads: [threads, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
+    for (wave64, split) in [(false, false), (true, true)] {
+        let o = KernelOptions { wave64, split, mem_windows: 1, sampler_base: 0 };
+        let k = kernel::translate_compute(&code, o, &cs).unwrap_or_else(|e| panic!("wave64 {wave64}: {e}"));
+        let mem = runner::dispatch(&k.dxil, [1, 1, 1], &vec![0u32; KERNEL_SGPRS], &vec![0xFFFF_FFFFu32; threads as usize]).expect("GPU run");
+        for tid in 0..threads as usize {
+            assert_eq!(mem[tid], ((tid ^ 64) + 0x100) as u32, "wave64 {wave64}, thread {tid}: read before the other wave's write");
+        }
+    }
 }
 
 #[test]
