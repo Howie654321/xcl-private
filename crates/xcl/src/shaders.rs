@@ -47,7 +47,7 @@ fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::O
             "XCL_DXC_THREADS" | "XCL_PIPELINE_THREADS" | "XCL_PREPARE_WORKERS" | "XCL_PIPELINE_LIBRARY_OUT" | "XCL_PREPARE" |
             "XCL_PREPARE_HISTORY_PRESENT" | "XCL_PREPARE_HISTORY_SECONDS" | "XCL_HISTORY_COMPUTE_LIBRARY" | "XCL_PSO_MANIFEST" |
             "XCL_PREPARE_GRAPHICS" | "XCL_GFX_VARIANT_PRELOAD" | "XCL_PREPARE_ALL_LIVE" | "XCL_PREPARE_COMPUTE_MIN_KIB" |
-            "XCL_PREPARE_WORKER_STALL_SECONDS" | "XCL_RUN_SECONDS" | "XCL_PRESS_AT" |
+            "XCL_PREPARE_WORKER_STALL_SECONDS" | "XCL_PREPARE_USED_NATIVE_SECONDS" | "XCL_RUN_SECONDS" | "XCL_PRESS_AT" |
             "XCL_PRESS_AFTER_POLL" | "XCL_CONTROLLER_TEST_FILE" | "XCL_ACTIVITY" | "XCL_SKIP_BINK" | "XCL_FRAME_DUMP" |
             "XCL_FRAME_DUMP_FULL" | "XCL_GPU_CULPRIT" | "XCL_GPU_COMPUTE_TIMES" | "XCL_DSTORAGE_LATE_PAGE_MS" | "XCL_DISPATCH_TILE_AXIS" |
             "XCL_RESUBMIT_WAIT_MS" | "XCL_SMALL_TEXTURES") {
@@ -70,6 +70,10 @@ fn warm_settings_ignore_worker_identity_but_keep_backend_changes() {
     let worker = key(&[("XCL_PRECOMPILE_PARENT", "812"), ("XCL_PRECOMPILE_COMPUTE_RECORDS", "worker.bin"),
         ("XCL_DXC_THREADS", "2"), ("XCL_PREPARE_COMPUTE_MIN_KIB", "56"), ("xcl_direct_dxil", "1")]);
     assert_eq!(offline, worker);
+    assert_eq!(
+        key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_PREPARE_USED_NATIVE_SECONDS", "0")]),
+        key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_PREPARE_USED_NATIVE_SECONDS", "120")]),
+    );
     assert_eq!(offline, key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_DEVICE_TYPE", "anaconda")]));
     assert_eq!(key(&[("XCL_DEVICE_TYPE", "xss")]), warm_settings([], Some(true)));
     assert_ne!(key(&[("XCL_DEVICE_TYPE", "lockhart")]), key(&[]));
@@ -2868,21 +2872,23 @@ struct ComputeCoverage<'a> {
 
 const COMPUTE_RECORDS: &str = "XCL_PRECOMPILE_COMPUTE_RECORDS";
 
-/// Workers consume one position out of each group. Give recorded fallbacks their own
-/// workers so long native builds cannot occupy every worker before ordinary history starts.
+/// Workers consume one position out of each group. Rotate which workers get fallbacks
+/// so ordinary history starts early and long native builds are spread across workers.
 fn compute_worker_order(ranked: &[(bool, usize, usize)], workers: usize) -> Vec<usize> {
     let preferred = ranked.partition_point(|(ordinary, _, _)| !ordinary);
     let workers = workers.min(ranked.len());
     if preferred == 0 || preferred == ranked.len() || workers < 2 {
         return ranked.iter().map(|&(_, _, index)| index).collect();
     }
-    let fallback_workers = (workers / 3).max(1).min(preferred);
+    let fallbacks_per_group = (workers / 3).max(1).min(preferred);
     let (fallbacks, ordinary) = ranked.split_at(preferred);
     let mut fallbacks = fallbacks.iter();
     let mut ordinary = ordinary.iter();
-    crate::xlog_info!("Shader preparation: {fallback_workers} of {workers} compute workers start with {preferred} recorded indirect fallbacks");
+    crate::xlog_info!("Shader preparation: rotating {preferred} recorded indirect fallbacks across {workers} compute workers ({fallbacks_per_group} per worker group)");
     (0..ranked.len()).filter_map(|position| {
-        let record = if position % workers < fallback_workers {
+        let first_fallback_worker = (position / workers * fallbacks_per_group) % workers;
+        let worker = position % workers;
+        let record = if (worker + workers - first_fallback_worker) % workers < fallbacks_per_group {
             fallbacks.next().or_else(|| ordinary.next())
         } else {
             ordinary.next().or_else(|| fallbacks.next())
@@ -4493,10 +4499,22 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_compute_has_workers_while_indirect_fallbacks_compile() {
+    fn compute_workers_interleave_ordinary_work_and_rotate_fallbacks() {
         let ranked: Vec<_> = (0..14).map(|index| (index >= 5, index, index)).collect();
         let order = compute_worker_order(&ranked, 6);
-        assert_eq!(order, [0, 1, 5, 6, 7, 8, 2, 3, 9, 10, 11, 12, 4, 13]);
+        assert_eq!(order, [0, 1, 5, 6, 7, 8, 9, 10, 2, 3, 11, 12, 13, 4]);
+    }
+
+    #[test]
+    fn warm_history_fallbacks_are_balanced_across_six_workers() {
+        let ranked: Vec<_> = (0..912).map(|index| (index >= 138, index, index)).collect();
+        let order = compute_worker_order(&ranked, 6);
+        let mut fallback_counts = [0; 6];
+        for (position, &index) in order.iter().enumerate() {
+            fallback_counts[position % 6] += usize::from(index < 138);
+        }
+        assert_eq!(fallback_counts, [23; 6]);
+        assert_eq!(order.iter().copied().collect::<HashSet<_>>().len(), ranked.len());
     }
 
     pub(super) fn compute_sample() -> Vec<u8> {
