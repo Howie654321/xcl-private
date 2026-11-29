@@ -1590,6 +1590,13 @@ fn split_piece_roots(prewarm_indirect: bool) -> &'static [PipelineRoot] {
     }
 }
 
+/// Whether startup preparation builds a split program's dispatch chain once its whole form was
+/// tried: not when the whole was built and its driver blob is on disk. The runtime then takes the
+/// whole (`CachedWhole`) and never builds the chain, for direct and indirect dispatches alike.
+fn chain_needed(whole_built: bool, blob_on_disk: bool) -> bool {
+    !(whole_built && blob_on_disk)
+}
+
 fn split_whole_roots(prewarm_indirect: bool) -> &'static [PipelineRoot] {
     if prewarm_indirect {
         &[PipelineRoot::DirectChain, PipelineRoot::IndirectChain]
@@ -2235,6 +2242,100 @@ mod pipeline_cap_tests {
             assert_eq!(pipelines.reused.load(Ordering::Relaxed), reused_before + 1);
         }
     }
+
+    #[test]
+    fn a_split_programs_chain_is_prepared_only_without_its_whole() {
+        use super::chain_needed;
+        assert!(!chain_needed(true, true), "the runtime takes the whole");
+        assert!(chain_needed(true, false), "built but not kept: the runtime would not find it");
+        assert!(chain_needed(false, false), "refused or over the cap");
+        assert!(chain_needed(false, true), "a blob the build did not take");
+    }
+
+    /// Startup preparation (`prepare_compiled_compute`) of a split program builds its whole once,
+    /// under the ABI root, and no chain; with the whole over the cap it builds the pieces instead.
+    #[test]
+    fn startup_preparation_builds_a_split_programs_whole_and_no_chain() {
+        use super::{Pipelines, recomp};
+        use crate::hle::d3d12x::real::driver_cache;
+        use std::sync::Arc;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let _serial = crate::shaders::pipeline_library::BUILD_TEST.lock().unwrap_or_else(|e| e.into_inner());
+
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        if let Err(reason) = recomp::dxc::location() {
+            recomp::runner::skip_test(&format!("no DXC: {reason}"));
+            return;
+        }
+        let mut pipelines = match Pipelines::new() {
+            Ok(pipelines) => pipelines,
+            Err(reason) => {
+                recomp::runner::skip_test(&format!("no D3D12 device: {reason}"));
+                return;
+            }
+        };
+        let compile = |src: &str| recomp::dxc::compile(src, "main", "cs_6_6", &[]).expect("DXC compile");
+        let piece = |n: u32| compile(&format!(
+            "RWByteAddressBuffer mem : register(u2); RWByteAddressBuffer sc : register(u0, space2); \
+             cbuffer ch : register(b0, space2) {{ uint4 meta; }}; \
+             [numthreads(1,1,1)] void main() {{ sc.Store(0, meta.w + {n}); mem.Store({}, meta.x); }}", n * 4));
+        let (piece0, piece1) = (piece(1), piece(2));
+        let whole = compile(
+            "RWByteAddressBuffer mem : register(u2); \
+             [numthreads(1,1,1)] void main() { \
+             uint x = mem.Load(0); uint y = mem.Load(4); uint z = mem.Load(8); uint w = mem.Load(12); \
+             mem.Store(0, x ^ y ^ z ^ w ^ 0x12345678u); mem.Store(4, (x + y) * (z + w) + 7u); \
+             mem.Store(8, (x * 3u) ^ (y * 5u) ^ (z * 7u)); mem.Store(12, x + y + z + w); \
+             uint a = mem.Load(16); uint b = mem.Load(20); uint c = mem.Load(24); uint d = mem.Load(28); \
+             mem.Store(16, (a ^ x) * (b + y) + 11u); mem.Store(20, (c * 13u) ^ (d + z) ^ w); \
+             mem.Store(24, (a + b + c + d) * 17u); mem.Store(28, (a * b) ^ (c * d) ^ 0x9e3779b9u); }",
+        );
+        let compiled = recomp::pso::Compiled {
+            dispatch_chain: Some(Arc::new(crate::gpu::dxil::kernel::DispatchChain {
+                pieces: vec![piece0.clone(), piece1.clone()],
+                dwords_per_group: 4,
+            })),
+            dxil: whole.clone(),
+            samplers: vec![],
+            dispatch_remap: None,
+        };
+        let blobs = |dir: &std::path::Path| {
+            let mut names: Vec<String> = std::fs::read_dir(dir).unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".pso"))
+                .collect();
+            names.sort();
+            names
+        };
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let scratch = |side: &str| {
+            let dir = std::env::temp_dir().join(format!("xcl-prep-whole-{side}-{}-{nonce}", std::process::id()));
+            std::fs::create_dir(&dir).expect("scratch cache directory");
+            Scratch(dir)
+        };
+
+        // the whole is built and kept: nothing else, an indirect dispatch included
+        let kept = scratch("kept");
+        pipelines.cache_dir = Some(kept.0.clone());
+        pipelines.max_dxil = 0;
+        for prewarm_indirect in [false, true] {
+            pipelines.prepare_compiled_compute(&compiled, prewarm_indirect).expect("prepared");
+            assert_eq!(blobs(&kept.0), [driver_cache::name_for(&whole, 0, false)], "the whole only (indirect: {prewarm_indirect})");
+        }
+
+        // the whole over the cap: the record is prepared with its pieces, and no whole is tried again
+        let capped = scratch("capped");
+        pipelines.cache_dir = Some(capped.0.clone());
+        pipelines.max_dxil = piece0.len().max(piece1.len());
+        assert!(whole.len() > pipelines.max_dxil);
+        pipelines.prepare_compiled_compute(&compiled, false).expect("prepared with its chain");
+        let mut want = vec![driver_cache::name_for(&piece0, 0, true), driver_cache::name_for(&piece1, 0, true)];
+        want.sort();
+        assert_eq!(blobs(&capped.0), want, "the pieces only");
+    }
 }
 
 // D3D12 devices and root signatures are free-threaded
@@ -2331,14 +2432,34 @@ impl Pipelines {
         let make = |dxil: &[u8], root| {
             self.make_required(dxil, &program.samplers, root, None, true)
         };
-        make(&program.dxil, PipelineRoot::Whole)?;
-        if let Some(chain) = program.dispatch_chain.as_deref().filter(|c| c.pieces.len() >= 2) {
-            for &root in split_piece_roots(prewarm_indirect) {
-                self.make_chain_pieces_required(&chain.pieces, &program.samplers, root)?;
+        let whole = make(&program.dxil, PipelineRoot::Whole);
+        let Some(chain) = program.dispatch_chain.as_deref().filter(|c| c.pieces.len() >= 2) else { return whole };
+        let on_disk = whole.is_ok() && self.whole_blob_path(&program.dxil, &program.samplers).is_some_and(|p| p.is_file());
+        if !chain_needed(whole.is_ok(), on_disk) {
+            return Ok(());
+        }
+        if let Err(e) = &whole {
+            crate::xlog_info!("Shader preparation: {e}; the program's dispatch chain is prepared instead");
+        }
+        for &root in split_piece_roots(prewarm_indirect) {
+            self.make_chain_pieces_required(&chain.pieces, &program.samplers, root)?;
+            // (a whole refused or over the cap under the ABI root is that under a chain root too)
+            if whole.is_ok() {
                 make(&program.dxil, root)?;
             }
         }
         Ok(())
+    }
+
+    /// Where `make_required` keeps the driver blob of `dxil` under the ABI root: the blob the
+    /// runtime's `CachedWhole` loads for a split program.
+    fn whole_blob_path(&self, dxil: &[u8], samplers: &[recomp::pso::StaticSampler]) -> Option<PathBuf> {
+        use crate::hle::d3d12x::real::driver_cache;
+        #[cfg(test)]
+        if let Some(dir) = self.cache_dir.as_deref() {
+            return Some(dir.join(driver_cache::name_for_root(dxil, 0, false, samplers)));
+        }
+        driver_cache::path_for_root(dxil, 0, false, samplers)
     }
 
     fn make_chain_pieces_required(&self, pieces: &[Vec<u8>], samplers: &[recomp::pso::StaticSampler],
