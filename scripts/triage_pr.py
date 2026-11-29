@@ -530,7 +530,6 @@ query($q: String!, $cursor: String) {
         title
         url
         isDraft
-        mergeable
         baseRefName
         headRefOid
         updatedAt
@@ -717,9 +716,11 @@ def cmd_build_feed(
     max_llm_calls: int = DEFAULT_MAX_LLM_CALLS,
 ) -> None:
     owner, name = repo.split("/", 1)
+    # Do NOT use `status:success` in GitHub search: its search index lags/drops newly opened PRs
+    # and misses PRs with unrelated non-required check runs. Filter directly on live CheckRuns below.
     search_q = (
         f"repo:{repo} is:pr is:open -is:draft base:main "
-        f"status:success -label:duplicate -label:off-goal sort:updated-desc"
+        f"-label:duplicate -label:off-goal sort:updated-desc"
     )
     cursor = None
     all_open: list[dict[str, Any]] = []
@@ -739,10 +740,7 @@ def cmd_build_feed(
         labels = {l["name"] for l in pr["labels"]["nodes"]}
         if "duplicate" in labels or "off-goal" in labels:
             continue
-        # Right after a push to main, GitHub transiently returns mergeable="UNKNOWN"
-        # while recomputing; only drop confirmed CONFLICTING here and re-check in Stage B.
-        if pr["mergeable"] == "CONFLICTING":
-            continue
+        # Mergeability is checked in Stage B only for PRs whose live required checks are green.
         commits = pr["commits"]["nodes"]
         contexts = []
         if commits and commits[0]["commit"].get("statusCheckRollup"):
@@ -884,14 +882,13 @@ def cmd_build_feed(
             "triaged_by": triaged_by,
         })
 
-    # Order: goal:world-load first, then disagrees/1-check-away, then higher tier, then oldest updated
+    # Order: goal:world-load first, then disagrees/1-check-away, then newer PRs first, then higher tier
     items.sort(
         key=lambda x: (
             0 if x["goal"] else 1,
             0 if x["disagrees"] else (1 if x["safe_checks"] == 1 else 2),
+            -x["number"],
             -x["test_tier"],
-            x["updated_at"],
-            x["number"],
         )
     )
     ready_to_merge.sort(key=lambda x: x["number"])

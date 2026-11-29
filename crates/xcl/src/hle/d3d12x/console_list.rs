@@ -83,6 +83,46 @@ pub struct Layout {
 
 const CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED: u32 = 0x400;
 const SAMPLER_HEAP_DIRECTLY_INDEXED: u32 = 0x800;
+/// Xbox-only root signature flags rejected by PC `CreateRootSignature`:
+/// `FORCE_MEMORY_BASED_ABI` / `RAYTRACING` (`0x0100_0000`) spills all root parameters into the
+/// memory argument table; `FORCE_COMPUTE_2_SPILL_AREA` (`0x0200_0000`) reserves a second compute
+/// spill area on console hardware.
+const FORCE_MEMORY_BASED_ABI: u32 = 0x0100_0000;
+const XBOX_ROOT_SIGNATURE_FLAGS: u32 = 0x0300_0000;
+
+/// Locate the `RTS0` payload byte range inside a DXBC container or bare `RTS0` blob.
+fn rts0_range(blob: &[u8]) -> Option<(usize, usize)> {
+    match crate::gpu::shader::container_parts(blob) {
+        Some(parts) => {
+            let p = parts.into_iter().find(|p| p.fourcc == "RTS0")?;
+            let end = p.offset.checked_add(p.size)?;
+            (end <= blob.len()).then_some((p.offset, end))
+        }
+        None => Some((0, blob.len())),
+    }
+}
+
+/// Strip Xbox-only high-bit root signature flags (`0x0300_0000`) from `RTS0` and recompute the
+/// DXBC container digest so PC `CreateRootSignature` accepts the real root signature instead of
+/// falling back to an empty one. Returns `None` when no Xbox-only flags are set.
+pub fn pc_root_signature_blob(blob: &[u8]) -> Option<Vec<u8>> {
+    let (start, end) = rts0_range(blob)?;
+    let flags_off = start.checked_add(20)?;
+    if flags_off + 4 > end {
+        return None;
+    }
+    let flags = u32::from_le_bytes(blob[flags_off..flags_off + 4].try_into().ok()?);
+    if flags & XBOX_ROOT_SIGNATURE_FLAGS == 0 {
+        return None;
+    }
+    let mut out = blob.to_vec();
+    out[flags_off..flags_off + 4].copy_from_slice(&(flags & !XBOX_ROOT_SIGNATURE_FLAGS).to_le_bytes());
+    if out.len() >= 32 && &out[..4] == b"DXBC" {
+        let digest = crate::gpu::dxil::container::hash(&out[20..]);
+        out[4..20].copy_from_slice(&digest);
+    }
+    Some(out)
+}
 
 /// User SGPRs the console's compiler gives root arguments: compute s4…s15 (s0…s3 are the
 /// driver's), graphics stages (VS, PS) s8…s31 (s0…s7: the driver's, s[4:5] of a VS the
@@ -114,8 +154,10 @@ pub fn layout_from_blob(blob: &[u8]) -> Option<Layout> {
     let mut l = Layout { heaps: [CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, SAMPLER_HEAP_DIRECTLY_INDEXED].map(|f| flags & f != 0), ..Default::default() };
     // the parameters go into user SGPRs in order while each fits whole; from the first one
     // that does not, the rest go to the table (packed from its start) – as the console's
-    // compiler expects them (HANDOFF: root argument binding)
-    let (mut spilled, mut spilled_gfx, mut spilled_ms) = (false, false, false);
+    // compiler expects them (HANDOFF: root argument binding). Under FORCE_MEMORY_BASED_ABI every
+    // parameter starts spilled in the memory table.
+    let force_mem = flags & FORCE_MEMORY_BASED_ABI != 0;
+    let (mut spilled, mut spilled_gfx, mut spilled_ms) = (force_mem, force_mem, force_mem);
     for k in 0..n {
         let (ty, pay) = (r(poff + 12 * k)?, r(poff + 12 * k + 8)? as usize);
         let p = match ty {
@@ -1249,6 +1291,28 @@ mod tests {
         assert_eq!(got[8], 0x200);
         assert_eq!(got[9], 7);
         assert_eq!(&got[16..], &[1, 2, 0x5000, 4, 0x80]);
+    }
+
+    #[test]
+    fn force_memory_based_abi_spills_all_parameters_and_strips_xbox_flags() {
+        let mut blob = rts0(&[(1, 2), (2, 0), (0, 0)]);
+        assert!(pc_root_signature_blob(&blob).is_none());
+        let flags = CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | FORCE_MEMORY_BASED_ABI | 0x0200_0000;
+        blob[20..24].copy_from_slice(&flags.to_le_bytes());
+        let l = layout_from_blob(&blob).expect("layout");
+        assert_eq!((l.size, l.inline, l.inline_gfx, l.inline_ms), (20, 0, 0, 0));
+        assert_eq!(l.heaps, [true, false]);
+        let pc = pc_root_signature_blob(&blob).expect("sanitized blob");
+        assert_eq!(u32::from_le_bytes(pc[20..24].try_into().unwrap()), CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED);
+        assert!(pc_root_signature_blob(&pc).is_none());
+
+        // FORCE_COMPUTE_2_SPILL_AREA alone is stripped for PC without forcing memory-based ABI.
+        let mut spill2 = rts0(&[(1, 2), (2, 0)]);
+        spill2[20..24].copy_from_slice(&0x0200_0000u32.to_le_bytes());
+        let l2 = layout_from_blob(&spill2).expect("layout2");
+        assert_eq!((l2.inline, l2.inline_gfx, l2.inline_ms), (16, 16, 16));
+        let pc2 = pc_root_signature_blob(&spill2).expect("sanitized spill2");
+        assert_eq!(u32::from_le_bytes(pc2[20..24].try_into().unwrap()), 0);
     }
 
     #[test]
