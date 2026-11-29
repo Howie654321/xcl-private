@@ -683,6 +683,8 @@ impl Lw {
             has_f64_round_op: false,
             img_writes: crate::gpu::recomp::emit::image_write_srsrcs(insts),
             exec_cache: HashMap::new(),
+            compact_blk_pc: None,
+            compact_lit: None,
             xs: None,
             xw: None,
             xc: None,
