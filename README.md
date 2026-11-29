@@ -341,6 +341,9 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   - `XCL_MUTE_TTS`: the title gets no Windows speech synthesis: its XAccessibility requests are
     answered by XCL's own object, which has closed captions and high contrast only. Off by
     default; any value except empty, `0`, `off` or `false` (in any case) turns it on.
+  - `XCL_RAM_MB=<MB>` / `XCL_RAM_MB=auto`: a hard maximum for the process's working set (unset: none);
+    Windows then takes the pages used least out of RAM as it grows past it. `auto` keeps
+    `XCL_RAM_FREE_MB` (6144 unless given) of the system's RAM available. Commit is unchanged.
   - `XCL_FRAME_INTERVAL_US`: changes the console frame clock. Unset, the title's own frame
     interval (`SetFrameIntervalX`) is kept. `0`, `off` or `uncapped` removes the cap, so
     `WaitFrameEventX` returns at once with a fresh token. A number of microseconds is an upper
