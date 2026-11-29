@@ -1404,8 +1404,22 @@ pub unsafe fn adopt(obj: *mut c_void, kind: Kind) {
     if is_ext(v) {
         return;
     }
-    if dred_on() {
-        name_for_report(obj, kind);
+    let report = dred_on();
+    let depth_trial = super::barrier_payload_probe::depth_trial() && matches!(kind, Kind::Resource);
+    if report || depth_trial {
+        let desc = if matches!(kind, Kind::Resource) {
+            ID3D12Resource::from_raw_borrowed(&obj).map(|resource| resource.GetDesc())
+        } else {
+            None
+        };
+        if depth_trial {
+            if let Some(desc) = &desc {
+                super::barrier_payload_probe::register_depth_trial(obj as usize, desc);
+            }
+        }
+        if report {
+            name_for_report(obj, kind, desc);
+        }
     }
     let ext = class_for(obj, v, kind);
     *(obj as *mut usize) = ext;
@@ -1421,11 +1435,10 @@ fn dred_on() -> bool {
 /// it is, for what a device removal reports about an address (`log_device_removed` lists the
 /// allocations at the faulting address and those freed there lately by name). Later, more
 /// telling names replace it (a memory window's buffer, a title's buffer placed over tiles).
-unsafe fn name_for_report(obj: *mut c_void, kind: Kind) {
+unsafe fn name_for_report(obj: *mut c_void, kind: Kind, desc: Option<D3D12_RESOURCE_DESC>) {
     let name = match kind {
         Kind::Resource => {
-            let Some(r) = ID3D12Resource::from_raw_borrowed(&obj) else { return };
-            let d = r.GetDesc();
+            let Some(d) = desc else { return };
             if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
                 format!("buffer {:#x} B flags {:#x}", d.Width, d.Flags.0)
             } else {
@@ -3011,6 +3024,7 @@ unsafe extern "system" fn dev_copy_descriptors_simple_x(this: *mut c_void, n: u3
         return;
     }
     if ty == D3D12_DESCRIPTOR_HEAP_TYPE_DSV.0 as u32 {
+        super::barrier_payload_probe::invalidate_depth_views();
         super::depth_uav::dsvs_copied(this, n, dst, src);
     }
     let f: unsafe extern "system" fn(*mut c_void, u32, u64, u64, u32) = std::mem::transmute(orig_fn(this, 24));
@@ -3032,6 +3046,7 @@ unsafe extern "system" fn dev_copy_descriptors_x(this: *mut c_void, nd: u32, dst
             return;
         }
         if ty == D3D12_DESCRIPTOR_HEAP_TYPE_DSV.0 as u32 {
+            super::barrier_payload_probe::invalidate_depth_views();
             super::depth_uav::dsv_ranges_copied(this, nd, dsts, dsizes, ns, srcs, ssizes);
         }
         type F = unsafe extern "system" fn(*mut c_void, u32, *const u64, *const u32, u32, *const u64, *const u32, u32);
@@ -3225,6 +3240,9 @@ unsafe extern "system" fn dev_create_dsv_x(this: *mut c_void, res: *mut c_void, 
     }
     if super::capture::enabled() {
         super::capture::note_view(cpu as usize, res as usize, true, copy.as_ref().map(|c| (c as *const D3D12_DEPTH_STENCIL_VIEW_DESC as *const [u32; 6]).read_unaligned()));
+    }
+    if super::barrier_payload_probe::enabled() && super::barrier_payload_probe::depth_trial() {
+        super::barrier_payload_probe::note_depth_view(cpu as usize, res as usize);
     }
     // `XCL_TRACE_FRAME`: the first 64 DSVs of depth buffers at least 1920 wide (flags 1: read-only
     // depth, 2: read-only stencil)

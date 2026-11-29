@@ -1,6 +1,6 @@
 //! Opt-in correlation of guest texture barriers with native validation errors.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,7 +22,7 @@ struct Group {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct Texture {
+pub(super) struct Texture {
     sync: [u32; 2],
     access: [u32; 2],
     layout: [u32; 2],
@@ -31,7 +31,11 @@ struct Texture {
     flags: u32,
 }
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_BARRIER_GROUP, D3D12_BARRIER_TYPE_TEXTURE, D3D12_TEXTURE_BARRIER};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_BARRIER_GROUP, D3D12_BARRIER_TYPE_TEXTURE, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_TEXTURE_BARRIER,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_TYPELESS;
 const _: () = {
     assert!(size_of::<Group>() == size_of::<D3D12_BARRIER_GROUP>());
     assert!(size_of::<Texture>() == size_of::<D3D12_TEXTURE_BARRIER>());
@@ -40,6 +44,7 @@ const _: () = {
 };
 
 static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("XCL_BARRIER_PAYLOAD_TRACE").is_ok_and(|v| v.trim() == "1"));
+static DEPTH_TRIAL: LazyLock<bool> = LazyLock::new(|| std::env::var("XCL_SLOT146_DEPTH_TRANSITIONS").is_ok_and(|v| v.trim() == "1"));
 static IDS: AtomicU64 = AtomicU64::new(1);
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static TEXTURES: AtomicU64 = AtomicU64::new(0);
@@ -47,6 +52,8 @@ static LEGACY: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn enabled() -> bool { *ON }
+
+pub(super) fn depth_trial() -> bool { *DEPTH_TRIAL }
 
 fn identity() -> u64 { IDS.fetch_add(1, Ordering::Relaxed) }
 
@@ -56,6 +63,7 @@ pub(super) fn dropped(count: usize) { DROPPED.fetch_add(count as u64, Ordering::
 enum Payload {
     Guest(Texture),
     Legacy { subresource: u32, before: u32, after: u32, flags: u32 },
+    DepthClear,
 }
 
 #[derive(Clone, Copy)]
@@ -112,15 +120,16 @@ fn event(trace: &mut Trace, resource: usize, payload: Payload) -> Option<Event> 
     Some(Event { resource, generation, payload })
 }
 
-pub(super) fn guest(n: u32, groups: *const c_void) -> Vec<Event> {
+pub(super) fn read_guest(n: u32, groups: *const c_void) -> (Vec<Texture>, bool) {
     CALLS.fetch_add(1, Ordering::Relaxed);
-    if n == 0 { return Vec::new(); }
+    if n == 0 { return (Vec::new(), true); }
     let count = (n as usize).min(MAX_GROUPS);
+    let mut complete = count == n as usize;
     dropped(n as usize - count);
     let mut groups_copy = vec![Group::default(); count];
     if !unsafe { crate::hle::dstorage::read_own(groups as usize, groups_copy.as_mut_ptr().cast(), count * size_of::<Group>()) } {
         dropped(count);
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let mut textures = Vec::new();
     let mut remaining = MAX_CALL_TEXTURES;
@@ -128,6 +137,7 @@ pub(super) fn guest(n: u32, groups: *const c_void) -> Vec<Event> {
         if group.kind != D3D12_BARRIER_TYPE_TEXTURE.0 || group.count == 0 { continue; }
         let len = (group.count as usize).min(remaining);
         remaining -= len;
+        complete &= len == group.count as usize;
         dropped(group.count as usize - len);
         if len == 0 { continue; }
         let start = textures.len();
@@ -135,15 +145,94 @@ pub(super) fn guest(n: u32, groups: *const c_void) -> Vec<Event> {
         if !unsafe { crate::hle::dstorage::read_own(group.data, textures[start..].as_mut_ptr().cast(), len * size_of::<Texture>()) } {
             textures.truncate(start);
             dropped(len);
+            complete = false;
         }
     }
     TEXTURES.fetch_add(textures.len() as u64, Ordering::Relaxed);
+    (textures, complete)
+}
+
+pub(super) fn guest(textures: &[Texture]) -> Vec<Event> {
     if textures.is_empty() { return Vec::new(); }
     let Ok(mut trace) = TRACE.try_lock() else {
         dropped(textures.len());
         return Vec::new();
     };
-    textures.into_iter().filter_map(|t| event(&mut trace, t.resource, Payload::Guest(t))).collect()
+    textures.iter().filter_map(|&t| event(&mut trace, t.resource, Payload::Guest(t))).collect()
+}
+
+static DEPTH_RESOURCES: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(Default::default);
+static DEPTH_VIEWS: LazyLock<Mutex<HashMap<usize, usize>>> = LazyLock::new(Default::default);
+
+fn depth_trial_resource(desc: &D3D12_RESOURCE_DESC) -> bool {
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.Width == 1024 && desc.Height == 4096
+        && desc.DepthOrArraySize == 1 && desc.MipLevels == 1
+        && desc.SampleDesc.Count == 1 && desc.SampleDesc.Quality == 0
+        && desc.Format == DXGI_FORMAT_R16_TYPELESS
+        && desc.Flags == D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+}
+
+/// Register a resource from its genuine native creation, never from a guest barrier pointer.
+pub(super) fn register_depth_trial(resource: usize, desc: &D3D12_RESOURCE_DESC) {
+    if depth_trial_resource(desc) {
+        DEPTH_RESOURCES.lock().unwrap().insert(resource);
+    }
+}
+
+pub(super) fn note_depth_view(handle: usize, resource: usize) {
+    let eligible = DEPTH_RESOURCES.lock().unwrap().contains(&resource);
+    let mut views = DEPTH_VIEWS.lock().unwrap();
+    if eligible {
+        views.insert(handle, resource);
+    } else {
+        views.remove(&handle);
+    }
+}
+
+pub(super) fn invalidate_depth_views() {
+    if enabled() && depth_trial() {
+        DEPTH_VIEWS.lock().unwrap().clear();
+    }
+}
+
+pub(super) fn depth_clear(handle: usize) -> Vec<Event> {
+    let Some(resource) = DEPTH_VIEWS.lock().unwrap().get(&handle).copied() else { return Vec::new(); };
+    if !DEPTH_RESOURCES.lock().unwrap().contains(&resource) { return Vec::new(); }
+    let Ok(mut trace) = TRACE.try_lock() else {
+        dropped(1);
+        return Vec::new();
+    };
+    event(&mut trace, resource, Payload::DepthClear).into_iter().collect()
+}
+
+fn explicit_depth_states(texture: &Texture) -> Option<[u32; 2]> {
+    if texture.flags != 0 || texture.range != [u32::MAX, 0, 0, 0, 0, 0] {
+        return None;
+    }
+    match (texture.layout, texture.access, texture.sync) {
+        ([6, 4], [0x80, 0x20], [0x1000, 0x20]) | ([4, 6], [0x20, 0x80], [0x20, 0x1000]) => {
+            Some(texture.layout.map(super::device_x::layout_state))
+        }
+        _ => None,
+    }
+}
+
+/// The exact full-resource depth-layout pair observed around a direct-queue clear.
+pub(super) fn depth_transitions(textures: &[Texture]) -> Vec<[u32; 8]> {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let mut result = Vec::new();
+    for texture in textures {
+        let Some([before, after]) = explicit_depth_states(texture) else { continue };
+        let resource = texture.resource;
+        if !DEPTH_RESOURCES.lock().unwrap().contains(&resource) { continue; }
+        result.push([0, 0, resource as u32, ((resource as u64) >> 32) as u32, u32::MAX, before, after, 0]);
+        let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 16 || n.is_power_of_two() {
+            crate::xlog_info!("D3D12.X: slot 146 depth trial converted {resource:#x} state {before:#x} to {after:#x} ({n} transitions)");
+        }
+    }
+    result
 }
 
 pub(super) fn legacy(barriers: &[[u32; 8]]) -> Vec<Event> {
@@ -167,6 +256,11 @@ pub(super) fn forget(resource: usize) {
             trace.resources.remove(&resource);
         }
     }
+    if depth_trial() {
+        if DEPTH_RESOURCES.lock().unwrap().remove(&resource) {
+            DEPTH_VIEWS.lock().unwrap().retain(|_, r| *r != resource);
+        }
+    }
 }
 
 pub(super) fn enter<'a>(queue: usize, recordings: impl Iterator<Item = (usize, usize, &'a Recording)>) {
@@ -178,14 +272,30 @@ pub(super) fn enter<'a>(queue: usize, recordings: impl Iterator<Item = (usize, u
     };
     let batch = identity();
     let at = super::list_x::sync_trace_micros();
+    let mut trial_entries = Vec::new();
     for (order, list, recording) in recordings {
         for (position, &event) in recording.events.iter().enumerate() {
             if trace.submitted.len() == MAX_HISTORY {
                 trace.submitted.pop_front();
                 trace.overwritten += 1;
             }
-            trace.submitted.push_back(Submitted { event, queue, batch, list, order, position, recording: recording.id, at });
+            let entry = Submitted { event, queue, batch, list, order, position, recording: recording.id, at };
+            if depth_trial() && matches!(event.payload, Payload::Legacy { before: 0xc0, after: 0x10, .. }
+                | Payload::Legacy { before: 0x10, after: 0xc0, .. } | Payload::DepthClear)
+                && DEPTH_RESOURCES.lock().unwrap().contains(&event.resource)
+            {
+                static N: AtomicU64 = AtomicU64::new(0);
+                let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 48 || n.is_power_of_two() {
+                    trial_entries.push(entry);
+                }
+            }
+            trace.submitted.push_back(entry);
         }
+    }
+    drop(trace);
+    for entry in trial_entries {
+        log_depth_trial_entry(entry);
     }
 }
 
@@ -219,6 +329,9 @@ pub(super) fn report(clears: impl Iterator<Item = (Clear, u64)>) {
     crate::xlog_info!("barrier payload trace: {} slot 146 calls, {} texture payloads, {} legacy target or tracked transitions, {} dropped inputs",
         CALLS.load(Ordering::Relaxed), TEXTURES.load(Ordering::Relaxed), LEGACY.load(Ordering::Relaxed), DROPPED.load(Ordering::Relaxed));
     let mut seen = std::collections::HashSet::new();
+    if depth_trial() {
+        report_depth_trial();
+    }
     for (clear, at) in clears {
         if !seen.insert(clear) || seen.len() > 12 { continue; }
         let Ok(trace) = TRACE.try_lock() else {
@@ -230,7 +343,11 @@ pub(super) fn report(clears: impl Iterator<Item = (Clear, u64)>) {
         for s in trace.submitted.iter().rev().filter(|s| s.at <= at && s.event.resource == clear.resource
             && Some(s.event.generation) == clear.generation)
         {
-            let source = usize::from(matches!(s.event.payload, Payload::Legacy { .. }));
+            let source = match s.event.payload {
+                Payload::Guest(_) => 0,
+                Payload::Legacy { .. } => 1,
+                Payload::DepthClear => continue,
+            };
             counts[source] += 1;
             if counts[source] <= 12 { matched.push(*s); }
         }
@@ -245,7 +362,51 @@ pub(super) fn report(clears: impl Iterator<Item = (Clear, u64)>) {
             match s.event.payload {
                 Payload::Guest(t) => crate::xlog_info!("barrier payload trace {where_at}: slot 146 layouts {:x?}, access {:x?}, sync {:x?}, range {:?}, flags {:#x}", t.layout, t.access, t.sync, t.range, t.flags),
                 Payload::Legacy { subresource, before, after, flags } => crate::xlog_info!("barrier payload trace {where_at}: legacy {before:#x} to {after:#x}, subresource {subresource:#x}, flags {flags:#x}"),
+                Payload::DepthClear => {}
             }
         }
+    }
+}
+
+fn report_depth_trial() {
+    let Ok(resources) = DEPTH_RESOURCES.try_lock().map(|resources| resources.clone()) else { return };
+    let Ok(trace) = TRACE.try_lock() else { return };
+    let entered: Vec<_> = trace.submitted.iter().rev().filter(|s| {
+        resources.contains(&s.event.resource) && trace.resources.get(&s.event.resource) == Some(&s.event.generation)
+            && matches!(s.event.payload, Payload::Legacy { .. } | Payload::DepthClear)
+    }).take(24).copied().collect();
+    drop(trace);
+    for s in entered.into_iter().rev() {
+        log_depth_trial_entry(s);
+    }
+}
+
+fn log_depth_trial_entry(s: Submitted) {
+    let where_at = format!("resource {:#x} generation {}, queue {:#x}, batch {}, list[{}] {:#x}, event[{}]",
+        s.event.resource, s.event.generation, s.queue, s.batch, s.order, s.list, s.position);
+    match s.event.payload {
+        Payload::DepthClear => crate::xlog_info!("slot 146 depth trial native entry {where_at}: depth clear"),
+        Payload::Legacy { before, after, .. } => crate::xlog_info!("slot 146 depth trial native entry {where_at}: legacy transition {before:#x} to {after:#x}"),
+        Payload::Guest(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_explicit_full_resource_depth_pair_is_translated() {
+        let forward = Texture {
+            layout: [6, 4], access: [0x80, 0x20], sync: [0x1000, 0x20],
+            range: [u32::MAX, 0, 0, 0, 0, 0], ..Texture::default()
+        };
+        assert_eq!(explicit_depth_states(&forward), Some([0xc0, 0x10]));
+        assert_eq!(explicit_depth_states(&Texture {
+            layout: [4, 6], access: [0x20, 0x80], sync: [0x20, 0x1000], ..forward
+        }), Some([0x10, 0xc0]));
+        assert_eq!(explicit_depth_states(&Texture { layout: [u32::MAX, 4], ..forward }), None);
+        assert_eq!(explicit_depth_states(&Texture { range: [0, 1, 0, 1, 0, 1], ..forward }), None);
+        assert_eq!(explicit_depth_states(&Texture { flags: 1, ..forward }), None);
     }
 }

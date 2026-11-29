@@ -5231,10 +5231,23 @@ unsafe fn emit_uav_barrier_pc(this: *mut c_void) {
 /// build passes): emits a global UAV barrier so UMA writes become visible to the next pass
 pub(super) unsafe extern "system" fn uav_barrier_x(this: *mut c_void, n: u32, barriers: *const c_void) {
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
-    if super::barrier_payload_probe::enabled() {
-        note_barrier_payloads(this, super::barrier_payload_probe::guest(n, barriers));
+    let trace = super::barrier_payload_probe::enabled();
+    let trial = super::barrier_payload_probe::depth_trial() && list_type(this) == D3D12_COMMAND_LIST_TYPE_DIRECT;
+    let payload = (trace || trial).then(|| super::barrier_payload_probe::read_guest(n, barriers));
+    if trace {
+        if let Some((textures, _)) = &payload {
+            note_barrier_payloads(this, super::barrier_payload_probe::guest(textures));
+        }
     }
     emit_uav_barrier_pc(this);
+    if trial {
+        if let Some((textures, true)) = payload {
+            let transitions = super::barrier_payload_probe::depth_transitions(&textures);
+            if !transitions.is_empty() {
+                resource_barrier_x(this, transitions.len() as u32, transitions.as_ptr());
+            }
+        }
+    }
 }
 
 /// A UAV barrier for all resources on `list`, where a list takes one (a copy list and a bundle
@@ -6968,6 +6981,9 @@ const PC_CLEAR_DEPTH_STENCIL_VIEW: usize = 47;
 pub(super) unsafe extern "system" fn clear_depth_stencil_x(this: *mut c_void, dsv: usize, flags: u32, depth: f32, stencil: u8, n: u32, rects: *const windows::Win32::Foundation::RECT) {
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
     let _c = super::capture::op(this, || Some(super::capture::clear("dsv", dsv as u64, None, [depth.to_bits(), stencil as u32, 0, 0], flags, n)));
+    if super::barrier_payload_probe::enabled() && super::barrier_payload_probe::depth_trial() && flags & 1 != 0 {
+        note_barrier_payloads(this, super::barrier_payload_probe::depth_clear(dsv));
+    }
     if super::present::trace_frame() {
         static N: AtomicU64 = AtomicU64::new(0);
         static W: AtomicU64 = AtomicU64::new(0);
