@@ -290,29 +290,38 @@ pub fn capture(stage: &str, ptr: usize, len: usize) {
     if ptr == 0 && len == 0 {
         return; // unused stage
     }
-    let mut g = STATE.lock().unwrap();
-    let st = g.get_or_insert_with(|| State { seen: HashSet::new(), stats: ShaderStats::default(), insts: xbox::InstStats::default() });
-    st.stats.submitted += 1;
     if !readable(ptr, len) {
+        let mut g = STATE.lock().unwrap();
+        let st = g.get_or_insert_with(|| State { seen: HashSet::new(), stats: ShaderStats::default(), insts: xbox::InstStats::default() });
+        st.stats.submitted += 1;
         st.stats.rejected_pointers += 1;
         if st.stats.rejected_pointers <= 5 {
             crate::xlog_warn!("[SHADER] {stage}: invalid pointer/size ({ptr:#x}, {len}) – different struct layout on the console?");
         }
         return;
     }
-    let blob = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) }.to_vec();
-    let h = fnv64(&blob);
-    *st.stats.by_stage.entry(stage.to_string()).or_default() += 1;
-    if !st.seen.insert(h) {
-        return;
-    }
-    st.stats.unique += 1;
+    let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+    let h = fnv64(slice);
+    let blob = {
+        let mut g = STATE.lock().unwrap();
+        let st = g.get_or_insert_with(|| State { seen: HashSet::new(), stats: ShaderStats::default(), insts: xbox::InstStats::default() });
+        st.stats.submitted += 1;
+        *st.stats.by_stage.entry(stage.to_string()).or_default() += 1;
+        if !st.seen.insert(h) {
+            return;
+        }
+        st.stats.unique += 1;
+        slice.to_vec()
+    };
     let (kind, parts) = classify(&blob);
-    *st.stats.by_kind.entry(kind.label().to_string()).or_default() += 1;
-    for p in parts.iter().filter(|p| !KNOWN_PARTS.contains(&p.fourcc.as_str())) {
-        *st.stats.unknown_parts.entry(p.fourcc.clone()).or_default() += 1;
+    {
+        let mut g = STATE.lock().unwrap();
+        let st = g.as_mut().unwrap();
+        *st.stats.by_kind.entry(kind.label().to_string()).or_default() += 1;
+        for p in parts.iter().filter(|p| !KNOWN_PARTS.contains(&p.fourcc.as_str())) {
+            *st.stats.unknown_parts.entry(p.fourcc.clone()).or_default() += 1;
+        }
     }
-    drop(g);
     if !dumps_enabled(stage, h) {
         let names: Vec<&str> = parts.iter().map(|p| p.fourcc.as_str()).collect();
         crate::xlog_info!("[SHADER] {stage} {h:016x}: {} B, format {}, parts [{}]", blob.len(), kind.label(), names.join(","));
