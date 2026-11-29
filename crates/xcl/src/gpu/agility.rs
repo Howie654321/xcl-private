@@ -325,6 +325,11 @@ pub fn create_device<P>(adapter: P, feature_level: D3D_FEATURE_LEVEL) -> windows
 where
     P: Param<IUnknown>,
 {
+    // Preparation also creates D3D12 devices, including in separate worker processes.
+    // Enable the requested layer before the first device on every path.
+    if crate::state::config().d3d12_debug || std::env::var_os("XCL_D3D12_DEBUG").is_some() {
+        let _ = enable_debug_layer();
+    }
     // DRED only applies to devices created after it is set: before the process's first one
     enable_dred_once();
     let mut device: Option<ID3D12Device> = None;
@@ -408,6 +413,7 @@ pub fn enable_debug_layer() -> &'static Result<(), String> {
     DEBUG_LAYER.get_or_init(|| {
         let debug = configuration_interface::<ID3D12Debug>(&CLSID_D3D12Debug).map_err(|e| e.to_string())?;
         unsafe { debug.EnableDebugLayer() };
+        crate::xlog_info!("D3D12: debug validation initialized before creating a device");
         Ok(())
     })
 }
