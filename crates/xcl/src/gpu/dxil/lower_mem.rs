@@ -411,13 +411,16 @@ impl Lw {
                 return vec![z; n];
             }
             let w = self.rd(super::lower::VAR_WIN);
+            let guard = guard.filter(|&g| self.s.m.const_u64(g) != Some(1));
+            let high = self.flat_read_high.filter(|&(window, _)| window == w && guard.is_none());
+            let carry_case = high.filter(|&(_, hi)| matches!(hi, Value::Inst(_))).map(|(_, hi)| (hi, self.high_one_slot()));
             let inside = self.cmpc(Pred::ULt, w, self.mems.len() as u32);
-            let ok = match guard {
-                Some(g) if self.s.m.const_u64(g) != Some(1) => self.and(g, inside),
-                _ => inside,
-            };
-            let w = self.sel(ok, w, z);
-            let i = self.addc(w, crate::gpu::recomp::MEM_HEAP_BASE);
+            let ok = if let Some(g) = guard { self.and(g, inside) } else { inside };
+            let safe = self.sel(ok, w, z);
+            let i = self.addc(safe, crate::gpu::recomp::MEM_HEAP_BASE);
+            if let (Some((hi, (valid1, slot1))), Value::Inst(test), Value::Inst(slot)) = (carry_case, inside, i) {
+                self.s.m.flat_reads.push(super::module::FlatRead { hi, test, slot, valid1, slot1 });
+            }
             let m = self.s.heap_raw_buffer_uav(i, coherent);
             let vals = f(self, m);
             debug_assert_eq!(vals.len(), n);

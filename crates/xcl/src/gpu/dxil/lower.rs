@@ -266,6 +266,10 @@ pub struct Lw {
     pub fmt_comp1_cache: HashMap<(Value, Option<u32>), super::lower_mem::FmtComp1>,
     /// cached `IO_UMA_BASE_HI` loaded once in the entry block for multi-window address math
     pub uma_base_val: Option<Value>,
+    /// (valid window, safe heap slot) when the effective address high dword is one.
+    pub high_one_slot: Option<(Value, Value)>,
+    /// The current flat read's window and original effective-address high dword.
+    pub flat_read_high: Option<(Value, Value)>,
     /// temporaries handed out (`lower_mem::VAR_TMP`)
     pub ntmp: u32,
     /// the `s_load_dword*` being lowered repeats an earlier one (`reload`): set by the

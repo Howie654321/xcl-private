@@ -694,6 +694,8 @@ impl Lw {
             fmt_comp1_cache: HashMap::new(),
             reload: None,
             uma_base_val: None,
+            high_one_slot: None,
+            flat_read_high: None,
             ntmp: 0,
             scratch: None,
             static_samplers: Default::default(),

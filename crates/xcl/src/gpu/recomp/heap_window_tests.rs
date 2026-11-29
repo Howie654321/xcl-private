@@ -171,6 +171,51 @@ void main(uint l : SV_GroupThreadID) {
     }
 }
 
+/// Both scalar reads have a known-zero high base word and a dynamic low word.
+#[test]
+fn flat_zero_high_reads_share_the_high_one_case() {
+    use crate::gpu::{dxil::{kernel, validate}, rdna2::encode};
+    use super::{CsInterface, HEAP_FLAT, HEAP_WINDOWS, IO_UMA_BASE_HI, KERNEL_SGPRS};
+
+    let ins = |n, enc, fields: &[(&str, u64)]| encode(n, enc, fields, None).unwrap();
+    let code = [
+        ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 3), ("SSRC0", 128)]),
+        ins("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 8), ("SBASE", 1), ("OFFSET", 8), ("SOFFSET", 125)]),
+        ins("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 9), ("SBASE", 1), ("OFFSET", 12), ("SOFFSET", 125)]),
+        ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 8)]),
+        ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 9)]),
+        ins("GLOBAL_STORE_DWORDX2", "ENC_FLAT_GLBL", &[("ADDR", 0), ("DATA", 2), ("SADDR", 0)]),
+        ins("S_ENDPGM", "ENC_SOPP", &[]),
+    ].concat();
+    let cs = CsInterface { threads: [1; 3], user_sgprs: 3, tid_components: 1, ..Default::default() };
+    let opt = kernel::KernelOptions { wave64: false, split: false, mem_windows: HEAP_WINDOWS | HEAP_FLAT | 16, sampler_base: 0 };
+    let dxil = kernel::translate_compute(&code, opt, &cs).unwrap().dxil;
+    validate::validate(&dxil).unwrap();
+    let dis = validate::disassemble(&dxil).unwrap();
+    assert_eq!(dis.matches("sub i32 1, %").count(), 1, "share one runtime window calculation");
+
+    if super::runner::wave32_supported() != Ok(true) {
+        return super::runner::skip_test("no wave32");
+    }
+    let mut io = vec![0; KERNEL_SGPRS];
+    let input: Vec<_> = (100..116).collect();
+    io[0] = 32; // destination at mem[8..10] in window zero
+    for base in [0u32, 1, 2, 4, u32::MAX - 14, u32::MAX - 13, u32::MAX] {
+        io[1] = base;
+        io[IO_UMA_BASE_HI] = base;
+        for lo in [0u32, u32::MAX - 11, u32::MAX - 3] {
+            io[2] = lo;
+            let mem = super::runner::dispatch(&dxil, [1; 3], &io, &input).unwrap();
+            let expected = [8, 12].map(|offset| {
+                let (address, carry) = lo.overflowing_add(offset);
+                if carry && 1u32.wrapping_sub(base) >= 16 { return 0; }
+                input.get(address as usize / 4).copied().unwrap_or(0)
+            });
+            assert_eq!(mem[8..10], expected, "base {base:#x}, lo {lo:#x}");
+        }
+    }
+}
+
 fn gpu_kernel_ready() -> bool {
     if super::runner::adapter().is_err() {
         super::runner::skip_test("no GPU");

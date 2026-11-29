@@ -1418,6 +1418,28 @@ impl Module {
             if !skip("select") && !skip_select {
                 self.fold_guarded_selects(&order, &repl);
             }
+            // SSA phis and redundant adds may have hidden that the effective address
+            // high dword is exactly one unsigned carry. With no carry, window zero is
+            // always valid. With carry, all reads use the same entry-block calculation.
+            if !self.flat_reads.is_empty() {
+                let reads = std::mem::take(&mut self.flat_reads);
+                let yes = self.i1c(true);
+                let slot0 = self.i32c(crate::gpu::recomp::MEM_HEAP_BASE);
+                let mut remaining = Vec::new();
+                for r in reads {
+                    let Some(carry) = self.zero_extended_bit(resolve(&mut repl, r.hi)) else {
+                        remaining.push(r);
+                        continue;
+                    };
+                    if repl[r.test as usize].is_none() {
+                        self.insts[r.test as usize].op = Op::Select(carry, resolve(&mut repl, r.valid1), yes);
+                    }
+                    if repl[r.slot as usize].is_none() {
+                        self.insts[r.slot as usize].op = Op::Select(carry, resolve(&mut repl, r.slot1), slot0);
+                    }
+                }
+                self.flat_reads = remaining;
+            }
             if !skip("barrier") && self.elim_redundant_barriers(&order) {
                 iter_changed = true;
             }

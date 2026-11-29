@@ -248,7 +248,18 @@ pub mod fmf {
     pub const FAST: u64 = 31;
 }
 
+/// An unguarded flat-heap load. Only its bounds test and descriptor index
+/// change if the optimizer proves that `hi` is a zero-extended bit.
+pub(super) struct FlatRead {
+    pub hi: Value,
+    pub test: u32,
+    pub slot: u32,
+    pub valid1: Value,
+    pub slot1: Value,
+}
+
 pub struct Module {
+    pub(super) flat_reads: Vec<FlatRead>,
     types: Vec<TypeDef>,
     type_ids: HashMap<TypeDef, Ty>,
     consts: Vec<ConstDef>,
@@ -290,6 +301,7 @@ impl Module {
             def_block: Vec::new(),
             blocks: vec![Vec::new()],
             preserve_block_boundary: vec![false],
+            flat_reads: Vec::new(),
             cur: Block(0),
             insert_before_term: false,
             md: Vec::new(),
@@ -632,6 +644,14 @@ impl Module {
         };
         self.push(Op::Cast(op, v, to), to)
     }
+    fn zero_extended_bit(&self, v: Value) -> Option<Value> {
+        let Value::Inst(i) = v else { return None };
+        match self.insts[i as usize].op {
+            Op::Cast(CastOp::ZExt, bit, _) if self.int_width(self.value_ty(bit)) == Some(1) => Some(bit),
+            _ => None,
+        }
+    }
+
     pub fn bitcast(&mut self, v: Value, to: Ty) -> Value {
         if self.type_of(v) == to {
             return v;
