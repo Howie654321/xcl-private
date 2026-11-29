@@ -289,8 +289,9 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   related exact graphics recipes. On adapters that support native pipeline libraries, slow
   whole compute PSOs and the compute passes of two-pass pipelines are retained for later launches.
   `XCL_HISTORY_COMPUTE_LIBRARY=0` disables that library and leaves individual driver blobs available.
-  Each optional native pipeline worker pass in `used` mode has a 45-second budget.
-  Set `XCL_PREPARE_USED_NATIVE_SECONDS=0` to allow the worker passes to run to completion.
+  Optional native worker passes in `used` mode have a 45-second compute budget and a
+  90-second graphics budget. `XCL_PREPARE_USED_NATIVE_SECONDS` overrides both budgets, with
+  `0` allowing the worker passes to run to completion.
   Full or staged-corpus preparation retains its completion requirements.
   In `used` mode, runtime preload uses recorded history. Set `XCL_PSO_AHEAD` to a positive
   count to also build speculative compute pipelines in the background.

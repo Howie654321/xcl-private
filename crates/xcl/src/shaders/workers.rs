@@ -15,10 +15,10 @@ pub(super) fn stall_timeout() -> Duration {
     Duration::from_secs(seconds.unwrap_or(DEFAULT_STALL_SECONDS))
 }
 
-pub(super) fn history_budget() -> Option<Duration> {
+pub(super) fn history_budget(default_seconds: u64) -> Option<Duration> {
     let seconds = std::env::var("XCL_PREPARE_USED_NATIVE_SECONDS").ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(45);
+        .unwrap_or(default_seconds);
     (seconds != 0).then(|| Duration::from_secs(seconds))
 }
 

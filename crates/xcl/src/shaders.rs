@@ -2953,7 +2953,7 @@ fn pipelines_in_workers(pack: &Path, windows: u32, workers: usize, indices: &[us
     drop(file);
     let t0 = std::time::Instant::now();
     crate::xlog_info!("Shader preparation: {} compute records in {workers} worker processes", indices.len());
-    let summaries = in_workers(workers, indices.len(), progress, history, |i| {
+    let summaries = in_workers(workers, indices.len(), progress, history, 45, |i| {
         let mut c = pipeline_worker_command(&me, pack, windows, &format!("{i}/{workers}"), progress.series_s());
         c.env(COMPUTE_RECORDS, &list.0);
         if std::env::var_os("XCL_ADAPTER").is_none() && !progress.adapter.is_empty() { c.env("XCL_ADAPTER", &progress.adapter); }
@@ -2990,12 +2990,12 @@ fn worker_command(me: &Path) -> std::process::Command {
 }
 
 /// Switch the preparation window to worker progress while the subprocesses are active.
-fn in_workers(workers: usize, records: usize, progress: &LaunchPreparation, history: bool, command: impl FnMut(usize) -> std::process::Command) -> Result<Vec<String>, String> {
+fn in_workers(workers: usize, records: usize, progress: &LaunchPreparation, history: bool, history_seconds: u64, command: impl FnMut(usize) -> std::process::Command) -> Result<Vec<String>, String> {
     let (done_before, total_before) = (progress.done.load(Ordering::Relaxed), progress.total.load(Ordering::Relaxed));
     progress.done.store(0, Ordering::Relaxed);
     progress.total.store(records, Ordering::Relaxed);
     progress.workers.store(workers, Ordering::Relaxed);
-    let budget = history.then(workers::history_budget).flatten();
+    let budget = history.then(|| workers::history_budget(history_seconds)).flatten();
     let result = workers::run(workers, records, progress, workers::stall_timeout(), budget, command);
     progress.workers.store(0, Ordering::Relaxed);
     progress.total.store(total_before, Ordering::Relaxed);
@@ -3222,7 +3222,8 @@ fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress:
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     crate::xlog_info!("Shader preparation: the {} graphics pipelines earlier runs used, in {workers} worker processes", buildable.len());
     progress.graphics.store(true, Ordering::Relaxed);
-    let result = in_workers(workers, buildable.len(), progress, history, |i| {
+    // Graphics includes exact two-pass mesh recipes. Finish more on disk before their first draw.
+    let result = in_workers(workers, buildable.len(), progress, history, 90, |i| {
         let mut c = worker_command(&me);
         c.arg("shaders").arg(&jobs[i].0).args(["--graphics-records", "--windows"]).arg((windows & !recomp::HEAP_WINDOWS).to_string());
         c.env("XCL_DEVICE_TYPE", if progress.series_s() { "lockhart" } else { "anaconda" });
