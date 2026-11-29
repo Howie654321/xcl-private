@@ -16,7 +16,8 @@ const MIN_BUILD_TIME: Duration = Duration::from_millis(200);
 const ADMISSION_LIMIT_BYTES: usize = 96 << 20;
 const MAX_BYTES: usize = 128 << 20;
 const MAX_ADDITIONS: usize = 256;
-const MAX_SNAPSHOTS: usize = 2;
+// Startup can consume two snapshots before the title reaches its costly world pipelines.
+const MAX_SNAPSHOTS: usize = 8;
 const QUIET: Duration = Duration::from_secs(6);
 
 struct Cache {
