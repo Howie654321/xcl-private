@@ -780,7 +780,7 @@ mod tests {
     #[test]
     fn pixel_variant_family_keeps_vertex_shader_and_fixed_state() {
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC::default();
-        let family = |key, vertex, pixel, desc| unsafe {
+        let family = |key, vertex, pixel, desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC| unsafe {
             pixel_variant(&encode(key, [vertex, pixel, 0, 0, 0], desc)).unwrap().0
         };
         let first = family(1, 10, 11, &desc);
