@@ -5413,7 +5413,7 @@ fn medium_pso_defaults(total_phys: Option<u64>) -> (usize, usize) {
 /// vendors retain their current parallelism, while a multi-minute huge compile cannot block it.
 fn medium_compute_compile(kind: &str, bytes: usize, huge_bytes: usize, vendor: u32) -> bool {
     vendor == 0x1002
-        && (kind == "compute" || kind == "compute retry")
+        && matches!(kind, "compute" | "compute retry" | "compute pass" | "compute pass retry")
         && bytes >= AMD_MEDIUM_COMPUTE
         && bytes < huge_bytes.min(MEDIUM_COMPUTE_END)
 }
@@ -5839,6 +5839,8 @@ mod big_compile_tests {
         assert!(!medium_compute_compile("compute", AMD_MEDIUM_COMPUTE - 1, 256 << 10, amd));
         assert!(medium_compute_compile("compute", AMD_MEDIUM_COMPUTE, 256 << 10, amd));
         assert!(medium_compute_compile("compute retry", 217 << 10, 256 << 10, amd));
+        assert!(medium_compute_compile("compute pass", 217 << 10, 256 << 10, amd));
+        assert!(medium_compute_compile("compute pass retry", 217 << 10, 256 << 10, amd));
         assert!(!medium_compute_compile("compute", MEDIUM_COMPUTE_END, 256 << 10, amd));
         assert!(!medium_compute_compile("graphics", 180 << 10, 256 << 10, amd));
         assert!(!medium_compute_compile("compute", 180 << 10, 256 << 10, nvidia));
@@ -9282,30 +9284,8 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
     }
     let rejected_generation = gcached.clone();
 
-    let bytes = mesh_bytes + tp.cs.len();
-    let huge_bytes = huge_pso_bytes();
-    let medium = bytes < huge_bytes
-        && medium_compute_compile("compute", tp.cs.len(), huge_bytes, ADAPTER_VENDOR.load(Ordering::Acquire));
-    let gate = (bytes >= huge_bytes || medium) && std::thread::current().name().is_some_and(|n| n.starts_with("xcl-pso"));
-    let mut slot = None;
-    let mut take_cold_slot = || {
-        if gate && slot.is_none() {
-            let waited = std::time::Instant::now();
-            let gate_stall = crate::stall::span(crate::stall::StallKind::DriverCompileGate);
-            slot = Some(if medium {
-                big_compile_turn(
-                    &MEDIUM_COMPILES,
-                    || big_compile_commit_free(big_compile_headroom(bytes)),
-                    super::pso_async::build_is_wanted,
-                    super::pso_async::build_is_ahead,
-                )
-            } else {
-                huge_compile_turn(bytes)
-            });
-            drop(gate_stall);
-            crate::xlog_info!("D3D12.X: two-pass {kind} PSO ({bytes} B DXIL) gated, waited {} ms", waited.elapsed().as_millis());
-        }
-    };
+    // A tiny cold mesh pass must not take a huge slot on behalf of its cached compute pass.
+    // Each native creation enters the gate only for its own uncached shader bytes.
     let fs: PsoFn = std::mem::transmute(orig_fn(this, slot_of(this, "CreatePipelineState")));
     let create_mesh = |label, blob: Option<&[u8]>| {
         let mut cached_stream;
@@ -9320,21 +9300,24 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
         };
         let desc = [stream.0.len(), stream.0.as_ptr() as usize];
         let mut raw = std::ptr::null_mut();
-        let (hr, took) = driver_compile_identified(label, mesh_bytes, false, None, blob.is_some(), || {
+        let (hr, took) = driver_compile_identified(label, mesh_bytes, blob.is_none(), None, blob.is_some(), || {
             finish_pso(this, fs, desc.as_ptr().cast(), riid, &mut raw)
         });
         let pso = (!raw.is_null()).then(|| ID3D12PipelineState::from_raw(raw));
         (hr, pso, took)
     };
-    if gcached.is_none() && !mesh_from_library {
-        take_cold_slot();
-    }
     let (mut hr, mut mesh_pso, mut gin_driver) = match library_mesh {
         Some(pso) => (S_OK, Some(pso), std::time::Duration::ZERO),
         None => create_mesh(kind, gcached.as_deref().map(Vec::as_slice)),
     };
     let mut greused = mesh_from_library || gcached.is_some();
     if !mesh_from_library && (hr < 0 || mesh_pso.is_none()) && gcached.is_some() {
+        if hr < 0 {
+            hr = cached_creation_status(this, hr);
+            if !stale_cached_pso_refusal(hr) {
+                return hr;
+            }
+        }
         drop(mesh_pso.take());
         if let (Some(key), Some(expected)) = (gkey, rejected_generation.as_ref()) {
             forget_graphics_blob_if(key, expected);
@@ -9342,7 +9325,6 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
         if gfrom_disk {
             driver_cache::note(false, gloaded.take());
         }
-        take_cold_slot();
         (hr, mesh_pso, gin_driver) = create_mesh("mesh pass retry", None);
         greused = false;
     }
@@ -9408,14 +9390,12 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
     let rejected_cgeneration = ccached.clone();
     if let Some(b) = &ccached {
         cdesc.CachedPSO = D3D12_CACHED_PIPELINE_STATE { pCachedBlob: b.as_ptr() as *const c_void, CachedBlobSizeInBytes: b.len() };
-    } else if !compute_from_library {
-        take_cold_slot();
     }
     let iid = pc_iid(Kind::PipelineState);
     let mut compute: *mut c_void = library_compute.map_or(std::ptr::null_mut(), |pso| pso.into_raw());
     let (mut hc, mut cin_driver) = if compute_from_library {
         (S_OK, library_compute_time)
-    } else { driver_compile_identified("compute pass", tp.cs.len(), false, None, ccached.is_some(), || {
+    } else { driver_compile_identified("compute pass", tp.cs.len(), ccached.is_none(), None, ccached.is_some(), || {
         driver_pso(fc, this, &cdesc as *const _ as *const c_void, &iid, &mut compute)
     }) };
     let mut cpersist_took = cin_driver;
@@ -9430,10 +9410,9 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
         if cfrom_disk {
             driver_cache::note(false, cloaded.take());
         }
-        take_cold_slot();
         cdesc.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
         compute = std::ptr::null_mut();
-        let (retried, took) = driver_compile_identified("compute pass retry", tp.cs.len(), false, None, false, || {
+        let (retried, took) = driver_compile_identified("compute pass retry", tp.cs.len(), true, None, false, || {
             driver_pso(fc, this, &cdesc as *const _ as *const c_void, &iid, &mut compute)
         });
         hc = retried;
