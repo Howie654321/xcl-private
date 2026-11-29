@@ -62,9 +62,11 @@ const MAX_FILL: u64 = 256 << 20;
 const WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Watchdog timeout for GPU `queue.Wait` so a genuinely hung GPU cycle never triggers a 30 s
 /// hang, while giving heavy initial 3D frames (>1 s of dispatches) plenty of room to finish
-/// cleanly without prematurely breaking synchronization. Overridable via `XCL_GPU_WAIT_TIMEOUT_MS`
-/// for diagnostics.
+/// cleanly without prematurely breaking synchronization. `XCL_GPU_WAIT_TIMEOUT_MS` overrides
+/// both watchdog limits for diagnostics.
 const GPU_WAIT_WATCHDOG_TIMEOUT: Duration = Duration::from_millis(5000);
+/// A recorded producer can still be assembling its submission on another CPU thread.
+const GPU_WAIT_PRODUCER_SUBMIT_TIMEOUT: Duration = Duration::from_secs(30);
 fn wait_timeout() -> Duration {
     static T: OnceLock<Duration> = OnceLock::new();
     *T.get_or_init(|| {
@@ -77,16 +79,15 @@ fn wait_timeout() -> Duration {
     })
 }
 
-fn gpu_wait_watchdog_timeout() -> Duration {
-    static T: OnceLock<Duration> = OnceLock::new();
-    *T.get_or_init(|| {
+fn gpu_wait_watchdog_timeout(waiting_for_submit: bool) -> Duration {
+    static T: OnceLock<Option<Duration>> = OnceLock::new();
+    T.get_or_init(|| {
         std::env::var("XCL_GPU_WAIT_TIMEOUT_MS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|&ms| ms > 0)
             .map(Duration::from_millis)
-            .unwrap_or(GPU_WAIT_WATCHDOG_TIMEOUT)
-    })
+    }).unwrap_or(if waiting_for_submit { GPU_WAIT_PRODUCER_SUBMIT_TIMEOUT } else { GPU_WAIT_WATCHDOG_TIMEOUT })
 }
 
 fn once(counter: &AtomicU64, n: u64) -> bool {
@@ -2181,6 +2182,26 @@ struct SyncCell {
     submitted_signals: Vec<SubmittedSignal>,
 }
 
+impl SyncCell {
+    fn watchdog_timeout_for(&self, value: u64) -> Duration {
+        gpu_wait_watchdog_timeout(self.recorded_max >= value && self.submitted_max < value)
+    }
+
+    fn note_submitted_signal(&mut self, val: u64, queue: usize, seq: u64) {
+        let previously_submitted = self.submitted_max;
+        self.submitted_max = val;
+        self.submitted_queue = Some(queue);
+        self.recorded_max = self.recorded_max.max(val);
+        let now = Instant::now();
+        for wait in &mut self.armed_waits {
+            if previously_submitted < wait.val && wait.val <= val {
+                wait.armed_at = now;
+            }
+        }
+        self.submitted_signals.push(SubmittedSignal { val, queue, seq });
+    }
+}
+
 // SAFETY: `ID3D12Fence` is a free-threaded COM object in D3D12.
 unsafe impl Send for SyncCell {}
 
@@ -2856,11 +2877,11 @@ pub(super) unsafe fn break_cycles_before_title_signal(sig_q: usize, title_fence:
 }
 
 /// Whether an armed GPU wait has outlasted the watchdog; its clock stands while a submit or bind is held for a pipeline build.
-fn wait_expired(aw: &mut ArmedGpuWait, held: bool) -> bool {
+fn wait_expired(aw: &mut ArmedGpuWait, held: bool, timeout: Duration) -> bool {
     if held {
         aw.armed_at = Instant::now();
     }
-    aw.armed_at.elapsed() >= gpu_wait_watchdog_timeout()
+    aw.armed_at.elapsed() >= timeout
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2868,14 +2889,17 @@ struct ExpiredGpuWait {
     val: u64,
     waiting_queue: usize,
     waiting_queue_ty: i32,
+    timeout: Duration,
 }
 
 /// Remove elapsed waits for diagnostics without advancing any fence state. An elapsed wall-clock
 /// timeout does not prove that the producer's work completed and must never synthesize completion.
 fn take_expired_gpu_wait(cell: &mut SyncCell, held: bool) -> Option<ExpiredGpuWait> {
     let mut expired = None;
+    let (recorded, submitted) = (cell.recorded_max, cell.submitted_max);
     cell.armed_waits.retain_mut(|aw| {
-        if !wait_expired(aw, held) {
+        let timeout = gpu_wait_watchdog_timeout(recorded >= aw.val && submitted < aw.val);
+        if !wait_expired(aw, held, timeout) {
             return true;
         }
         if expired.is_none_or(|old: ExpiredGpuWait| aw.val >= old.val) {
@@ -2883,6 +2907,7 @@ fn take_expired_gpu_wait(cell: &mut SyncCell, held: bool) -> Option<ExpiredGpuWa
                 val: aw.val,
                 waiting_queue: aw.waiting_queue,
                 waiting_queue_ty: aw.waiting_queue_ty,
+                timeout,
             });
         }
         false
@@ -2934,10 +2959,9 @@ fn wake_sync_watchdog() {
                 // the graph as it is while the waits stand (what is released below changes it at once)
                 static BEFORE: AtomicU64 = AtomicU64::new(0);
                 if let Some(graph) = g.as_ref() {
-                    let timeout = gpu_wait_watchdog_timeout();
                     let late = graph.cells.values().any(|c| {
                         let done = c.fence.as_ref().map_or(0, |f| unsafe { super::real::fence_completed(f) });
-                        c.armed_waits.iter().any(|w| w.val > done && w.armed_at.elapsed() >= timeout)
+                        c.armed_waits.iter().any(|w| w.val > done && w.armed_at.elapsed() >= c.watchdog_timeout_for(w.val))
                     });
                     if late && BEFORE.fetch_add(1, Ordering::Relaxed) < 3 {
                         crate::xlog_warn!("D3D12.X: wait edges before the release: {}", edges_of(graph));
@@ -2945,7 +2969,7 @@ fn wake_sync_watchdog() {
                         dump_sync_trace("before the watchdog's release", &DUMPS, 2);
                     }
                 }
-                let mut out: Vec<(u64, u64, usize, i32, Option<usize>, Option<i32>, u64, u64, u64)> = Vec::new();
+                let mut out = Vec::new();
                 let mut rew: Vec<(ID3D12Fence, u64)> = Vec::new();
                 let continues = wait_timeout_continues();
                 if let Some(graph) = g.as_mut() {
@@ -2985,6 +3009,7 @@ fn wake_sync_watchdog() {
                                 expired.val,
                                 expired.waiting_queue,
                                 expired.waiting_queue_ty,
+                                expired.timeout,
                                 cell.submitted_queue.or(cell.recorded_last_queue),
                                 cell.recorded_list_type.map(|t| t.0),
                                 cell.recorded_max,
@@ -3005,12 +3030,12 @@ fn wake_sync_watchdog() {
             if had_expired {
                 super::indirect_guard::report_now();
             }
-            for &(va, val, waiter_q, waiter_ty, prod_q, prod_ty, rec, sub, done) in &expired {
+            for &(va, val, waiter_q, waiter_ty, timeout, prod_q, prod_ty, rec, sub, done) in &expired {
                 let wq = queue_id(waiter_q);
                 let pq = prod_q.map(queue_id);
                 crate::xlog_error!(
                     "D3D12.X: GPU queue.Wait at {va:#x} >= {val:#x} did not complete within {} ms (waiter=q{wq}/ty{waiter_ty}, prod=q{pq:?}/ty{prod_ty:?}, recorded={rec:#x}, submitted={sub:#x}, completed={done:#x})",
-                    gpu_wait_watchdog_timeout().as_millis()
+                    timeout.as_millis()
                 );
             }
             if had_expired {
@@ -3223,15 +3248,13 @@ unsafe fn signal_write64_pairs(queue: *mut c_void, pairs: &[(u64, u64)]) {
                     } else {
                         let sig_seq = graph.next_seq(sig_q);
                         let cell = graph.cells.get_mut(&va).unwrap();
-                        cell.submitted_max = val;
-                        cell.submitted_queue = Some(sig_q);
-                        if val > cell.recorded_max {
-                            cell.recorded_max = val;
-                        }
                         if completed < val && cell.cpu_signaled_max < val {
-                            cell.submitted_signals.push(SubmittedSignal { val, queue: sig_q, seq: sig_seq });
+                            cell.note_submitted_signal(val, sig_q, sig_seq);
                             SignalAction::GpuSignal
                         } else {
+                            cell.submitted_max = val;
+                            cell.submitted_queue = Some(sig_q);
+                            cell.recorded_max = cell.recorded_max.max(val);
                             SignalAction::Skip
                         }
                     }
@@ -10919,17 +10942,34 @@ mod tests {
 
     #[test]
     fn a_gpu_wait_does_not_expire_while_the_title_is_held_for_a_build() {
-        let old = Instant::now() - gpu_wait_watchdog_timeout() * 2;
+        let timeout = gpu_wait_watchdog_timeout(false);
+        let old = Instant::now() - timeout * 2;
         let mut aw = ArmedGpuWait { val: 1, waiting_queue: 0, waiting_queue_ty: 0, wait_seq: 1, armed_at: old, after_write64: false };
-        assert!(!wait_expired(&mut aw, true));
-        assert!(!wait_expired(&mut aw, false), "its clock starts again when the hold ends");
+        assert!(!wait_expired(&mut aw, true, timeout));
+        assert!(!wait_expired(&mut aw, false, timeout), "its clock starts again when the hold ends");
         aw.armed_at = old;
-        assert!(wait_expired(&mut aw, false));
+        assert!(wait_expired(&mut aw, false, timeout));
+    }
+
+    #[test]
+    fn gpu_waits_start_the_gpu_clock_when_their_signal_is_submitted() {
+        let old = Instant::now() - gpu_wait_watchdog_timeout(false) * 2;
+        let wait = ArmedGpuWait { val: 9, waiting_queue: 1, waiting_queue_ty: 0, wait_seq: 2, armed_at: old, after_write64: false };
+        let mut cell = SyncCell { recorded_max: 10, armed_waits: vec![wait, ArmedGpuWait { val: 10, ..wait }], ..Default::default() };
+        assert_eq!(cell.watchdog_timeout_for(9), gpu_wait_watchdog_timeout(true));
+        cell.note_submitted_signal(9, 2, 1);
+        assert_eq!(cell.watchdog_timeout_for(9), gpu_wait_watchdog_timeout(false));
+        assert!(cell.armed_waits[0].armed_at > old);
+        assert_eq!(cell.armed_waits[1].armed_at, old);
+        let first_submission = cell.armed_waits[0].armed_at;
+        cell.note_submitted_signal(10, 2, 2);
+        assert_eq!(cell.armed_waits[0].armed_at, first_submission);
+        assert!(cell.armed_waits[1].armed_at > old);
     }
 
     #[test]
     fn an_elapsed_gpu_wait_does_not_synthesize_fence_completion() {
-        let old = Instant::now() - gpu_wait_watchdog_timeout() * 2;
+        let old = Instant::now() - gpu_wait_watchdog_timeout(false) * 2;
         let mut cell = SyncCell {
             cpu_signaled_max: 3,
             submitted_max: 9,
@@ -10950,6 +10990,7 @@ mod tests {
             val: 9,
             waiting_queue: 0x7000,
             waiting_queue_ty: D3D12_COMMAND_LIST_TYPE_COMPUTE.0,
+            timeout: gpu_wait_watchdog_timeout(false),
         });
         assert!(cell.armed_waits.is_empty());
         assert_eq!(cell.cpu_signaled_max, 3, "watchdog expiry is not a CPU signal");
