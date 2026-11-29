@@ -48,13 +48,19 @@ pub(crate) fn driver_files(dir: &Path) -> Option<Inventory> {
     }
     Some(files)
 }
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct File { name: String, stamp: Stamp }
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct File { name: String, stamp: Stamp }
 type Recipes = HashMap<u64, Vec<File>>;
 
-thread_local! { static CAPTURE: RefCell<Option<Vec<File>>> = const { RefCell::new(None) }; }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pass { OrdinaryGraphics, TwoPassGraphics, TwoPassCompute }
 
-pub(super) fn capture(f: impl FnOnce() -> bool) -> (bool, Vec<File>) {
+#[derive(PartialEq, Eq)]
+pub(super) struct CapturedFile { pass: Pass, file: File }
+
+thread_local! { static CAPTURE: RefCell<Option<Vec<CapturedFile>>> = const { RefCell::new(None) }; }
+
+pub(super) fn capture(f: impl FnOnce() -> bool) -> (bool, Vec<CapturedFile>) {
     CAPTURE.with(|slot| { *slot.borrow_mut() = Some(Vec::new()); });
     let success = f();
     let files = CAPTURE.with(|slot| slot.take().unwrap_or_default());
@@ -62,7 +68,7 @@ pub(super) fn capture(f: impl FnOnce() -> bool) -> (bool, Vec<File>) {
 }
 
 /// Record only bytes accepted by the native driver that still occupy this cache file.
-pub(crate) fn accepted(path: Option<&Path>, bytes: &[u8]) {
+pub(crate) fn accepted(pass: Pass, path: Option<&Path>, bytes: &[u8]) {
     CAPTURE.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(files) = slot.as_mut() else { return };
@@ -71,53 +77,71 @@ pub(crate) fn accepted(path: Option<&Path>, bytes: &[u8]) {
             let before = stamp(&path.metadata().ok()?)?;
             if before[0] != bytes.len() as u64 || std::fs::read(path).ok()?.as_slice() != bytes { return None; }
             if stamp(&path.metadata().ok()?)? != before { return None; }
-            Some(File { name: path.file_name()?.to_str()?.to_owned(), stamp: before })
+            Some(CapturedFile { pass, file: File { name: path.file_name()?.to_str()?.to_owned(), stamp: before } })
         };
-        if let Some(file) = verified() { files.push(file); }
+        if let Some(file) = verified().filter(|file| !files.contains(file)) { files.push(file); }
     });
 }
 
 pub(super) struct Index {
     path: PathBuf,
     entries: Recipes,
-    new: Mutex<Recipes>,
+    pending: Mutex<Pending>,
 }
+
+#[derive(Default)]
+struct Pending {
+    recipes: Recipes,
+    additions: usize,
+}
+
+const CHECKPOINT_RECIPES: usize = 16;
 
 impl Index {
     pub(super) fn open(dir: &Path, known: &Inventory, native: u64, windows: u32) -> Self {
         // Exact recipe hashes identify entries. The worker batch may change on each launch.
-        let path = dir.join(format!("warm-recipes-v3-{native:016x}-{windows:02x}.bin"));
+        // V3 could admit a legacy geometry recipe with just its graphics pass.
+        let path = dir.join(format!("warm-recipes-v4-{native:016x}-{windows:02x}.bin"));
         let mut entries: Recipes = read_receipt(&path).unwrap_or_default();
         entries.retain(|_, files| !files.is_empty() && files.iter().all(|f| known.get(&f.name) == Some(&f.stamp)));
-        Self { path, entries, new: Default::default() }
+        Self { path, entries, pending: Default::default() }
     }
     pub(super) fn can_defer(&self, hash: u64) -> bool { self.entries.contains_key(&hash) }
-    pub(super) fn add(&self, hash: u64, files: Vec<File>, mesh: bool) {
-        let complete = if mesh {
-            files.len() == 2 && files.iter().any(|f| f.name.starts_with("tp-ms-"))
-                && files.iter().any(|f| f.name.starts_with("tp-cs-"))
-        } else {
-            files.len() == 1 && files[0].name.starts_with("gfx-")
+    pub(super) fn add(&self, hash: u64, files: Vec<CapturedFile>, mesh: bool) {
+        let complete = match files.as_slice() {
+            [file] => !mesh && file.pass == Pass::OrdinaryGraphics,
+            [first, second] => first.file.name != second.file.name && matches!((first.pass, second.pass),
+                (Pass::TwoPassGraphics, Pass::TwoPassCompute) | (Pass::TwoPassCompute, Pass::TwoPassGraphics)),
+            _ => false,
         };
-        if complete { self.new.lock().unwrap().insert(hash, files); }
+        if !complete { return; }
+        let mut pending = self.pending.lock().unwrap();
+        pending.recipes.insert(hash, files.into_iter().map(|file| file.file).collect());
+        pending.additions += 1;
+        // Optional preparation workers can be stopped before their final flush.
+        if pending.additions % CHECKPOINT_RECIPES == 1 { checkpoint(&self.path, &mut pending.recipes); }
     }
     pub(super) fn save(self) {
-        let new = self.new.into_inner().unwrap();
-        if new.is_empty() { return; }
-        if let Err(error) = save_recipes(&self.path, new) {
-            crate::xlog_warn!("PSO preparation: could not save the verified recipe index: {error}");
-        }
+        checkpoint(&self.path, &mut self.pending.into_inner().unwrap().recipes);
     }
 }
 
-fn save_recipes(path: &Path, new: Recipes) -> std::io::Result<()> {
+fn checkpoint(path: &Path, new: &mut Recipes) {
+    if new.is_empty() { return; }
+    match save_recipes(path, new) {
+        Ok(()) => new.clear(),
+        Err(error) => crate::xlog_warn!("PSO preparation: could not save the verified recipe index: {error}"),
+    }
+}
+
+fn save_recipes(path: &Path, new: &Recipes) -> std::io::Result<()> {
     std::fs::create_dir_all(path.parent().unwrap())?;
     // Writers atomically replace the index, so hold a separate lock across the read and write.
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
         .open(path.with_extension("lock"))?;
     lock.lock()?;
     let mut entries: Recipes = read_receipt(path).unwrap_or_default();
-    entries.extend(new);
+    entries.extend(new.iter().map(|(&hash, files)| (hash, files.clone())));
     if !write_receipt(path, &entries) {
         return Err(std::io::Error::other("could not replace the recipe index"));
     }
@@ -135,27 +159,33 @@ pub(super) fn native_key(dev: &windows::Win32::Graphics::Direct3D12::ID3D12Devic
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hle::d3d12x::real::driver_cache;
 
     #[test]
     fn verified_mesh_needs_both_unchanged_driver_files() {
         let dir = std::env::temp_dir().join(format!("xcl-warm-mesh-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let graphics = dir.join("tp-ms-test.pso");
-        let compute = dir.join("tp-cs-test.pso");
+        let graphics = dir.join(driver_cache::graphics_name(0x1234, 0x1000));
+        let compute = dir.join(driver_cache::name_for_root_node(b"dxil", 0, false, &[], 0));
         std::fs::write(&graphics, b"graphics").unwrap();
         std::fs::write(&compute, b"compute").unwrap();
         let open = || Index::open(&dir, &driver_files(&dir).unwrap(), 1, 4);
         let capture_passes = |compute_bytes: &[u8]| capture(|| {
-            accepted(Some(&graphics), b"graphics");
-            accepted(Some(&compute), compute_bytes);
+            accepted(Pass::TwoPassGraphics, Some(&graphics), b"graphics");
+            accepted(Pass::TwoPassCompute, Some(&compute), compute_bytes);
             true
         }).1;
         let book = open();
         book.add(1, capture_passes(b"wrong"), true);
+        book.add(3, capture_passes(b"wrong"), false);
         book.add(2, capture_passes(b"compute"), true);
+        assert!(open().can_defer(2), "the first checkpoint survives an interrupted worker");
+        book.add(4, capture_passes(b"compute"), false);
         book.save();
         assert!(!open().can_defer(1));
+        assert!(!open().can_defer(3));
         assert!(open().can_defer(2));
+        assert!(open().can_defer(4));
         std::fs::remove_file(&compute).unwrap();
         assert!(!open().can_defer(2));
         std::fs::remove_dir_all(dir).unwrap();
@@ -171,7 +201,7 @@ mod tests {
         let first = Index::open(&dir, &known, 2, 4);
         let second = Index::open(&dir, &known, 2, 4);
         let verified = || capture(|| {
-            accepted(Some(&path), b"graphics");
+            accepted(Pass::OrdinaryGraphics, Some(&path), b"graphics");
             true
         }).1;
         first.add(10, verified(), false);

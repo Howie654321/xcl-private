@@ -33,6 +33,7 @@ use windows_sys::core::GUID;
 
 use super::layout::{self, Iface};
 use super::sharded::Sharded;
+use crate::shaders::warm_replay::{self, Pass as ReplayPass};
 use crate::stubs;
 use crate::util::{HRESULT, E_INVALIDARG, E_NOINTERFACE, E_OUTOFMEMORY, S_FALSE, S_OK};
 
@@ -8119,14 +8120,14 @@ unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, desc: *const
     let hr = build.hr;
     if build.reused {
         if let Some(blob) = cached.as_ref() {
-            crate::shaders::warm_replay::accepted(disk.as_deref(), blob);
+            warm_replay::accepted(ReplayPass::OrdinaryGraphics, disk.as_deref(), blob);
         }
     }
     if cacheable && build.cache_eligible {
         let kept = keep_driver_blob(&GRAPHICS_BLOBS, GRAPHICS_BLOBS_MAX, gkey, bytes, disk.as_deref(), build.built_in_driver,
             || read_pso_cached_blob(*ppv)).or_else(|| graphics_blob(gkey));
         if let (Some(p), Some(b)) = (disk.as_deref(), kept) {
-            crate::shaders::warm_replay::accepted(Some(p), &b);
+            warm_replay::accepted(ReplayPass::OrdinaryGraphics, Some(p), &b);
         }
     } else if build.reused && from_disk {
         GRAPHICS_BLOBS.admit(gkey, cached.as_ref().unwrap().clone(), GRAPHICS_BLOBS_MAX);
@@ -9386,7 +9387,7 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
     if let Some(key) = gkey {
         if greused {
             if let Some(blob) = gcached.as_ref() {
-                crate::shaders::warm_replay::accepted(gdisk.as_deref(), blob);
+                warm_replay::accepted(ReplayPass::TwoPassGraphics, gdisk.as_deref(), blob);
             }
             if let Some(blob) = gcached.as_ref().filter(|_| gfrom_disk) {
                 GRAPHICS_BLOBS.admit(key, blob.clone(), GRAPHICS_BLOBS_MAX);
@@ -9396,7 +9397,7 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
             let kept = keep_driver_blob(&GRAPHICS_BLOBS, GRAPHICS_BLOBS_MAX, key, mesh_bytes, gdisk.as_deref(), gin_driver,
                 || read_pso_cached_blob(mesh_pso.as_raw())).or_else(|| graphics_blob(key));
             if let (Some(path), Some(blob)) = (gdisk.as_deref(), kept) {
-                crate::shaders::warm_replay::accepted(Some(path), &blob);
+                warm_replay::accepted(ReplayPass::TwoPassGraphics, Some(path), &blob);
             }
         }
     }
@@ -9478,14 +9479,14 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
     }
     if creused {
         if let Some(blob) = ccached.as_ref() {
-            crate::shaders::warm_replay::accepted(cdisk.as_deref(), blob);
+            warm_replay::accepted(ReplayPass::TwoPassCompute, cdisk.as_deref(), blob);
         }
     }
     if hc >= 0 && !creused && !compute.is_null() {
         let kept = keep_driver_blob_at(&COMPUTE_BLOBS, COMPUTE_BLOBS_MAX, ckey, tp.cs.len(), cdisk.as_deref(), cpersist_took,
             driver_cache::compute_keep_threshold(), || read_pso_cached_blob(compute)).or_else(|| compute_blob(ckey));
         if let (Some(p), Some(b)) = (cdisk.as_deref(), kept) {
-            crate::shaders::warm_replay::accepted(Some(p), &b);
+            warm_replay::accepted(ReplayPass::TwoPassCompute, Some(p), &b);
         }
     } else if creused && cfrom_disk {
         COMPUTE_BLOBS.admit(ckey, ccached.as_ref().unwrap().clone(), COMPUTE_BLOBS_MAX);
