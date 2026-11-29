@@ -2230,14 +2230,14 @@ impl Pipelines {
     fn prepare_compute(&self, blob: &[u8], windows: u32) -> Result<(), String> {
         let split = recomp::pso::wave32_only_for_device(&self.dev);
         let program = recomp::pso::console_to_dxil_in(blob, recomp::pso::Stage::Compute, 0, split, windows)?;
-        self.prepare_compiled_compute(&program, false)
+        self.prepare_compiled_compute(&program, false, false)
     }
 
-    fn prepare_compiled_compute(&self, program: &recomp::pso::Compiled, defer_chains: bool) -> Result<(), String> {
+    fn prepare_compiled_compute(&self, program: &recomp::pso::Compiled, defer_chains: bool, first_indirect_whole: bool) -> Result<(), String> {
         let make = |dxil: &[u8], root| {
             self.make_required(dxil, &program.samplers, root, None, true)
         };
-        if prepare_compute_variants(program, defer_chains, make)? {
+        if prepare_compute_variants(program, defer_chains, first_indirect_whole, make)? {
             self.deferred_chains.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
@@ -2499,14 +2499,20 @@ impl Pipelines {
 
 /// The runtime tries a cached whole PSO first. If it has one, build the alternate chain only
 /// when needed at runtime. A staged pipeline corpus still prepares all its declared variants.
-fn prepare_compute_variants(program: &recomp::pso::Compiled, defer_chains: bool,
+fn prepare_compute_variants(program: &recomp::pso::Compiled, defer_chains: bool, first_indirect_whole: bool,
     mut make: impl FnMut(&[u8], PipelineRoot) -> Result<bool, String>,
 ) -> Result<bool, String> {
+    let chain = program.dispatch_chain.as_deref().filter(|c| c.pieces.len() >= 2);
+    if first_indirect_whole && chain.is_some() {
+        // ExecuteIndirect can require the whole program with the split pipeline's root,
+        // even when the normal whole pipeline is already in the driver cache.
+        make(&program.dxil, PipelineRoot::DirectChain)?;
+    }
     let reusable = make(&program.dxil, PipelineRoot::Whole)?;
-    let Some(chain) = program.dispatch_chain.as_deref().filter(|c| c.pieces.len() >= 2) else { return Ok(false) };
+    let Some(chain) = chain else { return Ok(false) };
     if defer_chains && reusable { return Ok(true); }
     for piece in &chain.pieces { make(piece, PipelineRoot::DirectChain)?; }
-    make(&program.dxil, PipelineRoot::DirectChain)?;
+    if !first_indirect_whole { make(&program.dxil, PipelineRoot::DirectChain)?; }
     Ok(false)
 }
 
@@ -2789,13 +2795,13 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
         let text = std::fs::read_to_string(progress.shared_history("used-pipelines", "txt")).unwrap_or_default();
         crate::hle::d3d12x::pso_async::parse_used_pipeline_order(&text)
     }).unwrap_or_default();
+    let indirect = history.then(crate::hle::d3d12x::real::earlier_indirect_split_records);
     let used = history.then(|| {
         let mut used: HashSet<_> = order.keys().copied().collect();
-        let indirect = crate::hle::d3d12x::real::earlier_indirect_split_records();
         let previous = used.len();
         // Indirect use also happens after the compute shell's first-use callback. Include
         // those source hashes so the regular preparation can create their whole PSOs.
-        used.extend(indirect);
+        used.extend(indirect.iter().flatten().copied());
         crate::xlog_info!("Shader preparation: {} additional compute records from prior indirect dispatches", used.len() - previous);
         used
     });
@@ -2815,13 +2821,17 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
         // about two pipelines at a time for one process, whatever the processors)
         let result = if (workers > 1 || history) && matches!(input, Input::Pack { .. }) {
             let ranked = Mutex::new(Vec::new());
-            precompile(input, usize::MAX, windows, None, only, false, used.as_ref(), None, None,
+            precompile(input, usize::MAX, windows, None, only, false, used.as_ref(), indirect.as_ref(), None,
                 std::time::Instant::now(), Some(progress), coverage.as_ref(), Some(ComputeRecords::Collect(&ranked, &order)))
                 .and_then(|()| {
                     if progress.cancel.load(Ordering::Relaxed) { return Err("Shader preparation cancelled".into()); }
                     let mut ranked = ranked.into_inner().unwrap();
                     ranked.sort_unstable();
-                    let indices: Vec<_> = ranked.into_iter().map(|(_, index)| index).collect();
+                    let preferred = ranked.partition_point(|(other, _, _)| !other);
+                    if preferred != 0 {
+                        crate::xlog_info!("Shader preparation: {preferred} recorded indirect compute fallbacks go first");
+                    }
+                    let indices: Vec<_> = ranked.into_iter().map(|(_, _, index)| index).collect();
                     pipelines_in_workers(&pack, windows, workers, &indices, progress, history)
                 })
         } else {
@@ -2863,7 +2873,7 @@ const COMPUTE_RECORDS: &str = "XCL_PRECOMPILE_COMPUTE_RECORDS";
 
 #[derive(Clone, Copy)]
 enum ComputeRecords<'a> {
-    Collect(&'a Mutex<Vec<(usize, usize)>>, &'a HashMap<u64, usize>),
+    Collect(&'a Mutex<Vec<(bool, usize, usize)>>, &'a HashMap<u64, usize>),
     Work(&'a [usize]),
 }
 
@@ -3527,6 +3537,7 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
     };
     let pipelines = pipelines.as_ref();
     let work = match compute_records { Some(ComputeRecords::Work(work)) => Some(work), _ => None };
+    let worker_indirect = work.map(|_| crate::hle::d3d12x::real::earlier_indirect_split_records());
     let n = work.map_or(input.len(), <[usize]>::len).min(limit);
     // `XCL_PRECOMPILE_SLICE=i/n` (experiment): this process takes only every n-th shader, from the
     // i-th, so n processes share the work and each has its own driver compiler
@@ -3611,7 +3622,7 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                     record_done();
                     continue;
                 };
-                // Journaled first uses lead, then other recorded uses, then size-only candidates.
+                // Within each priority group, recorded first-use order leads size-only candidates.
                 let mut rank = usize::MAX;
                 if let Some(selected) = selected {
                     let keys = selected_keys(&blob, selected);
@@ -3655,13 +3666,15 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                         }
                     }
                     if let Some(ComputeRecords::Collect(ranked, _)) = compute_records {
-                        ranked.lock().unwrap().push((rank, i));
+                        let ordinary = indirect.is_none_or(|known| !used_indirect_split(&blob, known));
+                        ranked.lock().unwrap().push((ordinary, rank, i));
                     }
                     match recomp::pso::console_to_dxil_in(&blob, recomp::pso::Stage::Compute, 0, split, windows) {
                         Ok(c) => {
                             if let Some(p) = pipelines {
                                 if mandatory {
-                                    if let Err(e) = p.prepare_compiled_compute(&c, true) {
+                                    let first_indirect_whole = worker_indirect.as_ref().is_some_and(|known| used_indirect_split(&blob, known));
+                                    if let Err(e) = p.prepare_compiled_compute(&c, true, first_indirect_whole) {
                                         failed.fetch_add(1, Ordering::Relaxed);
                                         let mut logs = errors.lock().unwrap();
                                         if logs.len() < 10 { logs.push(format!("{name}: {e}")); }
@@ -4436,16 +4449,22 @@ mod tests {
                 pieces: vec![vec![2], vec![3]],
             })),
         };
-        for (allow_defer, reusable) in [(true, true), (true, false), (false, true)] {
+        for (allow_defer, reusable, first_indirect_whole) in [
+            (true, true, false), (true, false, false), (false, true, false),
+            (true, true, true), (true, false, true),
+        ] {
             let mut made = Vec::new();
-            let deferred = prepare_compute_variants(&program, allow_defer, |dxil, root| {
+            let deferred = prepare_compute_variants(&program, allow_defer, first_indirect_whole, |dxil, root| {
                 made.push((dxil[0], root));
                 Ok(reusable)
             }).unwrap();
             assert_eq!(deferred, allow_defer && reusable);
-            let mut expected = vec![(1, PipelineRoot::Whole)];
+            let mut expected = Vec::new();
+            if first_indirect_whole { expected.push((1, PipelineRoot::DirectChain)); }
+            expected.push((1, PipelineRoot::Whole));
             if !deferred {
-                expected.extend([2, 3, 1].map(|byte| (byte, PipelineRoot::DirectChain)));
+                expected.extend([2, 3].map(|byte| (byte, PipelineRoot::DirectChain)));
+                if !first_indirect_whole { expected.push((1, PipelineRoot::DirectChain)); }
             }
             assert_eq!(made, expected);
         }

@@ -476,6 +476,9 @@ pub(in crate::hle::d3d12x) enum Whole {
 pub(in crate::hle::d3d12x) unsafe fn whole_ready(pso: usize) -> Result<Whole, String> {
     let chain = CHAINS.lock().unwrap().get(&pso).cloned();
     let Some(chain) = chain else { return Ok(Whole::Plain) };
+    // Signatures and argument buffers that cannot use the split indirect path still need
+    // the whole pipeline with this chain's root signature on the next launch.
+    note_indirect_use(&chain);
     if chain.whole.ready().is_some() {
         return chain.whole(false).map(Whole::Ready);
     }
