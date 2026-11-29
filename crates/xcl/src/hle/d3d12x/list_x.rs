@@ -2254,13 +2254,13 @@ static SYNC_GRAPH: Mutex<Option<SyncGraph>> = Mutex::new(None);
 static ARMED_GPU_WAITS: AtomicUsize = AtomicUsize::new(0);
 static SYNC_STATE_TRACING: AtomicBool = AtomicBool::new(false);
 
-/// Enable recording-level causal detail only when at least one scheduled sync dump will use it.
+/// Enable recording-level causal detail for sync dumps and watchdog diagnostics.
 pub fn enable_sync_state_tracing() {
     SYNC_STATE_TRACING.store(true, Ordering::Release);
 }
 
 #[inline]
-fn sync_state_tracing() -> bool {
+pub(super) fn sync_state_tracing() -> bool {
     SYNC_STATE_TRACING.load(Ordering::Acquire)
 }
 
@@ -2269,6 +2269,7 @@ fn sync_state_tracing() -> bool {
 /// never submitted names its list).
 #[derive(Default, Clone, Copy)]
 struct ListTrace {
+    native_returned: Option<(Instant, usize, u32)>,
     executed: Option<Instant>,
     reset: Option<Instant>,
     released: Option<Instant>,
@@ -2276,6 +2277,7 @@ struct ListTrace {
 
 #[derive(Clone, Copy)]
 enum ListEvent {
+    NativeReturned(usize, u32),
     Executed,
     Reset,
     Released,
@@ -2291,7 +2293,7 @@ fn trace_list(list: usize, event: ListEvent) {
         let mut g = LISTS.lock().unwrap();
         let Some(state) = g.as_mut().and_then(|m| m.get_mut(&list)) else { return };
         match event {
-            ListEvent::Executed => state.write64_trace.clone(),
+            ListEvent::NativeReturned(..) | ListEvent::Executed => state.write64_trace.clone(),
             ListEvent::Reset | ListEvent::Released => state.write64_trace.take(),
         }
     };
@@ -2304,9 +2306,20 @@ fn mark_trace(trace: &Mutex<ListTrace>, event: ListEvent) {
     let mut trace = trace.lock().unwrap();
     let at = Some(Instant::now());
     match event {
+        ListEvent::NativeReturned(queue, thread) => trace.native_returned = at.map(|at| (at, queue, thread)),
         ListEvent::Executed => trace.executed = at,
         ListEvent::Reset => trace.reset = at,
         ListEvent::Released => trace.released = at,
+    }
+}
+
+/// Record the actual driver return before allocator receipts and Write64 signals are published.
+pub(super) fn note_native_execute_returned(queue: *mut c_void, lists: &[*mut c_void]) {
+    if sync_state_tracing() {
+        let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        for &list in lists {
+            trace_list(list as usize, ListEvent::NativeReturned(queue as usize, thread));
+        }
     }
 }
 
@@ -2315,7 +2328,10 @@ fn mark_trace(trace: &Mutex<ListTrace>, event: ListEvent) {
 fn recording_trace(list: usize, at: Instant, t: &Mutex<ListTrace>) -> String {
     let Ok(t) = t.try_lock().map(|t| *t) else { return format!("by {list:#x} {} ms ago", at.elapsed().as_millis()) };
     let after = |e: Option<Instant>| e.map_or("no".to_string(), |e| format!("+{} ms", e.saturating_duration_since(at).as_millis()));
-    format!("by {list:#x} {} ms ago (executed {}, reset {}, released {})", at.elapsed().as_millis(), after(t.executed), after(t.reset), after(t.released))
+    let native = t.native_returned.map_or_else(|| "no".into(), |(time, queue, thread)| {
+        format!("{} on queue {queue:#x} thread {thread}", after(Some(time)))
+    });
+    format!("by {list:#x} {} ms ago (native Execute returned {native}, executed {}, reset {}, released {})", at.elapsed().as_millis(), after(t.executed), after(t.reset), after(t.released))
 }
 static SYNC_WATCHDOG_WAKE: OnceLock<(Mutex<()>, Condvar)> = OnceLock::new();
 static QUEUE_IDS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -2414,7 +2430,10 @@ fn edges_of(graph: &SyncGraph) -> String {
             let met = cell.submitted_signals.iter().find(|s| s.val >= aw.val);
             let by = match met {
                 Some(s) => format!("q{}@{} (signal {:#x})", queue_id(s.queue), s.seq, s.val),
-                None => format!("none submitted (recorded up to {:#x}, submitted up to {:#x} by {:?})", cell.recorded_max, cell.submitted_max, cell.submitted_queue.map(queue_id)),
+                None => {
+                    let recording = cell.recorded_by.as_ref().map_or_else(String::new, |(list, at, trace)| format!(" {}", recording_trace(*list, *at, trace)));
+                    format!("none submitted (recorded up to {:#x}, submitted up to {:#x} by {:?}){recording}", cell.recorded_max, cell.submitted_max, cell.submitted_queue.map(queue_id))
+                }
             };
             rows.push(format!("q{}@{} waits {va:#x} >= {:#x} (done {done:#x}) <- {by}", queue_id(aw.waiting_queue), aw.wait_seq, aw.val));
         }
@@ -5320,7 +5339,10 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
                         chunk.has_native_generations(),
                         chunk.native_generations(),
                         || {},
-                        || exec(q_raw, lists.len() as u32, lists.as_ptr()),
+                        || {
+                            exec(q_raw, lists.len() as u32, lists.as_ptr());
+                            note_native_execute_returned(q_raw, lists);
+                        },
                     ) {
                         return (false, None);
                     }
@@ -5364,7 +5386,10 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
             !native_generations.is_empty(),
             native_generations.iter(),
             || {},
-            || exec(q_raw, 1, one.as_ptr()),
+            || {
+                exec(q_raw, 1, one.as_ptr());
+                note_native_execute_returned(q_raw, &one);
+            },
         );
         if submitted {
             if let Some(trace) = &current_trace {

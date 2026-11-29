@@ -244,14 +244,16 @@ pub fn host_main(boot_path: &Path) -> i32 {
     }
     // `XCL_THREAD_DUMP_AT=s1,s2…`: where every thread is at those seconds (a stalled title), and
     // which title fences and XCL queue waits are behind then
-    if let Ok(v) = std::env::var("XCL_THREAD_DUMP_AT") {
-        let at: Vec<f64> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
-        if !at.is_empty() {
-            crate::hle::d3d12x::list_x::enable_sync_state_tracing();
-        }
+    let scheduled_dumps: Vec<f64> = match std::env::var("XCL_THREAD_DUMP_AT") {
+        Ok(v) => v.split(',').filter_map(|s| s.trim().parse().ok()).collect(),
+        Err(_) if std::env::var_os("XCL_STALL_TRACE").is_some() && std::env::var_os("XCL_CONTROLLER_TEST_FILE").is_some() => vec![138.0, 175.0],
+        Err(_) => Vec::new(),
+    };
+    if !scheduled_dumps.is_empty() {
+        crate::hle::d3d12x::list_x::enable_sync_state_tracing();
         let _ = std::thread::Builder::new().name("xcl-thread-dump".into()).spawn(move || {
             let t0 = std::time::Instant::now();
-            for s in at {
+            for s in scheduled_dumps {
                 let left = s - t0.elapsed().as_secs_f64();
                 if left > 0.0 {
                     std::thread::sleep(std::time::Duration::from_secs_f64(left));

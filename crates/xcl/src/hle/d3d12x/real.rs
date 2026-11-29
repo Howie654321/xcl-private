@@ -11827,6 +11827,7 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
                         f(this, lists.len() as u32, lists.as_ptr());
                     }
                     let took = started.elapsed();
+                    super::list_x::note_native_execute_returned(this, lists);
                     super::submit_cost::driver(took);
                     if gpu_timing_on() {
                         note_submission_timing(took, lists.len(), this);
@@ -11860,8 +11861,18 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
 /// for CPU writes out when they were all closed before the last one began).
 pub(super) unsafe fn prepare_title_submission(queue: *mut c_void, lists: &[*mut c_void]) {
     use super::sparse::PreparationOutcome;
+    let trace = super::list_x::sync_state_tracing();
+    let start = trace.then(std::time::Instant::now);
     super::title_textures::poll_completed_uploads();
+    let refresh_start = trace.then(std::time::Instant::now);
     let outcome = super::title_textures::refresh_for(queue, lists);
+    if let (Some(start), Some(refresh_start)) = (start, refresh_start) {
+        let elapsed = start.elapsed();
+        if elapsed >= std::time::Duration::from_secs(1) {
+            crate::xlog_warn!("D3D12.X: queue {:#x} {}-list preparation took {} ms (upload poll {} ms, texture refresh {} ms)",
+                queue as usize, lists.len(), elapsed.as_millis(), (refresh_start - start).as_millis(), refresh_start.elapsed().as_millis());
+        }
+    }
     if outcome == PreparationOutcome::Ready {
         return;
     }
