@@ -6323,7 +6323,7 @@ pub(crate) mod driver_cache {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     /// builds shorter than this are not worth a file
-    const KEEP: std::time::Duration = std::time::Duration::from_millis(250);
+    const KEEP: std::time::Duration = std::time::Duration::from_millis(50);
     /// … of a compute pipeline: one not kept is compiled again in every run, at its first bind,
     /// often on one of the title's threads (a retail title's thread spent 228 ms on a 4 KB
     /// program that no file was kept for)
@@ -7001,13 +7001,13 @@ pub(crate) mod driver_cache {
             assert_eq!(std::fs::read(&target).unwrap(), b"not the cache entry");
         }
 
-        /// A compute build of 20 ms or more keeps its file (it was 250 ms, as for the others, and
-        /// `XCL_PSO_DISK_CACHE_MIN_MS` did not reach it); the switch chooses for both.
+        /// A compute build of 20 ms or more keeps its file; other pipelines use 50 ms. The
+        /// `XCL_PSO_DISK_CACHE_MIN_MS` switch chooses for both.
         #[test]
         fn a_compute_build_of_a_tenth_of_a_second_keeps_its_file() {
             let ms = std::time::Duration::from_millis;
             assert_eq!(keep_threshold_of(None, COMPUTE_KEEP), ms(20));
-            assert_eq!(keep_threshold_of(None, KEEP), ms(250), "the others' as before");
+            assert_eq!(keep_threshold_of(None, KEEP), ms(50));
             assert_eq!(keep_threshold_of(Some(" 100 "), COMPUTE_KEEP), ms(100));
             assert_eq!(keep_threshold_of(Some("0"), KEEP), ms(0));
             assert_eq!(keep_threshold_of(Some("soon"), COMPUTE_KEEP), ms(20));
