@@ -28,26 +28,24 @@ struct Active {
 
 static ACTIVE: std::sync::OnceLock<Active> = std::sync::OnceLock::new();
 
-pub(crate) fn activate(device: &ID3D12Device) {
-    let Some(ready) = super::warm_library::take_ready() else { return };
+pub(crate) fn activate(device: &ID3D12Device) -> std::result::Result<(), String> {
+    let Some(ready) = super::warm_library::take_ready() else { return Ok(()) };
+    let driver = crate::hle::d3d12x::real::preparation_driver_identity(device)
+        .ok_or("Pipeline library: runtime driver identity is unavailable")?;
+    if driver != ready.driver { return Err("Pipeline library: runtime adapter or driver differs from the prepared cache".into()) }
+    if !NativeLibrary::supported(device) { return Err("Pipeline library: runtime device does not support pipeline libraries".into()) }
     let open = |bytes| NativeLibrary::open_shared(device, bytes);
-    let graphics = match ready.graphics.map(open).transpose() {
-        Ok(library) => library,
-        Err(e) => {
-            crate::xlog_warn!("Pipeline library: runtime graphics activation failed ({e})");
-            return;
-        }
-    };
-    let compute = match ready.compute.map(open).transpose() {
-        Ok(library) => library,
-        Err(e) => {
-            crate::xlog_warn!("Pipeline library: runtime compute activation failed ({e})");
-            return;
-        }
-    };
+    let graphics = ready.graphics.map(open).transpose()
+        .map_err(|e| format!("Pipeline library: runtime graphics activation failed ({e})"))?;
+    let compute = ready.compute.map(open).transpose()
+        .map_err(|e| format!("Pipeline library: runtime compute activation failed ({e})"))?;
+    if let Some((path, bytes)) = ready.migration {
+        write_atomic(&path, &bytes).map_err(|e| format!("Pipeline library: writing migrated receipt: {e}"))?;
+    }
     if ACTIVE.set(Active { graphics, compute, names: std::array::from_fn(|_| std::sync::Mutex::new(())) }).is_ok() {
         crate::xlog_info!("Pipeline library: activated prepared PSOs for lazy runtime loading");
     }
+    Ok(())
 }
 
 fn with_name<T>(name: &str, f: impl FnOnce(&Active) -> Option<windows::core::Result<T>>) -> Option<T> {

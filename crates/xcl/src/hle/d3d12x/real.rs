@@ -1021,7 +1021,7 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
         }
         open_uma(&device, allow_driver_remap);
         super::device_x::probe_dynamic_depth_bias(&device);
-        crate::shaders::pipeline_library::activate(&device);
+        crate::shaders::pipeline_library::activate(&device)?;
         probe_logic_op(&device);
         let raw = device.into_raw(); // one reference kept for the process lifetime
         adopt(raw, Kind::Device);
@@ -9223,16 +9223,21 @@ fn driver_identity(device: *mut c_void) -> Option<u64> {
     *ids.entry(key).or_insert_with(|| unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory1().ok()?;
         let adapter: IDXGIAdapter = factory.EnumAdapterByLuid(luid).ok()?;
-        let desc = adapter.GetDesc().ok()?;
-        let version = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok()?;
-        let mut h = Fnv64::new();
-        h.u32(desc.VendorId);
-        h.u32(desc.DeviceId);
-        h.u32(desc.SubSysId);
-        h.u32(desc.Revision);
-        h.u64(version as u64);
-        Some(h.finish())
+        preparation_adapter_identity(&adapter)
     })
+}
+
+fn preparation_adapter_identity(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter) -> Option<u64> {
+    use windows::Win32::Graphics::Dxgi::*;
+    let desc = unsafe { adapter.GetDesc().ok()? };
+    let version = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok()? };
+    let mut h = Fnv64::new();
+    h.u32(desc.VendorId);
+    h.u32(desc.DeviceId);
+    h.u32(desc.SubSysId);
+    h.u32(desc.Revision);
+    h.u64(version as u64);
+    Some(h.finish())
 }
 
 /// Bitmask of render targets 0..8 whose D3D12 format has 32-bit per-channel components.
@@ -9271,6 +9276,21 @@ fn two_pass_ps(ps: Option<&[u8]>, split_wave64: bool, rt32_mask: u8) -> Result<(
 
 pub(crate) fn preparation_driver_identity(dev: &ID3D12Device) -> Option<u64> {
     driver_identity(dev.as_raw())
+}
+
+pub(crate) fn preparation_driver_identity_for_adapter(configured: &str) -> Option<u64> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Dxgi::*;
+    unsafe {
+        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let selector = crate::gpu::adapter::Selector::from_env_or(configured);
+        let adapter: IDXGIAdapter = if selector == crate::gpu::adapter::Selector::Warp {
+            factory.EnumWarpAdapter().ok()?
+        } else {
+            crate::gpu::adapter::candidates(&factory, &selector).into_iter().next()?.0.cast().ok()?
+        };
+        preparation_adapter_identity(&adapter)
+    }
 }
 
 /// Create the mesh pipeline (RS and shaders already in the stream) and its compute pass.
