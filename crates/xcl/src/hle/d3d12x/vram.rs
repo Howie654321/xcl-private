@@ -1158,7 +1158,9 @@ pub(super) fn level_pages() -> bool {
     *ON.get_or_init(|| {
         let on = match std::env::var("XCL_TEXTURE_LEVEL_PAGES") {
             Ok(value) => value.trim() == "1",
-            Err(_) => super::real::prefers_streamed_texture_levels(),
+            // (not in unit tests: whether an earlier test made a device on an 8 GiB NVIDIA
+            // adapter would decide it for the whole process; they set `LEVEL_PAGES_FOR_TEST`)
+            Err(_) => !cfg!(test) && super::real::prefers_streamed_texture_levels(),
         };
         if on {
             crate::xlog_info!("D3D12.X: streamed texture level pages enabled - sampled textures get pages when an upload first has texels for them");

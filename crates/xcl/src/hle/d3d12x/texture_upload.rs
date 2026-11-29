@@ -877,7 +877,13 @@ pub(super) unsafe fn submit(dev: &ID3D12Device, queue: &ID3D12CommandQueue, item
         // (nothing runs it: the job goes, its list may be in any state)
         return Err(e);
     }
-    job.targets.extend(pieces.chunk_by(|a, b| a.item == b.item).map(|group| items[group[0].item].res.clone()));
+    // The copy writes the targets after this returns. `late_release` already holds a title's last
+    // reference until the upload queues are past it; a reference here as well would put off that
+    // last Release, and with it `placements::released` reactivating older textures the target
+    // covered. Without `late_release` (`XCL_LATE_RELEASE=0`) the job keeps them alive itself.
+    if !super::late_release::enabled() {
+        job.targets.extend(pieces.chunk_by(|a, b| a.item == b.item).map(|group| items[group[0].item].res.clone()));
+    }
     super::sparse::pc_execute(queue, &job.list);
     Ok((failed, Some(job), bytes))
 }
