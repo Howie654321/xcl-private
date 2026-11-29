@@ -6,13 +6,37 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 
-const VERSION: u32 = 1;
-const RECEIPT: &str = "pipeline-libraries-v1.json";
+const VERSION: u32 = 2;
+const RECEIPT: &str = "pipeline-libraries-v2.json";
+const LEGACY_RECEIPT: &str = "pipeline-libraries-v1.json";
 const GRAPHICS: &str = "graphics.plib";
 const COMPUTE: &str = "compute.plib";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Semantic {
+struct Compatibility {
+    layout: u64,
+    translation: u64,
+    settings: u64,
+    windows: u32,
+    driver: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Receipt {
+    version: u32,
+    corpus: [u8; 32],
+    graphics: Option<Component>,
+    compute: Option<Component>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Component {
+    compatibility: Compatibility,
+    bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct LegacySemantic {
     version: u32,
     corpus: [u8; 32],
     layout: u64,
@@ -23,8 +47,8 @@ struct Semantic {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Receipt {
-    semantic: Semantic,
+struct LegacyReceipt {
+    semantic: LegacySemantic,
     graphics_bytes: Option<u64>,
     compute_bytes: Option<u64>,
 }
@@ -40,10 +64,8 @@ static READY: Mutex<Option<Ready>> = Mutex::new(None);
 #[allow(dead_code)] // Consumed by the stacked lazy runtime integration.
 pub(crate) fn take_ready() -> Option<Ready> { READY.lock().unwrap().take() }
 
-fn semantic(corpus: [u8; 32], windows: u32, driver: u64) -> Semantic {
-    Semantic {
-        version: VERSION,
-        corpus,
+fn compatibility(windows: u32, driver: u64) -> Compatibility {
+    Compatibility {
         layout: u64::from_str_radix(env!("XCL_PIPELINE_LAYOUT_ID"), 16).expect("pipeline layout id"),
         translation: crate::gpu::recomp::pso::translation_cache_identity(),
         settings: super::warm_settings_key(),
@@ -52,11 +74,10 @@ fn semantic(corpus: [u8; 32], windows: u32, driver: u64) -> Semantic {
     }
 }
 
-fn expected(corpus: &Corpus, device: &ID3D12Device) -> Option<Semantic> {
-    Some(semantic(
+fn expected(corpus: &Corpus, device: &ID3D12Device) -> Option<([u8; 32], Compatibility)> {
+    Some((
         corpus.identity()?,
-        corpus.windows(),
-        crate::hle::d3d12x::real::preparation_driver_identity(device)?,
+        compatibility(corpus.windows(), crate::hle::d3d12x::real::preparation_driver_identity(device)?),
     ))
 }
 
@@ -64,9 +85,31 @@ fn paths(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     (dir.join(GRAPHICS), dir.join(COMPUTE), dir.join(RECEIPT))
 }
 
-fn semantic_changes(saved: &Semantic, current: &Semantic) -> Vec<String> {
+fn read(dir: &Path) -> Option<(Receipt, bool)> {
+    let (_, _, path) = paths(dir);
+    if path.exists() {
+        return super::warm_replay::read_receipt::<Receipt>(&path)
+            .filter(|r| r.version == VERSION).map(|receipt| (receipt, false));
+    }
+    let old = super::warm_replay::read_receipt::<LegacyReceipt>(&dir.join(LEGACY_RECEIPT))?;
+    if old.semantic.version != 1 { return None }
+    let compatibility = Compatibility {
+        layout: old.semantic.layout,
+        translation: old.semantic.translation,
+        settings: old.semantic.settings,
+        windows: old.semantic.windows,
+        driver: old.semantic.driver,
+    };
+    Some((Receipt {
+        version: VERSION,
+        corpus: old.semantic.corpus,
+        graphics: old.graphics_bytes.map(|bytes| Component { compatibility: compatibility.clone(), bytes }),
+        compute: old.compute_bytes.map(|bytes| Component { compatibility, bytes }),
+    }, true))
+}
+
+fn semantic_changes(saved: &Compatibility, current: &Compatibility) -> Vec<String> {
     let mut changed = Vec::new();
-    if saved.corpus != current.corpus { changed.push("corpus".to_owned()); }
     if saved.layout != current.layout { changed.push(format!("layout {:016x}->{:016x}", saved.layout, current.layout)); }
     if saved.translation != current.translation { changed.push(format!("translation {:016x}->{:016x}", saved.translation, current.translation)); }
     if saved.settings != current.settings { changed.push(format!("settings {:016x}->{:016x}", saved.settings, current.settings)); }
@@ -77,10 +120,16 @@ fn semantic_changes(saved: &Semantic, current: &Semantic) -> Vec<String> {
 
 pub(crate) fn status(corpus: &Corpus, adapter: &str) -> Result<Vec<String>, String> {
     let pipelines = Pipelines::for_adapter(adapter)?;
-    let current = expected(corpus, &pipelines.dev).ok_or("corpus or driver has no semantic identity")?;
-    let (graphics, compute, receipt_path) = paths(corpus.directory());
-    let receipt = super::warm_replay::read_receipt::<Receipt>(&receipt_path).ok_or("receipt missing or corrupt")?;
-    let changes = semantic_changes(&receipt.semantic, &current);
+    let (current_corpus, current) = expected(corpus, &pipelines.dev).ok_or("corpus or driver has no semantic identity")?;
+    let (graphics, compute, _) = paths(corpus.directory());
+    let (receipt, legacy) = read(corpus.directory()).ok_or("receipt missing or corrupt")?;
+    let component = |name: &str, saved: &Option<Component>| match saved {
+        None => format!("{name}: absent"),
+        Some(saved) => {
+            let changes = semantic_changes(&saved.compatibility, &current);
+            format!("{name}: {}", if changes.is_empty() { "compatible".to_owned() } else { changes.join(", ") })
+        }
+    };
     let file = |path: &Path, expected: Option<u64>| match (std::fs::metadata(path), expected) {
         (Ok(meta), Some(n)) if meta.len() == n => format!("{} bytes, present", meta.len()),
         (Ok(meta), Some(n)) => format!("{} bytes, expected {n}", meta.len()),
@@ -88,10 +137,19 @@ pub(crate) fn status(corpus: &Corpus, adapter: &str) -> Result<Vec<String>, Stri
         (Err(_), Some(n)) => format!("missing, expected {n} bytes"),
         (Err(_), None) => "not required".to_owned(),
     };
+    let corpus_match = receipt.corpus == current_corpus;
+    let counts = corpus.counts();
+    let components_match = (counts.0 != 0) == receipt.graphics.is_some() && (counts.1 != 0) == receipt.compute.is_some();
+    let exact = corpus_match && components_match
+        && receipt.graphics.as_ref().is_none_or(|c| c.compatibility == current)
+        && receipt.compute.as_ref().is_none_or(|c| c.compatibility == current);
     Ok(vec![
-        format!("pipeline cache: {}", if changes.is_empty() { "compatible".to_owned() } else { format!("incompatible ({})", changes.join(", ")) }),
-        format!("graphics library: {}", file(&graphics, receipt.graphics_bytes)),
-        format!("compute library: {}", file(&compute, receipt.compute_bytes)),
+        format!("pipeline cache: {}{}", if exact { "compatible" } else { "incompatible" }, if legacy { " (v1 receipt)" } else { "" }),
+        format!("corpus: {}", if corpus_match { "compatible" } else { "changed" }),
+        component("graphics identity", &receipt.graphics),
+        component("compute identity", &receipt.compute),
+        format!("graphics library: {}", file(&graphics, receipt.graphics.as_ref().map(|c| c.bytes))),
+        format!("compute library: {}", file(&compute, receipt.compute.as_ref().map(|c| c.bytes))),
     ])
 }
 
@@ -108,8 +166,8 @@ fn validate(path: &Path, expected: u64, device: &ID3D12Device) -> Option<Arc<[u8
 fn validate_set(dir: &Path, receipt: &Receipt, device: &ID3D12Device) -> Option<Ready> {
     let (graphics, compute, _) = paths(dir);
     Some(Ready {
-        graphics: match receipt.graphics_bytes { Some(n) => Some(validate(&graphics, n, device)?), None => None },
-        compute: match receipt.compute_bytes { Some(n) => Some(validate(&compute, n, device)?), None => None },
+        graphics: match &receipt.graphics { Some(c) => Some(validate(&graphics, c.bytes, device)?), None => None },
+        compute: match &receipt.compute { Some(c) => Some(validate(&compute, c.bytes, device)?), None => None },
     })
 }
 
@@ -129,15 +187,30 @@ pub(crate) fn reuse(corpus: &Corpus, adapter: &str) -> bool {
 fn reuse_inner(corpus: &Corpus, adapter: &str) -> Result<Ready, String> {
     let pipelines = Pipelines::for_adapter(adapter)?;
     if !NativeLibrary::supported(&pipelines.dev) { return Err("driver does not support pipeline libraries".into()) }
-    let expected = expected(corpus, &pipelines.dev).ok_or("corpus or driver has no semantic identity")?;
+    let (expected_corpus, expected) = expected(corpus, &pipelines.dev).ok_or("corpus or driver has no semantic identity")?;
     let (_, _, path) = paths(corpus.directory());
-    let receipt = super::warm_replay::read_receipt::<Receipt>(&path).ok_or("receipt missing or corrupt")?;
-    if receipt.semantic != expected { return Err("receipt semantic identity changed".into()) }
-    validate_set(corpus.directory(), &receipt, &pipelines.dev).ok_or("serialized library missing, corrupt or incompatible".into())
+    let (receipt, legacy) = read(corpus.directory()).ok_or("receipt missing or corrupt")?;
+    if receipt.corpus != expected_corpus { return Err("receipt semantic identity changed (corpus)".into()) }
+    let counts = corpus.counts();
+    if (counts.0 != 0) != receipt.graphics.is_some() || (counts.1 != 0) != receipt.compute.is_some() {
+        return Err("receipt component set differs from the corpus".into());
+    }
+    for (name, component) in [("graphics", &receipt.graphics), ("compute", &receipt.compute)] {
+        if component.as_ref().is_some_and(|c| c.compatibility != expected) {
+            return Err(format!("{name} identity changed ({})", semantic_changes(&component.as_ref().unwrap().compatibility, &expected).join(", ")));
+        }
+    }
+    let ready = validate_set(corpus.directory(), &receipt, &pipelines.dev)
+        .ok_or("serialized library missing, corrupt or incompatible")?;
+    if legacy {
+        let encoded = super::warm_replay::receipt_bytes(&receipt).ok_or("encoding migrated pipeline library receipt")?;
+        super::pipeline_library::write_atomic(&path, &encoded).map_err(|e| format!("writing migrated pipeline library receipt: {e}"))?;
+    }
+    Ok(ready)
 }
 
 pub(crate) fn publish(corpus: &Corpus, device: &ID3D12Device) -> Result<(), String> {
-    let Some(semantic) = expected(corpus, device) else { return Ok(()) };
+    let Some((corpus_identity, compatibility)) = expected(corpus, device) else { return Ok(()) };
     if !NativeLibrary::supported(device) { return Ok(()) }
     let (graphics, compute, receipt_path) = paths(corpus.directory());
     let counts = corpus.counts();
@@ -159,9 +232,10 @@ pub(crate) fn publish(corpus: &Corpus, device: &ID3D12Device) -> Result<(), Stri
         super::pipeline_library::write_atomic(&compute, bytes).map_err(|e| e.to_string())?;
     }
     let receipt = Receipt {
-        semantic,
-        graphics_bytes: graphics_ready.as_ref().map(|b| b.len() as u64),
-        compute_bytes: compute_ready.as_ref().map(|b| b.len() as u64),
+        version: VERSION,
+        corpus: corpus_identity,
+        graphics: graphics_ready.as_ref().map(|b| Component { compatibility: compatibility.clone(), bytes: b.len() as u64 }),
+        compute: compute_ready.as_ref().map(|b| Component { compatibility, bytes: b.len() as u64 }),
     };
     let encoded = super::warm_replay::receipt_bytes(&receipt).ok_or("Encoding pipeline library receipt")?;
     super::pipeline_library::write_atomic(&receipt_path, &encoded).map_err(|e| e.to_string())?;
@@ -180,8 +254,7 @@ mod tests {
 
     #[test]
     fn semantic_inputs_each_invalidate_the_receipt() {
-        let base = semantic([1; 32], 4, 7);
-        let mut changed = base.clone(); changed.corpus[0] ^= 1; assert_ne!(base, changed);
+        let base = compatibility(4, 7);
         let mut changed = base.clone(); changed.layout ^= 1; assert_ne!(base, changed);
         let mut changed = base.clone(); changed.translation ^= 1; assert_ne!(base, changed);
         let mut changed = base.clone(); changed.settings ^= 1; assert_ne!(base, changed);
@@ -191,7 +264,7 @@ mod tests {
 
     #[test]
     fn status_names_each_changed_identity() {
-        let base = semantic([1; 32], 4, 7);
+        let base = compatibility(4, 7);
         let mut changed = base.clone();
         changed.layout ^= 1;
         changed.translation ^= 1;
@@ -203,6 +276,25 @@ mod tests {
     }
 
     #[test]
+    fn a_v1_receipt_becomes_independent_v2_components() {
+        let dir = std::env::temp_dir().join(format!("xcl-library-v1-receipt-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let old = LegacyReceipt {
+            semantic: LegacySemantic { version: 1, corpus: [3; 32], layout: 4, translation: 5, settings: 6, windows: 7, driver: 8 },
+            graphics_bytes: Some(9),
+            compute_bytes: Some(10),
+        };
+        std::fs::write(dir.join(LEGACY_RECEIPT), super::super::warm_replay::receipt_bytes(&old).unwrap()).unwrap();
+        let (new, legacy) = read(&dir).unwrap();
+        assert!(legacy);
+        assert_eq!(new.version, VERSION);
+        assert_eq!(new.corpus, [3; 32]);
+        assert_eq!(new.graphics.unwrap().bytes, 9);
+        assert_eq!(new.compute.unwrap().bytes, 10);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn corrupt_and_truncated_receipts_do_not_parse() {
         let dir = std::env::temp_dir().join(format!("xcl-library-receipt-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -211,6 +303,21 @@ mod tests {
         assert!(super::super::warm_replay::read_receipt::<Receipt>(&path).is_none());
         std::fs::write(&path, b"not json").unwrap();
         assert!(super::super::warm_replay::read_receipt::<Receipt>(&path).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_v2_receipt_does_not_fall_back_to_v1() {
+        let dir = std::env::temp_dir().join(format!("xcl-library-no-v1-fallback-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let old = LegacyReceipt {
+            semantic: LegacySemantic { version: 1, corpus: [3; 32], layout: 4, translation: 5, settings: 6, windows: 7, driver: 8 },
+            graphics_bytes: Some(9),
+            compute_bytes: Some(10),
+        };
+        std::fs::write(dir.join(LEGACY_RECEIPT), super::super::warm_replay::receipt_bytes(&old).unwrap()).unwrap();
+        std::fs::write(dir.join(RECEIPT), b"{").unwrap();
+        assert!(read(&dir).is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 
