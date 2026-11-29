@@ -362,6 +362,8 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   after the bounded in-memory blob cache fills. This is off by default on AMD;
   `XCL_PSO_DISK_CACHE=1` forces it on, and `XCL_PSO_DISK_CACHE=0` disables it elsewhere.
   Compute blobs with different ordered static-sampler root signatures use separate entries.
+  Pipelines used by an earlier run are dequeued for preload before never-used speculative
+  pipelines resume building ahead; demanded pipelines still overtake either kind.
 - Direct compute dispatches can split large programs into pipelines built in parallel.
   `XCL_DIRECT_SPLIT_INSTRUCTIONS` sets the target instructions per piece (default 12500,
   zero disables splitting). Loops stay in one piece. A strongly connected component over the
