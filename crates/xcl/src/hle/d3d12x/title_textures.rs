@@ -874,6 +874,8 @@ fn mapping_changed(e: &mut Entry, call: u64, parts: Vec<(usize, usize)>, active:
         return false;
     }
     e.gpu_written = false;
+    // A delayed download can still name the same guest address after its backing changes.
+    e.gpu_writers.clear();
     REREAD.fetch_add(1, Ordering::Relaxed);
     if !active {
         e.pending = true;
@@ -3853,7 +3855,7 @@ fn download_writes(res: usize, entry: &Entry, queue: WriterQueueId) -> Vec<Downl
     }).collect()
 }
 
-struct DownloadSnapshot { res: usize, generation: u64, target: usize, format: u32, tex: Arc<xg::Texture>, device: ID3D12Device, source: ID3D12Resource, writes: Vec<DownloadWrite>, plan: Option<TextureDownloadPlan> }
+struct DownloadSnapshot { res: usize, generation: u64, target: usize, format: u32, writes: Vec<DownloadWrite>, plan: TextureDownloadPlan }
 
 pub(super) struct PreparedDownloads { id: WriterQueueId, snapshots: Vec<DownloadSnapshot> }
 
@@ -3870,23 +3872,22 @@ pub(super) unsafe fn prepare_downloads(queue: *mut c_void) -> PreparedDownloads 
     let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) else { return PreparedDownloads { id, snapshots: Vec::new() } };
     let queue_type = q.GetDesc().Type;
     if !download_queue_type_supported(queue_type) { return PreparedDownloads { id, snapshots: Vec::new() } }
-    let candidates: Vec<DownloadSnapshot> = {
+    let candidates: Vec<_> = {
         let table = TEXTURES.lock().unwrap();
         table.by_res.iter().filter_map(|(&res, entry)| {
             let writes = download_writes(res, entry, id);
             if writes.is_empty() { return None }
             let source = ID3D12Resource::from_raw_borrowed(&(res as *mut c_void))?.clone();
             let device = ID3D12Device::from_raw_borrowed(&(entry.device as *mut c_void))?.clone();
-            Some(DownloadSnapshot { res, generation: entry.generation, target: entry.src, format: source.GetDesc().Format.0 as u32,
-                tex: Arc::clone(&entry.tex), device, source, writes, plan: None })
+            Some((res, entry.generation, entry.src, Arc::clone(&entry.tex), device, source, writes))
         }).collect()
     };
     let mut snapshots = Vec::new();
-    for mut snapshot in candidates {
-        let selected: Vec<_> = snapshot.writes.iter().map(|w| (w.subresource, w.state)).collect();
-        let Ok(plan) = prepare_texture_download(&snapshot.device, &snapshot.source, queue_type, Arc::clone(&snapshot.tex), snapshot.format, &selected) else { continue };
-        snapshot.plan = Some(plan);
-        snapshots.push(snapshot);
+    for (res, generation, target, tex, device, source, writes) in candidates {
+        let format = source.GetDesc().Format.0 as u32;
+        let selected: Vec<_> = writes.iter().map(|w| (w.subresource, w.state)).collect();
+        let Ok(plan) = prepare_texture_download(&device, &source, queue_type, tex, format, &selected) else { continue };
+        snapshots.push(DownloadSnapshot { res, generation, target, format, writes, plan });
     }
     PreparedDownloads { id, snapshots }
 }
@@ -3924,7 +3925,7 @@ pub(super) unsafe fn submit_prepared_downloads(queue: *mut c_void, prepared: Pre
     drop(table);
     let mut ready = Vec::new();
     for snapshot in prepared.snapshots {
-        let submitted = match snapshot.plan.unwrap().submit(q) {
+        let submitted = match snapshot.plan.submit(q) {
             Ok(submitted) => submitted,
             Err(error) => { rollback_reservations(&keys); return Err(SubmitDownloadsError::Failed(error)) }
         };
@@ -4944,10 +4945,24 @@ pub(super) mod tests {
             recheck_gpu_view_sources();
             assert!(state().0, "the GPU's write came after the mapping");
             assert_eq!(again(), (false, Again::Nothing));
+            let (generation, target, writes) = {
+                let table = TEXTURES.lock().unwrap();
+                let entry = &table.by_res[&res];
+                let writes = download_writes(res, entry, queue);
+                assert_eq!(writes.len(), 1);
+                assert!(download_current(entry, entry.generation, entry.src, &writes));
+                (entry.generation, entry.src, writes)
+            };
             // a mapping changed by a later call takes it back
             map_pages(gpu, &[[2, 0, 1]], home, 2);
             recheck_gpu_view_sources();
             assert!(!state().0, "an older GPU write gives way");
+            {
+                let table = TEXTURES.lock().unwrap();
+                let entry = &table.by_res[&res];
+                assert_eq!(entry.src, target, "the remap keeps the same guest address");
+                assert!(!download_current(entry, generation, target, &writes), "the old readback lost its backing");
+            }
             assert_eq!(again(), page_again(), "the page goes up again as it is, with no comparison");
             // a segment submitted before a call and again after it
             let w2 = capture_gpu_write(res, all).unwrap();
