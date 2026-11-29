@@ -2522,16 +2522,16 @@ unsafe fn defer_execute_indirect(this: *mut c_void, tp: &Arc<super::real::TwoPas
     if cap == 0 {
         return false;
     }
+    let Some(dev) = &fb_dev else { return false };
+    let Ok(scratch) = reserve_scratch_args(this, dev, u64::from(msig.byte_stride) * 2) else { return false };
     let Ok(records) = batch_region(this, region) else { return false };
     super::list_x::ensure_view_heap(this);
     let (Ok(compute), Ok(mesh)) = (prepare_two_pass_stage(this, pso, tp, records, true, 0), prepare_two_pass_stage(this, pso, tp, records, false, 0)) else { return false };
-    let Ok((rewrite, block, at)) = prepare_scaled_args(this, src, count, 1, msig.byte_stride, msig.mesh_offset, tp.mesh_groups_per_record, cap, fb_va, fb_slot) else { return false };
-    if let Some(d) = &fb_dev {
-        if fb_slot != 0 {
-            let dk = d.as_raw() as usize;
-            with(this, |s| s.fb_uses.push((dk, fb_slot, cap)));
-            track_two_pass_list(this as usize);
-        }
+    let Ok((rewrite, block, at)) = prepare_scaled_args(this, dev, scratch, src, count, 1, msig.byte_stride, msig.mesh_offset, tp.mesh_groups_per_record, cap, fb_va, fb_slot) else { return false };
+    if fb_slot != 0 {
+        let dk = dev.as_raw() as usize;
+        with(this, |s| s.fb_uses.push((dk, fb_slot, cap)));
+        track_two_pass_list(this as usize);
     }
     // (the block is in INDIRECT_ARGUMENT after the run, `scratch_in_args`)
     let before = scratch_state(with(this, |s| std::mem::replace(&mut s.scratch_in_args, true)));
@@ -3127,16 +3127,23 @@ unsafe fn scale_indirect_pipeline(dev: &ID3D12Device) -> Result<(ID3D12RootSigna
     Ok((rs, pso))
 }
 
-/// `bytes` of this recording's scratch blocks (COMMON between uses): the block and the offset.
-/// Past `SCRATCH_CAP` a recording gets no more.
-unsafe fn scratch_args(this: *mut c_void, dev: &ID3D12Device, bytes: u64) -> Result<(ID3D12Resource, u64), String> {
+struct ArgumentScratch {
+    resource: ID3D12Resource,
+    offset: u64,
+    end: u64,
+}
+
+/// Reserve the space before choosing a mesh record buffer. Advance the cursor only when
+/// the rewrite is ready, so a failed draw can leave its argument range available.
+unsafe fn reserve_scratch_args(this: *mut c_void, dev: &ID3D12Device, bytes: u64) -> Result<ArgumentScratch, String> {
+    if bytes > SCRATCH_CAP {
+        return Err(format!("its rewritten arguments are past {} MiB this recording", SCRATCH_CAP >> 20));
+    }
     let bytes = bytes.next_multiple_of(256);
     if let Some(r) = with(this, |s| {
-        let (b, cap) = s.scratch.as_ref()?;
-        (s.scratch_used + bytes <= *cap).then(|| {
-            s.scratch_used += bytes;
-            (b.clone(), s.scratch_used - bytes)
-        })
+        let (resource, cap) = s.scratch.as_ref()?;
+        let end = s.scratch_used + bytes;
+        (end <= *cap).then(|| ArgumentScratch { resource: resource.clone(), offset: s.scratch_used, end })
     }) {
         return Ok(r);
     }
@@ -3152,13 +3159,13 @@ unsafe fn scratch_args(this: *mut c_void, dev: &ID3D12Device, bytes: u64) -> Res
     with(this, |s| {
         mark_two_pass_tracking(this, &mut s.res_untracked);
         s.scratch_taken += block.bytes;
-        s.scratch_used = bytes;
+        s.scratch_used = 0;
         s.scratch = Some((block.res.clone(), block.bytes));
         s.scratch_in_args = false;
         s.res_retired.push(block);
     });
     track_two_pass_list(this as usize);
-    Ok((b, 0))
+    Ok(ArgumentScratch { resource: b, offset: 0, end: bytes })
 }
 
 /// The root UAVs of the pass that rewrites a two-pass ExecuteIndirect's arguments
@@ -3184,6 +3191,8 @@ fn scale_views(consts: u64, fb: Option<u64>, src: u64, dst: u64, count: Option<u
 unsafe fn make_scaled_args_buffer(
     this: *mut c_void,
     list: &ID3D12GraphicsCommandList,
+    dev: &ID3D12Device,
+    scratch: ArgumentScratch,
     src: usize,
     count: Option<usize>,
     max: u32,
@@ -3195,7 +3204,7 @@ unsafe fn make_scaled_args_buffer(
     fb_va: Option<u64>,
     fb_slot: u32,
 ) -> Result<(ID3D12Resource, u64), String> {
-    let (rewrite, dst, dst_off) = prepare_scaled_args(this, src, count, max, stride, mesh_offset, split, cap, fb_va, fb_slot)?;
+    let (rewrite, dst, dst_off) = prepare_scaled_args(this, dev, scratch, src, count, max, stride, mesh_offset, split, cap, fb_va, fb_slot)?;
     // the title's writes of the arguments before this (`fresh_indirect_arguments`)
     if batch {
         let before = scratch_state(with(this, |s| s.scratch_in_args));
@@ -3228,11 +3237,13 @@ struct Rewrite {
     groups: u32,
 }
 
-/// `make_scaled_args_buffer` up to what it records: the rewrite's constants in unified memory,
-/// its place in a scratch block, the block and the offset.
+/// `make_scaled_args_buffer` up to what it records: the rewrite's constants in unified memory
+/// and the scratch block and offset the caller reserved.
 #[allow(clippy::too_many_arguments)]
 unsafe fn prepare_scaled_args(
     this: *mut c_void,
+    dev: &ID3D12Device,
+    scratch: ArgumentScratch,
     src: usize,
     count: Option<usize>,
     max: u32,
@@ -3243,8 +3254,7 @@ unsafe fn prepare_scaled_args(
     fb_va: Option<u64>,
     fb_slot: u32,
 ) -> Result<(Rewrite, ID3D12Resource, u64), String> {
-    let dev = super::real::list_device(this).ok_or("no device")?;
-    let (rs, pso) = scale_indirect_pipeline(&dev)?;
+    let (rs, pso) = scale_indirect_pipeline(dev)?;
     let u = crate::gpu::uma::get().ok_or("no unified memory")?;
     let commands = (max as u64).saturating_mul(stride as u64);
     // only the GPU reads them: in a GPU view too, once its tiles are asked for
@@ -3259,11 +3269,12 @@ unsafe fn prepare_scaled_args(
         }
         None => None,
     };
-    let (dst, dst_off) = scratch_args(this, &dev, commands.saturating_mul(2))?;
+    let ArgumentScratch { resource: dst, offset: dst_off, end } = scratch;
     let consts: Vec<u8> = [max, stride, mesh_offset, split, cap, 0, 0, count_va.is_some() as u32, 0, fb_slot].iter().flat_map(|w| w.to_le_bytes()).collect();
     let p = with(this, |s| s.arena.take(u, consts.len(), 256, &mut s.uma)).ok_or("unified memory is full")?;
     std::ptr::copy_nonoverlapping(consts.as_ptr(), p, consts.len());
     let consts_va = super::real::uma_va_of(p as usize).ok_or("unified memory is not open on the GPU")?;
+    with(this, |s| s.scratch_used = end);
     let views = scale_views(consts_va, fb_va, src_va, dst.GetGPUVirtualAddress() + dst_off, count_va);
     // (the pair is the device's for good: `scale_indirect_pipeline` keeps it)
     Ok((Rewrite { rs: rs.as_raw() as usize, pso: pso.as_raw() as usize, views, groups: max.div_ceil(64) }, dst, dst_off))
@@ -3634,25 +3645,26 @@ unsafe fn execute_indirect_snapshot(
                     Some((va, slot, h)) => (Some(va), slot, h),
                     None => (None, 0, None),
                 };
-                let (res_buf, res_va, region, records) = records_for(this, indirect_record_need_hint(record_bytes, tp.mesh_groups_per_record, hint), record_bytes, batch)?;
-                let cap = record_groups(region, record_bytes, tp.mesh_groups_per_record);
-                if cap == 0 {
-                    return Err(format!("a record of {record_bytes} B does not fit the record buffer"));
-                }
                 let count = match (count_buf, count_at) {
                     (0, _) => None,
                     (_, Some(p)) => Some(p),
                     _ => return Err("its count is not in a console buffer in unified memory".into()),
                 };
+                let dev = fb_dev.as_ref().ok_or("no device for two-pass argument scratch")?;
+                // Reserve both hardware argument streams before the mesh records can fill the shared budget.
+                let scratch = reserve_scratch_args(this, dev, (commands as u64).saturating_mul(2))?;
+                let (res_buf, res_va, region, records) = records_for(this, indirect_record_need_hint(record_bytes, tp.mesh_groups_per_record, hint), record_bytes, batch)?;
+                let cap = record_groups(region, record_bytes, tp.mesh_groups_per_record);
+                if cap == 0 {
+                    return Err(format!("a record of {record_bytes} B does not fit the record buffer"));
+                }
                 // the groups past the record buffer, and the commands past the count, are dropped
                 // on the GPU (`SCALE_ARGS_HLSL`)
-                let (scaled, at) = make_scaled_args_buffer(this, list, src, count, max, msig.byte_stride, msig.mesh_offset, tp.mesh_groups_per_record, cap, batch, fb_va, fb_slot)?;
-                if let Some(d) = &fb_dev {
-                    if fb_slot != 0 {
-                        let dk = d.as_raw() as usize;
-                        with(this, |s| s.fb_uses.push((dk, fb_slot, cap)));
-                        track_two_pass_list(this as usize);
-                    }
+                let (scaled, at) = make_scaled_args_buffer(this, list, dev, scratch, src, count, max, msig.byte_stride, msig.mesh_offset, tp.mesh_groups_per_record, cap, batch, fb_va, fb_slot)?;
+                if fb_slot != 0 {
+                    let dk = dev.as_raw() as usize;
+                    with(this, |s| s.fb_uses.push((dk, fb_slot, cap)));
+                    track_two_pass_list(this as usize);
                 }
                 let plan = two_pass_plan(max, records, with(this, |s| s.record_open));
                 let passes = run_two_pass_plan(this, list, &plan, &res_buf, res_va, region, |k, compute, va| {
@@ -8607,6 +8619,12 @@ void main(uint t : SV_GroupIndex) {
         assert!(DEFERRING_LISTS.load(Ordering::Relaxed) <= before + 1);
     }
 
+    unsafe fn scratch_args(list: *mut c_void, dev: &ID3D12Device, bytes: u64) -> Result<(ID3D12Resource, u64), String> {
+        let ArgumentScratch { resource, offset, end } = reserve_scratch_args(list, dev, bytes)?;
+        with(list, |s| s.scratch_used = end);
+        Ok((resource, offset))
+    }
+
     #[test]
     fn gpu_two_pass_argument_scratch_is_shared_and_capped() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
@@ -8618,8 +8636,13 @@ void main(uint t : SV_GroupIndex) {
         let dev = dev.unwrap();
         let list = 0x7500_0001usize as *mut c_void;
         unsafe {
+            let failed = reserve_scratch_args(list, &dev, 256).unwrap();
+            assert_eq!(failed.offset, 0);
+            assert_eq!(with(list, |s| s.scratch_used), 0);
             // small rewrites share one block
             let (a, at_a) = scratch_args(list, &dev, 100).unwrap();
+            assert_eq!(a.as_raw(), failed.resource.as_raw());
+            drop(failed);
             // (a rewrite left it in INDIRECT_ARGUMENT, `two_pass_batch`)
             with(list, |s| s.scratch_in_args = true);
             let (b, at_b) = scratch_args(list, &dev, 300).unwrap();
