@@ -109,6 +109,7 @@ struct DynOp {
     n: u8,
     is_write: bool,
     is_src0: bool,
+    is_per_lane_mask: bool,
 }
 
 impl DynOp {
@@ -118,6 +119,7 @@ impl DynOp {
         n: 1,
         is_write: false,
         is_src0: false,
+        is_per_lane_mask: false,
     };
 }
 
@@ -199,9 +201,6 @@ impl UsePlanTable {
                                 {
                                     continue;
                                 }
-                                if !o.output && per_lane && f == "SRC2" {
-                                    continue;
-                                }
                                 let idx = plan.op_len as usize;
                                 if idx < MAX_DYN_OPS && n <= u8::MAX as u64 {
                                     plan.ops[idx] = DynOp {
@@ -210,6 +209,7 @@ impl UsePlanTable {
                                         n: n as u8,
                                         is_write: o.output && !keeps,
                                         is_src0: f == "SRC0",
+                                        is_per_lane_mask: !o.output && per_lane && f == "SRC2",
                                     };
                                     plan.op_len += 1;
                                 } else {
@@ -271,8 +271,9 @@ fn use_plans() -> &'static UsePlanTable {
 fn uses_fallback(d: &Decoded) -> (Regs, Regs) {
     let name = d.inst.name;
     if name.starts_with("S_MOVREL") {
-        let src = rdna2::field_value(d.enc, &d.words, "SSRC0").unwrap_or(0).min(124);
-        return (range(src, 124 - src) | M0 | EXEC, 0);
+        let raw = rdna2::field_value(d.enc, &d.words, "SSRC0").unwrap_or(0);
+        let src = raw.min(124);
+        return (range(src, 124 - src) | scalar_code(raw, 1) | M0 | EXEC, 0);
     }
     let (mut whole, mut written) = (0 as Regs, 0 as Regs);
     let per_lane = reads_mask_per_lane(name);
@@ -293,10 +294,10 @@ fn uses_fallback(d: &Decoded) -> (Regs, Regs) {
     }
     for o in d.ienc.operands {
         let n = (o.size as u64).div_ceil(32).max(1);
-        let regs = match (o.field, o.ty) {
-            (_, "OPR_VCC") => VCC,
-            (_, "OPR_EXEC" | "OPR_SDST_EXEC") => EXEC,
-            (_, "OPR_SDST_M0") => M0,
+        let (regs, code) = match (o.field, o.ty) {
+            (_, "OPR_VCC") => (VCC, None),
+            (_, "OPR_EXEC" | "OPR_SDST_EXEC") => (EXEC, None),
+            (_, "OPR_SDST_M0") => (M0, None),
             (None, _) | (Some("LITERAL"), _) => continue,
             (Some(f), ty) => {
                 if o.implicit || !["SREG", "SSRC", "SDST", "OPR_SRC", "SMEM_OFFSET"].iter().any(|k| ty.contains(k)) {
@@ -305,7 +306,8 @@ fn uses_fallback(d: &Decoded) -> (Regs, Regs) {
                 if f == "SRC0" && d.variant != Variant::Plain {
                     continue;
                 }
-                scalar_code(rdna2::field_value(d.enc, &d.words, f).unwrap_or(0) * rdna2::register_scale(f), n)
+                let code = rdna2::field_value(d.enc, &d.words, f).unwrap_or(0) * rdna2::register_scale(f);
+                (scalar_code(code, n), Some(code))
             }
         };
         if o.output {
@@ -314,7 +316,11 @@ fn uses_fallback(d: &Decoded) -> (Regs, Regs) {
             } else {
                 written |= regs;
             }
-        } else if !(per_lane && (o.ty == "OPR_VCC" || o.field == Some("SRC2"))) {
+        } else if per_lane && o.field == Some("SRC2") {
+            if matches!(code, Some(251 | 252)) {
+                whole |= regs;
+            }
+        } else if !(per_lane && o.ty == "OPR_VCC") {
             whole |= regs;
         }
     }
@@ -335,8 +341,9 @@ fn uses_with_table(d: &Decoded, table: &UsePlanTable) -> (Regs, Regs) {
         // `smovrel`: s[src + m0] is read, s[dst + m0] written (s_movrelsd_2: both) – any
         // register from the encoded one up to s123, VCC included; nothing for certain
         // overwritten
-        let src = extract_ranges(&d.words, plan.movrel_ssrc0).min(124);
-        return (range(src, 124 - src) | M0 | EXEC, 0);
+        let raw = extract_ranges(&d.words, plan.movrel_ssrc0);
+        let src = raw.min(124);
+        return (range(src, 124 - src) | scalar_code(raw, 1) | M0 | EXEC, 0);
     }
     let mut whole = plan.const_whole;
     let mut written = plan.const_written;
@@ -361,6 +368,12 @@ fn uses_with_table(d: &Decoded, table: &UsePlanTable) -> (Regs, Regs) {
             continue;
         }
         let code = extract_ranges(&d.words, op.ranges) * op.scale as u64;
+        if op.is_per_lane_mask {
+            if matches!(code, 251 | 252) {
+                whole |= scalar_code(code, op.n as u64);
+            }
+            continue;
+        }
         let regs = scalar_code(code, op.n as u64);
         if op.is_write {
             written |= regs;
@@ -398,7 +411,20 @@ struct Block {
     has_exit: bool,
 }
 
-fn whole_live_out_unsorted(insts: &[Decoded], end_reads_all: bool, table: &UsePlanTable) -> Vec<Regs> {
+/// Pixel VALU mask writes and scalar saveexec/wrexec write one dword in
+/// XCL's wave32 lowering. The instruction tables describe their wave64 pairs.
+/// Dropping a neighboring kill is conservative if two destinations touch.
+fn liveness_uses(d: &Decoded, table: &UsePlanTable, wave64: bool) -> (Regs, Regs) {
+    let (whole, written) = uses_with_table(d, table);
+    let name = d.inst.name;
+    if !wave64 && (name.starts_with("V_") || name.contains("SAVEEXEC") || name.contains("WREXEC")) {
+        (whole, written & !(written << 1))
+    } else {
+        (whole, written)
+    }
+}
+
+fn whole_live_out_unsorted(insts: &[Decoded], end_reads_all: bool, table: &UsePlanTable, wave64: bool) -> Vec<Regs> {
     let pcs: BTreeMap<u64, usize> = insts.iter().enumerate().map(|(i, d)| (d.pc, i)).collect();
     let at_end = if end_reads_all { ALL } else { EXEC };
     let succ: Vec<Option<Vec<usize>>> = insts
@@ -429,7 +455,7 @@ fn whole_live_out_unsorted(insts: &[Decoded], end_reads_all: bool, table: &UsePl
         .iter()
         .map(|d| loops.iter().filter(|&&(a, b)| a <= d.pc && d.pc < b).map(|&(_, b)| pcs.range(b..).next().map(|(_, &j)| j)).collect())
         .collect();
-    let gen_kill: Vec<(Regs, Regs)> = insts.iter().map(|d| uses_with_table(d, table)).collect();
+    let gen_kill: Vec<(Regs, Regs)> = insts.iter().map(|d| liveness_uses(d, table, wave64)).collect();
     let mut live_in = vec![0 as Regs; insts.len()];
     let mut live_out = vec![0 as Regs; insts.len()];
     loop {
@@ -515,13 +541,17 @@ fn nested_loop_ranges(mut raw: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 /// For each instruction (index in `insts`): the SGPRs whose whole value may be read after it.
 /// `end_reads_all`: the program's end reads every SGPR (kernel mode).
 pub fn whole_live_out(insts: &[Decoded], end_reads_all: bool) -> Vec<Regs> {
+    whole_live_out_for_width(insts, end_reads_all, true)
+}
+
+fn whole_live_out_for_width(insts: &[Decoded], end_reads_all: bool, wave64: bool) -> Vec<Regs> {
     let n = insts.len();
     if n == 0 {
         return Vec::new();
     }
     let table = use_plans();
     if !insts.windows(2).all(|w| w[0].pc < w[1].pc) {
-        return whole_live_out_unsorted(insts, end_reads_all, table);
+        return whole_live_out_unsorted(insts, end_reads_all, table, wave64);
     }
 
     let at_end = if end_reads_all { ALL } else { EXEC };
@@ -589,7 +619,7 @@ pub fn whole_live_out(insts: &[Decoded], end_reads_all: bool) -> Vec<Regs> {
     }
     let num_blocks = block_starts.len();
 
-    let gen_kill: Vec<(Regs, Regs)> = insts.iter().map(|d| uses_with_table(d, table)).collect();
+    let gen_kill: Vec<(Regs, Regs)> = insts.iter().map(|d| liveness_uses(d, table, wave64)).collect();
 
     // Summarize each basic block: because `(X & !k) | X == X` for bitmasks, the constant
     // per-block `left | EXEC` term collapses out of the intra-block composition into:
@@ -743,6 +773,22 @@ pub fn by_pc(insts: &[Decoded], end_reads_all: bool) -> BTreeMap<u64, Regs> {
     insts.iter().map(|d| d.pc).zip(whole_live_out(insts, end_reads_all)).collect()
 }
 
+/// Bit n blocks a local ballot for a mask written at SGPR n. Keep the original
+/// pair-wide admission rule. A Wave32 pixel mask also needs the full ballot
+/// when its actual single output word can still be observed as a whole.
+pub fn full_mask_destinations(insts: &[Decoded], end_reads_all: bool, wave64: bool) -> BTreeMap<u64, Regs> {
+    let mut blocked = whole_live_out(insts, end_reads_all);
+    for bits in &mut blocked {
+        *bits |= *bits >> 1;
+    }
+    if !wave64 {
+        for (veto, actual) in blocked.iter_mut().zip(whole_live_out_for_width(insts, end_reads_all, false)) {
+            *veto |= actual;
+        }
+    }
+    insts.iter().map(|d| d.pc).zip(blocked).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -844,6 +890,38 @@ mod tests {
     const CMP_S20: I = ("V_CMP_GT_U32", "ENC_VOP3", &[("VDST", 20), ("SRC0", V), ("SRC1", V + 1)]);
     const BCNT_S20: I = ("S_BCNT1_I32_B64", "ENC_SOP1", &[("SDST", 0), ("SSRC0", 20)]);
     const BCNT_VCC: I = ("S_BCNT1_I32_B64", "ENC_SOP1", &[("SDST", 0), ("SSRC0", 106)]);
+
+    #[test]
+    fn wave32_carry_into_s20_preserves_a_whole_read_of_s21() {
+        let carry = |dst| rdna2::encode("V_ADD_CO_U32", "VOP3_SDST_ENC",
+            &[("VDST", 3), ("SDST", dst), ("SRC0", 193), ("SRC1", V + 2)], None).unwrap();
+        let mut code = carry(21);
+        code.extend(carry(20));
+        code.extend(rdna2::encode("V_BCNT_U32_B32", "ENC_VOP3", &[("VDST", 4), ("SRC0", 21), ("SRC1", 128)], None).unwrap());
+        code.extend(rdna2::encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+        let p = program(&code);
+        assert_ne!(full_mask_destinations(&p, false, false)[&p[0].pc] & (1 << 21), 0);
+        assert_eq!(liveness_uses(&p[1], use_plans(), true).1, 3 << 20);
+        assert_eq!(liveness_uses(&p[1], use_plans(), false).1, 1 << 20);
+
+        // A neighbor live across a second write to s20 did not observe s20.
+        // An unconditional branch makes the read a distinct successor block.
+        let mut other = carry(20);
+        other.extend(carry(20));
+        other.extend(rdna2::encode("S_BRANCH", "ENC_SOPP", &[("SIMM16", 1)], None).unwrap());
+        other.extend(rdna2::encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+        other.extend(rdna2::encode("V_BCNT_U32_B32", "ENC_VOP3", &[("VDST", 4), ("SRC0", 21), ("SRC1", 128)], None).unwrap());
+        other.extend(rdna2::encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+        let q = program(&other);
+        assert_ne!(whole_live_out_for_width(&q, false, false)[0] & (1 << 21), 0);
+        let blocked = full_mask_destinations(&q, false, false);
+        assert_eq!(blocked[&q[0].pc] & (1 << 20), 0);
+        assert_ne!(blocked[&q[1].pc] & (1 << 20), 0, "retain the original conservative refusal");
+
+        // An actual scalar pair write still kills both words at either width.
+        let scalar = asm(&[("S_MOV_B64", "ENC_SOP1", &[("SDST", 20), ("SSRC0", 128)])]);
+        assert_eq!(liveness_uses(&scalar[0], use_plans(), false).1, 3 << 20);
+    }
 
     // review findings: writes that are not full overwrites, reads the operand tables miss
 
@@ -997,6 +1075,85 @@ mod tests {
         assert!(mask_needed(&whole_live_out(&p, false), 0, 106));
     }
 
+    #[test]
+    fn sdwa_vop2_carry_always_overwrites_vcc_even_with_omod_bit47() {
+        const CBRANCH_VCCZ: I = ("S_CBRANCH_VCCZ", "ENC_SOPP", &[("SIMM16", 0)]);
+        // RDNA2 VOP2 carry-out SDWA uses VOP2_VOP_SDWA ([47:40] = DST_SEL/DST_UNUSED/CLAMP/OMOD),
+        // never VOP2_VOP_SDWA_SDST_ENC: OMOD=2 sets bit 47, yet carry-out still overwrites VCC.
+        for name in ["V_ADD_CO_CI_U32", "V_SUB_CO_CI_U32", "V_SUBREV_CO_CI_U32"] {
+            let f = [
+                ("VDST", 4), ("SRC0", 0xF9), ("VSRC0", 0), ("VSRC1", 1),
+                ("SRC0_SEL", 6), ("SRC1_SEL", 6),
+                ("DST_SEL", 6), ("DST_UNUSED", 2), ("CLAMP", 1), ("OMOD", 2),
+            ];
+            let bytes: Vec<u8> = [
+                rdna2::encode(CMP.0, CMP.1, CMP.2, None).unwrap(),
+                rdna2::encode(name, "VOP2_VOP_SDWA", &f, None).unwrap(),
+                rdna2::encode(CBRANCH_VCCZ.0, CBRANCH_VCCZ.1, CBRANCH_VCCZ.2, None).unwrap(),
+                rdna2::encode(ENDPGM.0, ENDPGM.1, ENDPGM.2, None).unwrap(),
+            ]
+            .concat();
+            let p = program(&bytes);
+            assert_eq!(uses(&p[1]), uses_fallback(&p[1]));
+            assert_eq!(uses(&p[1]).1, VCC, "{name} VOP2_VOP_SDWA OMOD=2 must overwrite only VCC");
+            let live = whole_live_out(&p, false);
+            assert!(!mask_needed(&live, 0, 106) && mask_needed(&live, 1, 106), "{name} kills prior VCC");
+        }
+    }
+
+    #[test]
+    fn s_movreld_with_src_vccz_marks_vcc_whole_live() {
+        for name in ["S_MOVRELD_B32", "S_MOVRELD_B64"] {
+            let p = asm(&[CMP, (name, "ENC_SOP1", &[("SDST", 2), ("SSRC0", 251)]), ENDPGM]);
+            assert_eq!(uses(&p[1]), uses_fallback(&p[1]));
+            assert_eq!(uses(&p[1]).0 & VCC, VCC, "{name} SSRC0=251 must read whole VCC");
+            assert_eq!(uses(&p[1]).1, 0, "{name} must not kill destination");
+            assert!(mask_needed(&whole_live_out(&p, false), 0, 106), "{name} SSRC0=251 keeps VCC live");
+            let execz = asm(&[(name, "ENC_SOP1", &[("SDST", 2), ("SSRC0", 252)]), ENDPGM]);
+            assert_eq!(uses(&execz[0]), uses_fallback(&execz[0]));
+            assert_eq!(uses(&execz[0]).0, M0 | EXEC, "{name} SSRC0=252 reads M0 | EXEC");
+            let m0_src = asm(&[(name, "ENC_SOP1", &[("SDST", 2), ("SSRC0", 124)]), ENDPGM]);
+            assert_eq!(uses(&m0_src[0]).0, M0 | EXEC, "{name} SSRC0=124 sets no spurious bit 125");
+        }
+    }
+
+    #[test]
+    fn vop3_per_lane_mask_ops_with_src_vccz_mark_vcc_whole_live() {
+        let cases: [(&str, &str, &[(&str, u64)]); 4] = [
+            ("V_CNDMASK_B32", "ENC_VOP3", &[("VDST", 2), ("SRC0", V), ("SRC1", V + 1), ("SRC2", 251)]),
+            ("V_ADD_CO_CI_U32", "VOP3_SDST_ENC", &[("VDST", 2), ("SDST", 4), ("SRC0", V), ("SRC1", V + 1), ("SRC2", 251)]),
+            ("V_SUB_CO_CI_U32", "VOP3_SDST_ENC", &[("VDST", 2), ("SDST", 4), ("SRC0", V), ("SRC1", V + 1), ("SRC2", 251)]),
+            ("V_SUBREV_CO_CI_U32", "VOP3_SDST_ENC", &[("VDST", 2), ("SDST", 4), ("SRC0", V), ("SRC1", V + 1), ("SRC2", 251)]),
+        ];
+        for (name, enc, f) in cases {
+            let p = asm(&[CMP, (name, enc, f), ENDPGM]);
+            assert_eq!(uses(&p[1]), uses_fallback(&p[1]));
+            assert_eq!(uses(&p[1]).0 & VCC, VCC, "{name} SRC2=251 must read whole VCC");
+            assert!(mask_needed(&whole_live_out(&p, false), 0, 106), "{name} SRC2=251 keeps VCC live");
+        }
+        // SRC2=106 (VCC) and SRC2=2 (s[2:3]) stay lane-local; SRC2=252 (SRC_EXECZ) marks whole EXEC.
+        const CMP_S2: I = ("V_CMP_EQ_U32", "ENC_VOP3", &[("VDST", 2), ("SRC0", V), ("SRC1", V + 1)]);
+        for (src2, cmp, pair) in [(106, CMP, 106), (2, CMP_S2, 2)] {
+            for (name, enc, extra) in [
+                ("V_CNDMASK_B32", "ENC_VOP3", None),
+                ("V_ADD_CO_CI_U32", "VOP3_SDST_ENC", Some(("SDST", 4))),
+                ("V_SUB_CO_CI_U32", "VOP3_SDST_ENC", Some(("SDST", 4))),
+                ("V_SUBREV_CO_CI_U32", "VOP3_SDST_ENC", Some(("SDST", 4))),
+            ] {
+                let mut f = vec![("VDST", 2), ("SRC0", V), ("SRC1", V + 1), ("SRC2", src2)];
+                if let Some(s) = extra { f.push(s); }
+                let bytes: Vec<u8> = [rdna2::encode(cmp.0, cmp.1, cmp.2, None).unwrap(), rdna2::encode(name, enc, &f, None).unwrap(), rdna2::encode(ENDPGM.0, ENDPGM.1, ENDPGM.2, None).unwrap()].concat();
+                let p = program(&bytes);
+                assert_eq!(uses(&p[1]), uses_fallback(&p[1]));
+                assert_eq!(uses(&p[1]).0 & range(pair, 2), 0, "{name} SRC2={src2} stays lane-local");
+                assert!(!mask_needed(&whole_live_out(&p, false), 0, pair), "{name} SRC2={src2} needs no exchange");
+            }
+        }
+        let execz = asm(&[("V_CNDMASK_B32", "ENC_VOP3", &[("VDST", 2), ("SRC0", V), ("SRC1", V + 1), ("SRC2", 252)]), ENDPGM]);
+        assert_eq!(uses(&execz[0]), uses_fallback(&execz[0]));
+        assert_eq!(uses(&execz[0]).0 & EXEC, EXEC, "V_CNDMASK_B32 SRC2=252 must read whole EXEC");
+    }
+
     /// Reference instruction-level solver matching the original implementation verbatim.
     fn whole_live_out_reference(insts: &[Decoded], end_reads_all: bool) -> Vec<Regs> {
         let pcs: BTreeMap<u64, usize> = insts.iter().enumerate().map(|(i, d)| (d.pc, i)).collect();
@@ -1132,6 +1289,16 @@ mod tests {
                         far_target: None,
                     };
                     assert_eq!(uses(&d), uses_fallback(&d), "{} ({}, {variant:?})", inst.name, enc.name);
+                }
+                if matches!(enc.name, "ENC_VOP1" | "ENC_VOP2" | "ENC_VOPC") {
+                    for bits in 0u32..8 {
+                        let ext = (next_u32() & !((1 << 15) | (1 << 23) | (1 << 31)))
+                            | ((bits & 1) << 15)
+                            | (((bits >> 1) & 1) << 23)
+                            | (((bits >> 2) & 1) << 31);
+                        let d = Decoded { pc: 0, inst, ienc, enc, words: vec![next_u32(), ext], len: 8, literal: None, variant: Variant::Sdwa, far_target: None };
+                        assert_eq!(uses(&d), uses_fallback(&d), "{} ({}, Sdwa bits={bits})", inst.name, enc.name);
+                    }
                 }
             }
         }

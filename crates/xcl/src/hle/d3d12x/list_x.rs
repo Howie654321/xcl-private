@@ -3194,13 +3194,11 @@ fn stop_for_unresolved_wait(reason: &str) -> ! {
 fn wake_sync_watchdog() {
     let pair = sync_watchdog_pair(&SYNC_WATCHDOG_WAKE, || {
         let _ = std::thread::Builder::new().name("xcl-sync-watchdog".into()).spawn(|| loop {
-            let (lock, cv) = SYNC_WATCHDOG_WAKE.get().unwrap();
-            let guard = lock.lock().unwrap();
-            if ARMED_GPU_WAITS.load(Ordering::Acquire) == 0 {
-                let _g = cv.wait(guard).unwrap();
+            let pair = SYNC_WATCHDOG_WAKE.get().unwrap();
+            let Some(guard) = sync_watchdog_sleep_if_idle(pair, &ARMED_GPU_WAITS, || {}) else {
                 continue;
-            }
-            let _ = cv.wait_timeout(guard, Duration::from_millis(50)).unwrap();
+            };
+            let _ = pair.1.wait_timeout(guard, Duration::from_millis(50)).unwrap();
             let (expired, rewinds) = {
                 let mut g = SYNC_GRAPH.lock().unwrap();
                 // the graph as it is while the waits stand (what is released below changes it at once)
@@ -3301,6 +3299,31 @@ fn wake_sync_watchdog() {
             }
         });
     });
+    notify_sync_watchdog(pair);
+}
+
+/// The watchdog's check for armed waits: none (`armed` is 0) – it sleeps until a
+/// `notify_sync_watchdog` and returns `None`; some – the pair's lock, still held. The lock is held
+/// from the check until `cv.wait` releases it; `after_check` runs in between (a test's pause).
+fn sync_watchdog_sleep_if_idle<'a>(
+    pair: &'a (Mutex<()>, Condvar),
+    armed: &AtomicUsize,
+    after_check: impl FnOnce(),
+) -> Option<std::sync::MutexGuard<'a, ()>> {
+    let guard = pair.0.lock().unwrap();
+    if armed.load(Ordering::Acquire) != 0 {
+        return Some(guard);
+    }
+    after_check();
+    let _g = pair.1.wait(guard).unwrap();
+    None
+}
+
+/// Wake the watchdog after a wait was armed. The notify takes the pair's lock: without it, it can
+/// fall between the watchdog's check (still 0) and its `cv.wait`, and the watchdog sleeps with the
+/// wait armed and never releases it (the lock is a leaf: the watchdog takes no other lock with it).
+fn notify_sync_watchdog(pair: &(Mutex<()>, Condvar)) {
+    let _g = pair.0.lock().unwrap();
     pair.1.notify_one();
 }
 
@@ -4825,6 +4848,9 @@ pub(super) unsafe fn split_recording(list: *mut c_void, reason: SegmentReason) -
         }
     }
     let next_pc = reserve_closed_segment(wrapper, &dev, ty)?;
+    // the list that takes the producer's place if its Close fails (`replace_failed`); without
+    // one, a failed Close fails the whole recording closed
+    let stand = reserve_closed_segment(wrapper, &dev, ty);
     let deferred = if let Some(what) = deferred_what {
         match prepare_deferred_segment(wrapper, list, ty) {
             Some(seg) => Some((seg, ListState {
@@ -4840,6 +4866,9 @@ pub(super) unsafe fn split_recording(list: *mut c_void, reason: SegmentReason) -
             })),
             None => {
                 super::title_list::put_spare(wrapper, next_pc);
+                if let Some(stand) = stand {
+                    super::title_list::put_spare(wrapper, stand);
+                }
                 return None;
             }
         }
@@ -4881,14 +4910,33 @@ pub(super) unsafe fn split_recording(list: *mut c_void, reason: SegmentReason) -
     let ext = *(list as *const usize);
     let close_hr = pc::<unsafe extern "system" fn(*mut c_void) -> i32>(list, PC_CLOSE)(list);
     real::preserve_vtable(list, ext);
+    static CLOSE_ERR: AtomicU64 = AtomicU64::new(0);
     if close_hr < 0 {
-        super::title_list::fail_closed(wrapper, list, next_pc, true);
-        if let Some((seg, _)) = deferred {
-            super::title_list::put_spare(wrapper, seg);
+        // A list whose Close failed removes the device when it is submitted, and no Reset opens
+        // it again, but it does not hold its allocator: an empty list closed on that allocator
+        // takes its place with what XCL tracked of it (waits, Write64 signals, CPU writes; what
+        // it recorded for the GPU is lost), and the recording goes on in `next_pc`. Without such
+        // a list the whole recording fails closed until the title's next Reset.
+        match stand {
+            Some(stand) if record_empty(stand, alloc, ty) => {
+                move_list_state(list as usize, stand as usize);
+                super::title_list::replace_failed(wrapper, list, stand);
+                warn(&CLOSE_ERR, "mid-list split", format_args!("Close failed ({close_hr:#x}); what the list recorded before the split is lost"));
+            }
+            _ => {
+                if let Some(stand) = stand {
+                    super::title_list::quarantine(wrapper, stand);
+                }
+                super::title_list::fail_closed(wrapper, list, next_pc, true);
+                if let Some((seg, _)) = deferred {
+                    super::title_list::put_spare(wrapper, seg);
+                }
+                warn(&CLOSE_ERR, "mid-list split", format_args!("Close failed ({close_hr:#x}); the recording is lost"));
+                return None;
+            }
         }
-        static CLOSE_ERR: AtomicU64 = AtomicU64::new(0);
-        warn(&CLOSE_ERR, "mid-list split", format_args!("Close failed ({close_hr:#x})"));
-        return None;
+    } else if let Some(stand) = stand {
+        super::title_list::put_spare(wrapper, stand);
     }
     if !reset_reserved_segment(next_pc, alloc, ty, init_pso) {
         super::title_list::fail_closed(wrapper, list, next_pc, false);
@@ -5054,6 +5102,42 @@ unsafe fn reset_reserved_segment(list: *mut c_void, alloc: usize, ty: D3D12_COMM
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// (tests) `record_empty` fails, as when no list can be recorded in a failed list's place.
+    static RECORD_EMPTY_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Reset `p`, a closed list, onto `alloc` and close it again, empty.
+unsafe fn record_empty(p: *mut c_void, alloc: usize, ty: D3D12_COMMAND_LIST_TYPE) -> bool {
+    #[cfg(test)]
+    if RECORD_EMPTY_FAILS.with(|f| f.get()) {
+        return false;
+    }
+    if !reset_reserved_segment(p, alloc, ty, 0) {
+        return false;
+    }
+    let ext = *(p as *const usize);
+    let hr = pc::<unsafe extern "system" fn(*mut c_void) -> i32>(p, PC_CLOSE)(p);
+    real::preserve_vtable(p, ext);
+    hr >= 0
+}
+
+/// What XCL tracks of the list `from` goes to `to`, which takes its place in a recording, but
+/// not its texture writes and transitions: what `from` recorded for the GPU is lost.
+fn move_list_state(from: usize, to: usize) {
+    let mut g = LISTS.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    let Some(mut s) = m.remove(&from) else { return };
+    s.texture_writes.clear();
+    s.texture_transitions.clear();
+    if let Some(mut old) = m.insert(to, s) {
+        old.clear_sparse_writes();
+        old.clear_write64_signals();
+        old.clear_waits();
+    }
+}
+
 /// Prepare a closed, empty dispatch segment without publishing it into the recording.
 unsafe fn prepare_deferred_segment(wrapper: *mut c_void, list: *mut c_void, ty: D3D12_COMMAND_LIST_TYPE) -> Option<*mut c_void> {
     let dev = device_of(list)?;
@@ -5194,7 +5278,9 @@ unsafe fn emit_uav_barrier_pc(this: *mut c_void) {
 }
 
 /// command list #146 console compute/UAV barrier (used by `XboxBvhBuilder.dll` between BVH
-/// build passes): emits a global UAV barrier so UMA writes become visible to the next pass
+/// build passes and by titles using enhanced barriers): emits a global UAV barrier so UMA writes
+/// become visible to the next pass, and translates texture barrier groups into legacy transitions
+/// (`barrier_groups`) routed through `resource_barrier_x`.
 pub(super) unsafe extern "system" fn uav_barrier_x(this: *mut c_void, n: u32, barriers: *const c_void) {
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
     let trace = super::barrier_payload_probe::enabled();
@@ -5206,12 +5292,21 @@ pub(super) unsafe extern "system" fn uav_barrier_x(this: *mut c_void, n: u32, ba
         }
     }
     emit_uav_barrier_pc(this);
-    if trial {
+    // The general translation of the title's barrier groups (`barrier_groups`, on by default)
+    // covers the depth pair the opt-in trial forwards: the trial runs only with it off, so no
+    // texture is moved twice.
+    if trial && !super::barrier_groups::enabled() {
         if let Some((textures, true)) = payload {
             let transitions = super::barrier_payload_probe::depth_transitions(&textures);
             if !transitions.is_empty() {
                 resource_barrier_x(this, transitions.len() as u32, transitions.as_ptr());
             }
+        }
+    }
+    if super::barrier_groups::enabled() {
+        let moves = super::barrier_groups::transitions(n, barriers, list_type(this) == D3D12_COMMAND_LIST_TYPE_DIRECT);
+        if !moves.is_empty() {
+            resource_barrier_x(this, moves.len() as u32, moves.as_ptr());
         }
     }
 }
@@ -6641,6 +6736,8 @@ pub(super) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u3
             }
             // UAV writes before (or after) the transition: the same holds for the window buffers
             uav_transition |= (b[5] | b[6]) & UNORDERED_ACCESS != 0;
+            let res = (b[2] as u64 | (b[3] as u64) << 32) as usize;
+            super::barrier_groups::note_legacy_state(res, b[4], b[6]);
         }
         out.push(b);
     }
@@ -6679,6 +6776,7 @@ pub(super) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u3
         }
     });
     if let Some(p) = &plane_copies {
+        stencil_copies_on(this, &p.stencil_to_plane, false);
         plane_copies_on(this, &p.to_plane, false);
     }
     if !out.is_empty() {
@@ -6686,6 +6784,54 @@ pub(super) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u3
     }
     if let Some(p) = &plane_copies {
         plane_copies_on(this, &p.to_twin, true);
+        stencil_copies_on(this, &p.stencil_to_twin, true);
+    }
+}
+
+/// The copies between stencil planes and their twins around a title's barriers
+/// (`depth_uav::plan_barriers`) on `list`, through each twin's buffer: into the twins
+/// (`to_twin`) or into the planes. The depth buffer rests in `depth_uav::PARK` (COPY_SOURCE)
+/// before and after, the twin in UNORDERED_ACCESS, the buffer in COPY_DEST. Whole subresources
+/// (a D3D12 copy of a stencil plane takes the whole of it).
+unsafe fn stencil_copies_on(list: *mut c_void, copies: &[super::depth_uav::StencilCopy], to_twin: bool) {
+    let barriers = |b: &[[u32; 8]]| pc::<unsafe extern "system" fn(*mut c_void, u32, *const [u32; 8])>(list, PC_RESOURCE_BARRIER)(list, b.len() as u32, b.as_ptr());
+    let tr = |res: usize, sub: u32, before: u32, after: u32| [0, 0, res as u32, (res as u64 >> 32) as u32, sub, before, after, 0];
+    let all = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    let at = |res: usize, k: u32| D3D12_TEXTURE_COPY_LOCATION { pResource: transmute_copy(&res), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: k } };
+    let copy = pc::<unsafe extern "system" fn(*mut c_void, *const D3D12_TEXTURE_COPY_LOCATION, u32, u32, u32, *const D3D12_TEXTURE_COPY_LOCATION, *const D3D12_BOX)>(list, PC_COPY_TEXTURE_REGION);
+    let (copy_src, copy_dst) = (D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
+    for c in copies {
+        let (twin, through) = (c.twin.as_raw() as usize, c.through.as_raw() as usize);
+        let mips = c.mips.max(1) as u32;
+        for &k in &c.subs {
+            let m = k % mips;
+            let (w, h) = ((c.width >> m).max(1), (c.height >> m).max(1));
+            let placed = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: transmute_copy(&through),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8_TYPELESS, Width: w, Height: h, Depth: 1, RowPitch: super::depth_uav::stencil_pitch(w) },
+                    },
+                },
+            };
+            let plane = c.first + k;
+            if to_twin {
+                // plane → buffer → twin
+                copy(list, &placed, 0, 0, 0, &at(c.depth, plane), std::ptr::null());
+                barriers(&[tr(through, all, copy_dst, copy_src), tr(twin, k, UNORDERED_ACCESS, copy_dst)]);
+                copy(list, &at(twin, k), 0, 0, 0, &placed, std::ptr::null());
+                barriers(&[tr(twin, k, copy_dst, UNORDERED_ACCESS), tr(through, all, copy_src, copy_dst)]);
+            } else {
+                // twin → buffer → plane
+                barriers(&[tr(twin, k, UNORDERED_ACCESS, copy_src)]);
+                copy(list, &placed, 0, 0, 0, &at(twin, k), std::ptr::null());
+                barriers(&[tr(twin, k, copy_src, UNORDERED_ACCESS), tr(through, all, copy_dst, copy_src), tr(c.depth, plane, super::depth_uav::PARK, copy_dst)]);
+                copy(list, &at(c.depth, plane), 0, 0, 0, &placed, std::ptr::null());
+                barriers(&[tr(c.depth, plane, copy_dst, super::depth_uav::PARK), tr(through, all, copy_src, copy_dst)]);
+            }
+        }
     }
 }
 
@@ -6823,6 +6969,310 @@ unsafe fn trace_watched_copy(what: &str, dst: usize, src: usize) {
     );
 }
 
+/// One buffer copy between a title buffer and the copy scratch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RowCopy {
+    buffer: u64,
+    scratch: u64,
+    bytes: u64,
+}
+
+/// Which side of a CopyTextureRegion is the placed footprint, with what the plan needs to know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FootprintSide {
+    /// buffer -> texture: the rows (in blocks) and slices the source box covers, read up to the
+    /// end of the buffer (`buffer_bytes`)
+    Source { buffer_bytes: u64, rows: std::ops::Range<u32>, slices: std::ops::Range<u32> },
+    /// texture -> buffer: only the bytes the copy writes go back, so the bytes between rows and
+    /// outside the box stay as they are. Rows and slices in blocks, bytes within a row.
+    Destination { rows: std::ops::Range<u32>, slices: std::ops::Range<u32>, bytes: std::ops::Range<u64> },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FootprintPlan {
+    /// PC D3D12 takes the footprint as it is
+    PassThrough,
+    /// copy through a scratch buffer at offset 0 with `row_pitch` (a multiple of 256)
+    ViaScratch { row_pitch: u32, scratch_bytes: u64, copies: Vec<RowCopy> },
+}
+
+/// rows of blocks of a DXGI format (block-compressed formats: 4 texels high)
+fn block_height(format: u32) -> u32 {
+    match format {
+        70..=84 | 94..=99 => 4,
+        _ => 1,
+    }
+}
+
+/// How to issue a CopyTextureRegion whose placed footprint is at `offset` with `row_pitch`.
+/// PC D3D12 requires `Offset` % 512 (D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) and `RowPitch` %
+/// 256 (D3D12_TEXTURE_DATA_PITCH_ALIGNMENT), in both directions; console footprints may be packed
+/// tighter. With `OPTIONS13.UnrestrictedBufferTextureCopyPitchSupported`, both only need to be
+/// multiples of the format's unit (texel or block) size: `unrestricted_unit` is that size when the
+/// device reports it. Rows are rows of blocks; `height` is in texels.
+fn footprint_plan(offset: u64, row_pitch: u32, format: u32, height: u32, depth: u32, unrestricted_unit: Option<u64>, side: &FootprintSide) -> FootprintPlan {
+    let align = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as u64;
+    if offset.is_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64) && (row_pitch as u64).is_multiple_of(align) {
+        return FootprintPlan::PassThrough;
+    }
+    if unrestricted_unit.is_some_and(|u| u > 0 && offset.is_multiple_of(u) && (row_pitch as u64).is_multiple_of(u)) {
+        return FootprintPlan::PassThrough;
+    }
+    if row_pitch == 0 || height == 0 || depth == 0 {
+        return FootprintPlan::PassThrough;
+    }
+    let (p, q) = (row_pitch as u64, (row_pitch as u64).next_multiple_of(align));
+    let rows = height.div_ceil(block_height(format)) as u64;
+    let scratch_bytes = rows * depth as u64 * q;
+    let mut copies = Vec::new();
+    match side {
+        FootprintSide::Source { buffer_bytes, rows: ys, slices: zs } => {
+            let (ys, zs) = (ys.start..ys.end.min(rows as u32), zs.start..zs.end.min(depth));
+            if ys.is_empty() || zs.is_empty() {
+                return FootprintPlan::ViaScratch { row_pitch: q as u32, scratch_bytes, copies };
+            }
+            if p == q {
+                // only the offset is off: from the box's first row to its last in one copy
+                let (r0, r1) = (zs.start as u64 * rows + ys.start as u64, (zs.end - 1) as u64 * rows + ys.end as u64);
+                let at = offset + r0 * p;
+                let span = ((r1 - r0) * p).min(buffer_bytes.saturating_sub(at));
+                if span > 0 {
+                    copies.push(RowCopy { buffer: at, scratch: r0 * q, bytes: span });
+                }
+            } else {
+                'rows: for z in zs {
+                    for y in ys.clone() {
+                        let r = z as u64 * rows + y as u64;
+                        let at = offset + r * p;
+                        let bytes = p.min(buffer_bytes.saturating_sub(at));
+                        if bytes == 0 {
+                            break 'rows;
+                        }
+                        copies.push(RowCopy { buffer: at, scratch: r * q, bytes });
+                    }
+                }
+            }
+        }
+        FootprintSide::Destination { rows: ys, slices: zs, bytes: xs } => {
+            let n = xs.end.saturating_sub(xs.start).min(p.saturating_sub(xs.start));
+            if n > 0 {
+                for z in zs.clone() {
+                    for y in ys.clone() {
+                        let r = z as u64 * rows + y as u64;
+                        copies.push(RowCopy { buffer: offset + r * p + xs.start, scratch: r * q + xs.start, bytes: n });
+                    }
+                }
+            }
+        }
+    }
+    FootprintPlan::ViaScratch { row_pitch: q as u32, scratch_bytes, copies }
+}
+
+/// `OPTIONS13.UnrestrictedBufferTextureCopyPitchSupported`, probed once (-1: not yet; a failed
+/// query counts as unsupported)
+static UNRESTRICTED_COPY_PITCH: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+
+unsafe fn unrestricted_copy_pitch(dev: &ID3D12Device) -> bool {
+    match UNRESTRICTED_COPY_PITCH.load(Ordering::Acquire) {
+        -1 => {}
+        v => return v == 1,
+    }
+    let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS13::default();
+    let yes = dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13, &mut o as *mut _ as *mut c_void, std::mem::size_of_val(&o) as u32).is_ok() && o.UnrestrictedBufferTextureCopyPitchSupported.as_bool();
+    UNRESTRICTED_COPY_PITCH.store(yes as i8, Ordering::Release);
+    crate::xlog_info!("D3D12.X: unrestricted buffer-texture copy pitch (OPTIONS13): {yes}");
+    yes
+}
+
+/// A CopyTextureRegion with a placed footprint PC D3D12 does not take, through an aligned copy
+/// scratch of the list. `false`: not such a copy, or no scratch (the call goes as it is).
+unsafe fn copy_texture_region_realigned(this: *mut c_void, d: &D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, s: &D3D12_TEXTURE_COPY_LOCATION, bx: *const D3D12_BOX) -> bool {
+    let placed = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    let to_texture = s.Type == placed;
+    if to_texture == (d.Type == placed) {
+        return false;
+    }
+    let loc = if to_texture { s } else { d };
+    let f = loc.Anonymous.PlacedFootprint;
+    let fp = f.Footprint;
+    if f.Offset.is_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64) && fp.RowPitch.is_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) {
+        return false;
+    }
+    static N: AtomicU64 = AtomicU64::new(0);
+    const W: &str = "CopyTextureRegion through an aligned scratch";
+    let Some(buffer) = loc.pResource.as_ref() else { return false };
+    let buf = buffer.as_raw() as usize;
+    let Some(dev) = device_of(this) else { return false };
+    let bw = block_height(fp.Format.0 as u32);
+    // the texture side's subresource as the PC lays it out, and its bytes per block
+    let tex_loc = if to_texture { d } else { s };
+    let unit = || {
+        let tex = tex_loc.pResource.as_ref()?;
+        let (mut rows, mut row_size) = (0u32, 0u64);
+        let mut sub = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        dev.GetCopyableFootprints(&tex.GetDesc(), tex_loc.Anonymous.SubresourceIndex, 1, 0, Some(&mut sub), Some(&mut rows), Some(&mut row_size), None);
+        Some((row_size / sub.Footprint.Width.div_ceil(bw).max(1) as u64, sub.Footprint))
+    };
+    let unrestricted = if unrestricted_copy_pitch(&dev) { unit().map(|(u, _)| u) } else { None };
+    let side = if to_texture {
+        let (rows, slices) = match bx.as_ref() {
+            Some(b) => (b.top / bw..b.bottom.div_ceil(bw), b.front..b.back),
+            None => (0..fp.Height.div_ceil(bw), 0..fp.Depth),
+        };
+        FootprintSide::Source { buffer_bytes: buffer.GetDesc().Width, rows, slices }
+    } else {
+        let Some((per_block, sub)) = unit() else { return false };
+        // the extent written into the footprint: the box, or the whole subresource
+        let (w, h, dz) = match bx.as_ref() {
+            Some(b) => (b.right.saturating_sub(b.left), b.bottom.saturating_sub(b.top), b.back.saturating_sub(b.front)),
+            None => (sub.Width, sub.Height, sub.Depth),
+        };
+        let bx0 = (x / bw) as u64 * per_block;
+        FootprintSide::Destination {
+            rows: y / bw..(y + h).div_ceil(bw),
+            slices: z..z + dz,
+            bytes: bx0..bx0 + w.div_ceil(bw) as u64 * per_block,
+        }
+    };
+    let FootprintPlan::ViaScratch { row_pitch, scratch_bytes, copies } = footprint_plan(f.Offset, fp.RowPitch, fp.Format.0 as u32, fp.Height, fp.Depth, unrestricted, &side) else {
+        return false;
+    };
+    // a scratch already used in this recording keeps its size: too small -> the call as it is
+    let Some((t, _)) = copy_scratch(this, scratch_bytes).filter(|&(_, c)| c >= scratch_bytes) else {
+        warn(&N, W, format_args!("no scratch of {scratch_bytes:#x} bytes for a footprint at {:#x} with row pitch {}", f.Offset, fp.RowPitch));
+        return false;
+    };
+    let mut scratch: D3D12_TEXTURE_COPY_LOCATION = std::ptr::read(loc);
+    std::ptr::write(&mut scratch.pResource as *mut _ as *mut usize, t);
+    scratch.Anonymous.PlacedFootprint.Offset = 0;
+    scratch.Anonymous.PlacedFootprint.Footprint.RowPitch = row_pitch;
+    let copy = |dl: &D3D12_TEXTURE_COPY_LOCATION, sl: &D3D12_TEXTURE_COPY_LOCATION| {
+        pc::<unsafe extern "system" fn(*mut c_void, *const D3D12_TEXTURE_COPY_LOCATION, u32, u32, u32, *const D3D12_TEXTURE_COPY_LOCATION, *const D3D12_BOX)>(this, PC_COPY_TEXTURE_REGION)(this, dl, x, y, z, sl, bx)
+    };
+    if to_texture {
+        as_copy_dest(this, t, || copies.iter().for_each(|c| copy_buffer_region(this, t, c.scratch, buf, c.buffer, c.bytes)));
+        transition(this, t, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        copy(d, &scratch);
+    } else {
+        as_copy_dest(this, t, || copy(&scratch, s));
+        transition(this, t, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        copies.iter().for_each(|c| copy_buffer_region(this, buf, c.buffer, t, c.scratch, c.bytes));
+    }
+    transition(this, t, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    std::mem::forget(scratch); // borrowed resource pointers
+    static DONE: AtomicU64 = AtomicU64::new(0);
+    let k = DONE.fetch_add(1, Ordering::Relaxed) + 1;
+    if k.is_power_of_two() {
+        crate::xlog_info!("D3D12.X: {W}: {k} copies (last: offset {:#x}, row pitch {} -> {row_pitch}, {} buffer copies)", f.Offset, fp.RowPitch, copies.len());
+    }
+    true
+}
+
+#[cfg(test)]
+mod footprint_plan_tests {
+    use super::*;
+
+    fn via(p: FootprintPlan) -> (u32, u64, Vec<RowCopy>) {
+        match p {
+            FootprintPlan::ViaScratch { row_pitch, scratch_bytes, copies } => (row_pitch, scratch_bytes, copies),
+            FootprintPlan::PassThrough => panic!("expected a scratch copy"),
+        }
+    }
+
+    /// buffer -> texture with no box (the planner clamps the ranges to the footprint)
+    fn src(buffer_bytes: u64) -> FootprintSide {
+        FootprintSide::Source { buffer_bytes, rows: 0..u32::MAX, slices: 0..u32::MAX }
+    }
+
+    #[test]
+    fn unrestricted_copy_pitch_takes_unit_aligned_footprints() {
+        // R8G8B8A8 (4-byte texels): pitch 64 and offset 0x104 are whole texels
+        assert_eq!(footprint_plan(0x104, 64, 28, 4, 1, Some(4), &src(0x400)), FootprintPlan::PassThrough);
+        // without the capability the same footprint needs the scratch
+        assert!(matches!(footprint_plan(0x104, 64, 28, 4, 1, None, &src(0x400)), FootprintPlan::ViaScratch { .. }));
+        // with it, an offset that is not a whole texel still does
+        assert!(matches!(footprint_plan(0x102, 64, 28, 4, 1, Some(4), &src(0x400)), FootprintPlan::ViaScratch { .. }));
+        // BC1 (8-byte blocks): pitch 36 is not whole blocks
+        assert!(matches!(footprint_plan(0, 36, 71, 8, 1, Some(8), &src(0x400)), FootprintPlan::ViaScratch { .. }));
+    }
+
+    #[test]
+    fn a_source_box_copies_only_its_rows_and_slices() {
+        // pitch 64, 4 rows x 3 slices; the box covers rows 1..3 of slices 1..2
+        let side = FootprintSide::Source { buffer_bytes: 12 * 64, rows: 1..3, slices: 1..2 };
+        let (_, bytes, copies) = via(footprint_plan(0, 64, 28, 4, 3, None, &side));
+        assert_eq!(bytes, 12 * 256);
+        assert_eq!(copies, vec![
+            RowCopy { buffer: 5 * 64, scratch: 5 * 256, bytes: 64 },
+            RowCopy { buffer: 6 * 64, scratch: 6 * 256, bytes: 64 },
+        ]);
+        // aligned pitch, odd offset: one copy from the first row of the box to its last
+        let side = FootprintSide::Source { buffer_bytes: 1 << 16, rows: 1..3, slices: 0..2 };
+        let (_, _, copies) = via(footprint_plan(0x40, 256, 28, 4, 2, None, &side));
+        assert_eq!(copies, vec![RowCopy { buffer: 0x40 + 256, scratch: 256, bytes: 6 * 256 }]);
+    }
+
+    #[test]
+    fn an_aligned_footprint_goes_as_it_is() {
+        let side = src(1 << 20);
+        assert_eq!(footprint_plan(0x400, 256, 28, 16, 1, None, &side), FootprintPlan::PassThrough);
+        assert_eq!(footprint_plan(0, 512, 71, 64, 1, None, &side), FootprintPlan::PassThrough);
+    }
+
+    #[test]
+    fn an_odd_pitch_copies_each_row_to_a_256_byte_pitch() {
+        // R8G8B8A8 16x4, rows of 64 bytes packed
+        let (pitch, bytes, copies) = via(footprint_plan(0x200, 64, 28, 4, 1, None, &src(0x300)));
+        assert_eq!((pitch, bytes), (256, 4 * 256));
+        assert_eq!(copies, (0..4).map(|r| RowCopy { buffer: 0x200 + r * 64, scratch: r * 256, bytes: 64 }).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn an_odd_offset_with_an_aligned_pitch_is_one_copy() {
+        let (pitch, bytes, copies) = via(footprint_plan(0x100, 256, 28, 8, 1, None, &src(0x100 + 8 * 256)));
+        assert_eq!((pitch, bytes), (256, 8 * 256));
+        assert_eq!(copies, vec![RowCopy { buffer: 0x100, scratch: 0, bytes: 8 * 256 }]);
+    }
+
+    #[test]
+    fn an_odd_offset_and_pitch_stop_at_the_end_of_the_buffer() {
+        // the last row is only as long as the buffer has bytes
+        let (pitch, _, copies) = via(footprint_plan(0x10, 100, 28, 3, 1, None, &src(0x10 + 2 * 100 + 40)));
+        assert_eq!(pitch, 256);
+        assert_eq!(copies[2], RowCopy { buffer: 0x10 + 200, scratch: 512, bytes: 40 });
+        assert_eq!(copies.len(), 3);
+    }
+
+    #[test]
+    fn block_compressed_rows_are_rows_of_blocks() {
+        // BC1 (71) 16x16: 4 rows of 4 blocks x 8 bytes, pitch 32
+        let (pitch, bytes, copies) = via(footprint_plan(0, 32, 71, 16, 1, None, &src(128)));
+        assert_eq!((pitch, bytes, copies.len()), (256, 4 * 256, 4));
+        assert_eq!(copies[3], RowCopy { buffer: 96, scratch: 768, bytes: 32 });
+    }
+
+    #[test]
+    fn depth_slices_follow_one_another() {
+        // 3D, 2 rows per slice, 3 slices, pitch 64
+        let (_, bytes, copies) = via(footprint_plan(0, 64, 28, 2, 3, None, &src(6 * 64)));
+        assert_eq!((bytes, copies.len()), (6 * 256, 6));
+        assert_eq!(copies[5], RowCopy { buffer: 5 * 64, scratch: 5 * 256, bytes: 64 });
+    }
+
+    #[test]
+    fn texture_to_buffer_writes_back_only_the_copied_bytes() {
+        // into a packed 2-slice footprint (pitch 64, 4 rows/slice): rows 1..3, slice 1, bytes 8..24
+        let side = FootprintSide::Destination { rows: 1..3, slices: 1..2, bytes: 8..24 };
+        let (pitch, bytes, copies) = via(footprint_plan(0x40, 64, 28, 4, 2, None, &side));
+        assert_eq!((pitch, bytes), (256, 8 * 256));
+        assert_eq!(copies, vec![
+            RowCopy { buffer: 0x40 + 5 * 64 + 8, scratch: 5 * 256 + 8, bytes: 16 },
+            RowCopy { buffer: 0x40 + 6 * 64 + 8, scratch: 6 * 256 + 8, bytes: 16 },
+        ]);
+        assert_eq!(footprint_plan(0x200, 256, 28, 4, 2, None, &side), FootprintPlan::PassThrough);
+    }
+}
+
 /// CopyTextureRegion(dst, x, y, z, src, box) (PC #16; DMA list #12)
 pub(super) unsafe extern "system" fn copy_texture_region_x(this: *mut c_void, dst: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, src: *const D3D12_TEXTURE_COPY_LOCATION, bx: *const D3D12_BOX) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailCopy);
@@ -6931,6 +7381,10 @@ pub(super) unsafe extern "system" fn copy_texture_region_x(this: *mut c_void, ds
         note_copy_into(this as usize, transmute_copy::<_, usize>(&l.pResource), f.Offset, n);
     }
     let (Some(d), Some(s)) = (pc_location(dst), pc_location(src)) else { return };
+    if copy_texture_region_realigned(this, &d, x, y, z, &s, bx) {
+        std::mem::forget((d, s)); // borrowed resource pointers
+        return;
+    }
     pc::<unsafe extern "system" fn(*mut c_void, *const D3D12_TEXTURE_COPY_LOCATION, u32, u32, u32, *const D3D12_TEXTURE_COPY_LOCATION, *const D3D12_BOX)>(this, PC_COPY_TEXTURE_REGION)(this, &d, x, y, z, &s, bx);
     std::mem::forget((d, s)); // borrowed resource pointers
 }
@@ -8301,6 +8755,178 @@ mod tests {
         s.write64_signals.push((0x4000, 1));
         assert_eq!(s.wait_placement(0x5000, 8), WaitPlacement::SplitAfterWrite64);
         assert_eq!(s.wait_placement(0x3000, 4), WaitPlacement::OrderedInSegment, "GPU overlap keeps the existing Write64 behavior");
+    }
+
+    /// A direct list of a title wrapper, its queue and allocator, and a readback buffer for
+    /// `mark` (Err: why the test cannot run here).
+    unsafe fn split_close_rig() -> Result<(ID3D12Device, ID3D12CommandQueue, ID3D12CommandAllocator, *mut c_void, *mut c_void, ID3D12Resource), &'static str> {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        let dev = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0).map_err(|_| "no GPU")?;
+        if !close_refuses_open_query(&dev) {
+            return Err("Close does not refuse an open pipeline-statistics query");
+        }
+        let ty = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: ty, ..Default::default() }).unwrap();
+        let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(ty).unwrap();
+        let a = alloc.as_raw() as usize;
+        let primary = dev.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(0, ty, &alloc, None).unwrap().into_raw();
+        real::adopt(primary, real::Kind::CommandList);
+        on_create(primary, a, 0, ty);
+        super::super::bind::reset(primary, a, 0);
+        let w = super::super::title_list::wrap(primary);
+        let mut rb: Option<ID3D12Resource> = None;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb).unwrap();
+        Ok((dev, q, alloc, primary, w, rb.unwrap()))
+    }
+
+    /// Whether the runtime refuses to Close a list of its own with a query begun as `refuse_close`
+    /// does (vkd3d-proton under Wine records it and closes the list: #2622).
+    unsafe fn close_refuses_open_query(dev: &ID3D12Device) -> bool {
+        let ty = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(ty).unwrap();
+        let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, ty, &alloc, None).unwrap();
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, Count: 1, NodeMask: 0 }, &mut heap).unwrap();
+        list.BeginQuery(heap.as_ref().unwrap(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+        list.Close().is_err()
+    }
+
+    /// The PC lists `w`'s submit runs.
+    fn segments_of(w: *mut c_void) -> Vec<*mut c_void> {
+        let mut s = Vec::new();
+        assert!(super::super::title_list::push_segments(w, &mut s));
+        s
+    }
+
+    /// Writes `value` at `at` of `rb` on the GPU, recorded on `list`.
+    unsafe fn mark(list: *mut c_void, rb: &ID3D12Resource, at: u64, value: u32) {
+        type F = unsafe extern "system" fn(*mut c_void, u32, *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER, *const D3D12_WRITEBUFFERIMMEDIATE_MODE);
+        let p = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: rb.GetGPUVirtualAddress() + at, Value: value };
+        pc::<F>(list, PC_WRITE_BUFFER_IMMEDIATE)(list, 1, &p, &D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT);
+    }
+
+    /// Submits `segs` on `q` as the title's ExecuteCommandLists does and waits for the GPU: false
+    /// when the device was removed.
+    unsafe fn submit_segments(dev: &ID3D12Device, q: &ID3D12CommandQueue, segs: &[*mut c_void]) -> bool {
+        execute_with_waits_on(q.as_raw(), segs, |chunk| {
+            type ExecFn = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
+            let exec: ExecFn = std::mem::transmute(*(*(q.as_raw() as *const *const usize)).add(PC_QUEUE_EXECUTE_COMMAND_LISTS));
+            exec(q.as_raw(), chunk.len() as u32, chunk.as_ptr());
+            signal_write64_fences(q.as_raw(), chunk);
+        });
+        let Ok(done) = dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) else { return false };
+        q.Signal(&done, 1).is_ok() && crate::gpu::fence::wait(&done, 1, dev, None, 5000).is_ok() && dev.GetDeviceRemovedReason().is_ok()
+    }
+
+    /// Makes the native Close of `list` fail, as a recording the runtime refuses does: a pipeline
+    /// statistics query begun and not ended (XCL ends only occlusion queries at a split).
+    unsafe fn refuse_close(dev: &ID3D12Device, list: *mut c_void) -> ID3D12QueryHeap {
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, Count: 1, NodeMask: 0 }, &mut heap).unwrap();
+        let heap = heap.unwrap();
+        pc::<QueryFn>(list, PC_BEGIN_QUERY)(list, heap.as_raw() as usize, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+        heap
+    }
+
+    /// A mid-list split whose Close fails leaves only that list out: a closed list takes its
+    /// place with its Write64 signal, the recording goes on in the next segment and reaches the
+    /// GPU, and the title's next Reset records on another list, since the failed one cannot be
+    /// Reset. Before, the whole recording failed closed until the next Reset.
+    #[test]
+    fn a_split_whose_close_fails_leaves_that_list_out_and_goes_on() {
+        unsafe {
+            let (dev, q, alloc, primary, w, rb) = match split_close_rig() {
+                Ok(rig) => rig,
+                Err(reason) => return crate::gpu::recomp::runner::skip_test(reason),
+            };
+            let slot = |i: usize| *(*(w as *const *const usize)).add(i);
+            let close: unsafe extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(slot(9));
+            let reset: unsafe extern "system" fn(*mut c_void, usize, usize) -> i32 = std::mem::transmute(slot(10));
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(slot(2));
+            let cells = Box::new([AtomicU64::new(0), AtomicU64::new(1)]);
+            let va = |i: usize| &cells[i] as *const AtomicU64 as u64;
+            let ge = D3D12_COMPARISON_FUNC_GREATER_EQUAL.0 as u32;
+
+            mark(primary, &rb, 0, 0x1111);
+            let _heap = refuse_close(&dev, primary);
+            note_write64_recorded(primary, va(0), 1);
+            wait64_x(primary, va(1), ge, 1, 0, 0);
+            let segs = segments_of(w);
+            assert_eq!(segs.len(), 2, "the split went on");
+            assert!(!segs.contains(&primary), "the list whose Close failed is not submitted");
+            mark(segs[1], &rb, 4, 0x2733);
+            assert_eq!(close(w), 0, "the title's Close finds its list recording");
+
+            assert!(submit_segments(&dev, &q, &segments_of(w)), "the device stays");
+            let mut p = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut p)).unwrap();
+            let got = [*(p as *const u32), *(p as *const u32).add(1)];
+            rb.Unmap(0, None);
+            assert_eq!(got, [0, 0x2733], "what was recorded after the split ran on the GPU");
+            let submitted = SYNC_GRAPH.lock().unwrap().as_ref().unwrap().cells.get(&va(0)).map(|c| c.submitted_max);
+            assert_eq!(submitted, Some(1), "the failed list's Write64 was signalled in its place");
+
+            // the next recording: the primary cannot be Reset, another list records
+            assert_eq!(reset(w, alloc.as_raw() as usize, 0), 0);
+            let segs = segments_of(w);
+            assert_eq!(segs.len(), 1);
+            assert_ne!(segs[0], primary);
+            mark(segs[0], &rb, 8, 0x3344);
+            assert_eq!(close(w), 0);
+            assert!(submit_segments(&dev, &q, &segments_of(w)), "the device stays");
+
+            assert_eq!(release(w), 0);
+            if let Some(g) = SYNC_GRAPH.lock().unwrap().as_mut() {
+                for i in 0..2 {
+                    g.cells.remove(&va(i));
+                }
+            }
+        }
+    }
+
+    /// A mid-list split whose Close fails where no list can be recorded empty in its place fails
+    /// the whole recording closed, as before: only the closed standby is left to submit, not the
+    /// failed list. (Not submitted here: on an RTX 2070 SUPER, main's standby, made closed and
+    /// never recorded, removed the device when submitted, which ends the whole test binary.)
+    #[test]
+    fn a_split_whose_close_fails_with_no_list_in_its_place_fails_the_recording_closed() {
+        unsafe {
+            let (dev, _q, _alloc, primary, w, _rb) = match split_close_rig() {
+                Ok(rig) => rig,
+                Err(reason) => return crate::gpu::recomp::runner::skip_test(reason),
+            };
+            let slot = |i: usize| *(*(w as *const *const usize)).add(i);
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(slot(2));
+            let cells = Box::new([AtomicU64::new(0), AtomicU64::new(1)]);
+            let va = |i: usize| &cells[i] as *const AtomicU64 as u64;
+            let ge = D3D12_COMPARISON_FUNC_GREATER_EQUAL.0 as u32;
+
+            let _heap = refuse_close(&dev, primary);
+            note_write64_recorded(primary, va(0), 1);
+            RECORD_EMPTY_FAILS.with(|f| f.set(true));
+            wait64_x(primary, va(1), ge, 1, 0, 0);
+            RECORD_EMPTY_FAILS.with(|f| f.set(false));
+            let segs = segments_of(w);
+            assert_eq!(segs.len(), 1, "only the closed standby is submitted");
+            assert_ne!(segs[0], primary, "the list whose Close failed is not submitted");
+            assert_eq!(release(w), 0);
+            if let Some(g) = SYNC_GRAPH.lock().unwrap().as_mut() {
+                for i in 0..2 {
+                    g.cells.remove(&va(i));
+                }
+            }
+        }
     }
 
     #[test]
@@ -10199,6 +10825,43 @@ mod tests {
             sync_watchdog_pair(&WAKE, || seen.push(std::thread::spawn(|| WAKE.get().is_some()).join().unwrap()));
         }
         assert_eq!(seen, [true]);
+    }
+
+    /// A wait armed between the watchdog's check (no wait armed) and its `cv.wait` wakes it: the
+    /// watchdog pauses there (`after_check`) until the arm's notify is done, or 200 ms when the
+    /// notify waits for the lock. A notify that does not take the lock is lost there, and the
+    /// watchdog sleeps with the wait armed (no "did not complete" release).
+    #[test]
+    fn a_wait_armed_during_the_watchdogs_check_wakes_it() {
+        use std::sync::{mpsc, Arc};
+        let pair = Arc::new((Mutex::new(()), Condvar::new()));
+        let armed = Arc::new(AtomicUsize::new(0));
+        let (checked_tx, checked_rx) = mpsc::channel();
+        let (notified_tx, notified_rx) = mpsc::channel::<()>();
+        let (woke_tx, woke_rx) = mpsc::channel();
+        let (p, a) = (pair.clone(), armed.clone());
+        let watchdog = std::thread::spawn(move || {
+            let slept = sync_watchdog_sleep_if_idle(&p, &a, || {
+                checked_tx.send(()).unwrap();
+                let _ = notified_rx.recv_timeout(Duration::from_millis(200));
+            })
+            .is_none();
+            woke_tx.send(slept).unwrap();
+        });
+        checked_rx.recv().unwrap();
+        armed.fetch_add(1, Ordering::AcqRel);
+        notify_sync_watchdog(&pair);
+        // (the pause may be over already: then nobody receives this)
+        let _ = notified_tx.send(());
+        let woke = woke_rx.recv_timeout(Duration::from_secs(2));
+        if woke.is_err() {
+            // let the thread end before the test fails
+            pair.1.notify_one();
+        }
+        watchdog.join().unwrap();
+        assert_eq!(woke, Ok(true), "the watchdog slept through the arm's notify");
+        // a wait already armed: no sleep, the lock comes back
+        assert!(sync_watchdog_sleep_if_idle(&pair, &armed, || unreachable!()).is_some());
     }
 
     /// Submitting a DIRECT list with `Wait64BitValueX(va, >=, 0x677)` BEFORE submitting the

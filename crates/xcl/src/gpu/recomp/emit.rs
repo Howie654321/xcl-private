@@ -46,10 +46,9 @@ pub(super) struct Em {
     /// split wave64 (`x64`): words one exchange carries (1: masks and lane reads, up to 16:
     /// coherent scalar loads, 32: `ds_bpermute`)
     x64_words: usize,
-    /// split wave64 and pixel shaders: pc → SGPRs whose whole value may be read after that
-    /// instruction (`x64_masks`); a mask written to none of them is only read lane by lane
-    /// (split: stays in its half, no exchange; pixel: no quad reads for the helper lanes)
-    pub mask_whole_live: BTreeMap<u64, u128>,
+    /// Mask-producing instruction PC and starting SGPR destinations that require
+    /// full reconstruction (split-wave exchange or pixel helper quad reads).
+    pub full_mask_destinations: BTreeMap<u64, u128>,
     /// wave64 VS / PS on a GPU with 32-lane waves only: what the console's lanes 32..63 hold
     /// where the program reads them (`upper_lanes`), used when the wave has 32 lanes
     pub upper: Option<super::upper_lanes::UpperLanes>,
@@ -620,7 +619,7 @@ impl Em {
             uses_lds: false,
             uses_scratch: false,
             x64_words: 1,
-            mask_whole_live: BTreeMap::new(),
+            full_mask_destinations: BTreeMap::new(),
             upper: None,
             cur_pc: 0,
             static_ss: BTreeMap::new(),
@@ -988,7 +987,7 @@ impl Em {
         // lane (the half's own word, the lane's own bit are enough), that goes nowhere, or that
         // is 0 in every lane anyway
         let local = match *dst {
-            Dst::S(n) => n < 126 && self.mask_whole_live.get(&self.cur_pc).is_some_and(|live| live & (3u128 << n) == 0),
+            Dst::S(n) => n < 126 && self.full_mask_destinations.get(&self.cur_pc).is_some_and(|live| live & (1u128 << n) == 0),
             Dst::Null => true,
             Dst::V(_) => false,
         };
@@ -1347,10 +1346,10 @@ impl Em {
                 Flow::Next
             }
             "s_sendmsg" if matches!(self.opt.mode, Mode::Geometry(_)) => {
-                // MSG_GS (2): op 1 cut, 2 emit, 3 emit + cut (stream 0); GS_DONE (3) – nothing to do
+                // MSG_GS (2) and MSG_GS_DONE (3): op 1 cut, 2 emit, 3 emit + cut (stream 0); the rest: nothing
                 let simm = rdna2::field_value(d.enc, &d.words, "SIMM16").unwrap_or(0);
                 let (msg, op, stream) = (simm & 0xF, (simm >> 4) & 3, (simm >> 8) & 3);
-                if let (2, 0, Mode::Geometry(g)) = (msg, stream, &self.opt.mode) {
+                if let (2 | 3, 0, Mode::Geometry(g)) = (msg, stream, &self.opt.mode) {
                     let maxt = g.max_vertex_count.saturating_sub(2).max(1);
                     let act = self.act();
                     if op & 2 != 0 {
@@ -2246,7 +2245,8 @@ impl Em {
                 if let Some((_, components, high)) = d16_format {
                     let half = |component: u64| {
                         let selected = format!("dst_sel({t}_c, ({d3} >> {}u) & 7u, {t}_int)", 3 * component);
-                        format!("select({t}_int, {selected} & 0xFFFFu, f32tof16(asfloat({selected})))")
+                        let sel = format!("(({d3} >> {}u) & 7u)", 3 * component);
+                        format!("select({t}_int, {selected} & 0xFFFFu, d16_fmt({selected}, {sel}, {t}_info))")
                     };
                     let mut assigns = Vec::new();
                     if high {
@@ -2582,19 +2582,20 @@ impl Em {
                     format!("float3({}, {}, {})", fl(self, k + 7), fl(self, k + 8), fl(self, k + 9)),
                 )
             };
-            let (d0, d1) = (self.sreg(srsrc), self.sreg(srsrc + 1));
+            let (d0, d1, d3) = (self.sreg(srsrc), self.sreg(srsrc + 1), self.sreg(srsrc + 3));
             let a = self.t();
             let t = self.t();
             let act = self.act();
             // descriptor: 48-bit base address in 256-byte units (word 0 + word 1 [7:0]),
-            // box sorting = word 1 bit 31; node offset is 32-bit (bvh) or 64-bit (bvh64) in 8-byte units
+            // box grow ULPs = word 1 [30:23], box sorting = word 1 bit 31,
+            // triangle return mode = word 3 bit 24 (bit 120); node offset is 32-bit (bvh) or 64-bit (bvh64) in 8-byte units
             let off = match node_hi {
                 Some(hi) => format!("((((uint64_t){hi} << 32) | (uint64_t)({node} & ~7u)) << 3)"),
                 None => format!("((uint64_t)({node} & ~7u) << 3)"),
             };
             self.line(&format!("uint64_t {a} = ((((uint64_t)({d1} & 0xFFu) << 32) | (uint64_t){d0}) << 8) + {off};"));
             self.window_read(&format!("(uint)({a} >> 32)"));
-            let intersect = format!("bvh_intersect({node} & 7u, (uint){a}, {extent}, {origin}, {dir}, {inv}, ({d1} >> 31) != 0u)");
+            let intersect = format!("bvh_intersect({node} & 7u, (uint){a}, {extent}, {origin}, {dir}, {inv}, ({d1} >> 31) != 0u, ({d1} >> 23) & 0xFFu, (({d3} >> 24) & 1u) != 0u)");
             if self.opt.mem_windows > 1 {
                 self.line(&format!("uint4 {t}; if (xcl_w < {}u) {{ {t} = {intersect}; }} else if (({node} & 7u) < 4u) {{ {t} = uint4(0x7f800000u, 0x3f800000u, 0u, 0u); }} else {{ {t} = 0xffffffffu; }}", self.opt.mem_windows));
             } else {
@@ -3341,7 +3342,16 @@ impl Em {
             let curh = if hi { format!("({cur} >> 16)") } else { format!("({cur} & 0xFFFFu)") };
             Some(match name {
                 "v_pk_add_f16" => fr(format!("{} + {}", fh(0, hi), fh(1, hi))),
-                "v_pk_mul_f16" => fr(format!("{} * {}", fh(0, hi), fh(1, hi))),
+                "v_pk_mul_f16" => {
+                    let r = fr(format!("{} * {}", fh(0, hi), fh(1, hi)));
+                    if clamp {
+                        r
+                    } else {
+                        let neg_bits = if hi { neg_hi } else { neg };
+                        let flip = if (neg_bits & 1 != 0) ^ (neg_bits & 2 != 0) { "0x8000u" } else { "0u" };
+                        format!("f16_mul_zero_sign({r}, {a}, {b}, {flip})")
+                    }
+                }
                 "v_pk_fma_f16" => fr(format!("mad({}, {}, {})", fh(0, hi), fh(1, hi), fh(2, hi))),
                 "v_pk_fmac_f16" => fr(format!("mad({}, {}, f16tof32({curh}))", fh(0, hi), fh(1, hi))),
                 "v_pk_min_f16" => fr(format!("min({}, {})", fh(0, hi), fh(1, hi))),
@@ -3598,7 +3608,10 @@ impl Em {
             "v_add_f16" => fr(format!("{} + {}", fh(0), fh(1))),
             "v_sub_f16" => fr(format!("{} - {}", fh(0), fh(1))),
             "v_subrev_f16" => fr(format!("{} - {}", fh(1), fh(0))),
-            "v_mul_f16" => fr(format!("{} * {}", fh(0), fh(1))),
+            "v_mul_f16" => {
+                let r = fr(format!("{} * {}", fh(0), fh(1)));
+                if m.clamp { r } else { format!("f16_mul_zero_sign({r}, {}, {}, 0u)", hb(0), hb(1)) }
+            }
             "v_min_f16" => fr(format!("min({}, {})", fh(0), fh(1))),
             "v_max_f16" => fr(format!("max({}, {})", fh(0), fh(1))),
             "v_fma_f16" => fr(format!("mad({}, {}, {})", fh(0), fh(1), fh(2))),
@@ -3622,7 +3635,7 @@ impl Em {
             "v_fmac_f16" => fr(format!("mad({}, {}, f16tof32({curh}))", fh(0), fh(1))),
             "v_fmamk_f16" => fr(format!("mad({}, f16tof32({} & 0xFFFFu), {})", fh(0), u[1], fh(2))),
             "v_fmaak_f16" => fr(format!("mad({}, {}, f16tof32({} & 0xFFFFu))", fh(0), fh(1), u[2])),
-            "v_ldexp_f16" => fr(format!("ldexp({}, (float){})", fh(0), si(1))),
+            "v_ldexp_f16" => fr(format!("ldexp_f({}, {})", fh(0), si(1))),
             "v_rcp_f16" => fr(format!("rcp({})", fh(0))),
             "v_rsq_f16" => fr(format!("rsqrt({})", fh(0))),
             "v_sqrt_f16" => fr(format!("sqrt({})", fh(0))),
@@ -3905,6 +3918,8 @@ impl Em {
             "v_cvt_i32_f32" => format!("(uint)cvt_i32({})", fs(0)),
             "v_cvt_rpi_i32_f32" => format!("(uint)cvt_i32(floor({} + 0.5f))", fs(0)),
             "v_cvt_flr_i32_f32" => format!("(uint)cvt_i32(floor({}))", fs(0)),
+            // bits 3:0 as a signed 4-bit number, in sixteenths (-0.5 .. 0.4375); bits 31:4 ignored
+            "v_cvt_off_f32_i4" => fr(format!("(float)((int)({a} << 28) >> 28) * 0.0625f")),
             "v_cvt_f32_ubyte0" => fr(format!("(float)({a} & 0xFFu)")),
             "v_cvt_f32_ubyte1" => fr(format!("(float)(({a} >> 8) & 0xFFu)")),
             "v_cvt_f32_ubyte2" => fr(format!("(float)(({a} >> 16) & 0xFFu)")),
@@ -3987,6 +4002,7 @@ impl Em {
             "v_subrev_f32" => fr(format!("{} - {}", fs(1), fs(0))),
             "v_mul_f32" => fr(format!("{} * {}", fs(0), fs(1))),
             "v_mul_legacy_f32" => fr(format!("mul_legacy({}, {})", fs(0), fs(1))),
+            "v_mullit_f32" => fr(format!("mullit({}, {}, {})", fs(0), fs(1), fs(2))),
             "v_min_f32" => fr(format!("min({}, {})", fs(0), fs(1))),
             "v_max_f32" => fr(format!("max({}, {})", fs(0), fs(1))),
             "v_fmac_f32" => fr(format!("mad({}, {}, asfloat({cur}))", fs(0), fs(1))),
@@ -4615,6 +4631,33 @@ impl Em {
                     self.line(&format!("{t} = select(and(xcl_hw32, {t}_l >= 32u), {c:#010x}u, {t});"));
                 }
                 self.line(&format!("{t} = select(lanebit_at({el}, {eh}, {t}_l), {t}, 0u);"));
+                let dst = Dst::V(f("VDST"));
+                self.write32(&dst, &t);
+                return Ok(());
+            }
+            // forward permute: each active lane sends DATA0 to lane ((ADDR + offset) >> 2) & 31
+            // of its own 32-lane half, in wave64 too: on RDNA2 it never crosses the halves
+            // (measured in native wave64 and wave32 on gfx1036, and in #925). Of several
+            // senders to one lane the highest wins; an active lane nobody sends to gets 0; no
+            // LDS memory is used. Each receiver looks at the 32 senders of its half in lane
+            // order, so the split wave64 form needs no exchange (`rla_half_fn`, as ds_swizzle).
+            // After #925 by @maximecmb.
+            "ds_permute_b32" => {
+                if self.opt.wave64 && self.opt.split_wave64 && matches!(self.opt.mode, Mode::Vertex(_) | Mode::Pixel(_)) {
+                    // a 32-lane wave stands for a console wave whose lanes 32..63 do not exist,
+                    // and `upper_lanes` does not model this instruction's writes to them
+                    return Err("ds_permute_b32 in a wave64 VS / PS that may run in 32-lane waves");
+                }
+                let (a, v) = (self.vreg(f("ADDR")), self.vreg(f("DATA0")));
+                let (el, eh) = (self.sreg(126), self.sreg(127));
+                let eh = if self.opt.wave64 { eh } else { "0u".into() };
+                let rla = self.rla_half_fn();
+                self.line(&format!("uint {t}_a = {a} + {off16}u;"));
+                self.line(&format!("uint {t} = 0u, {t}_h = lane_id & 0x20u;"));
+                self.line(&format!("[loop] for (uint {t}_k = 0u; {t}_k < 32u; {t}_k++) {{"));
+                self.line(&format!("    uint {t}_s = {t}_h | {t}_k, {t}_sa = {rla}({t}_a, {t}_s), {t}_sd = {rla}({v}, {t}_s);"));
+                self.line(&format!("    if (lanebit_at({el}, {eh}, {t}_s) && (({t}_sa >> 2) & 31u) == (lane_id & 31u)) {t} = {t}_sd;"));
+                self.line("}");
                 let dst = Dst::V(f("VDST"));
                 self.write32(&dst, &t);
                 return Ok(());
@@ -5851,7 +5894,10 @@ fn rmw32(op: &str, at: &At, v: &str, v2: &str, old: &str, t: &str) -> Option<Str
     };
     Some(match op {
         "add" | "add_u32" => direct("InterlockedAdd", v),
-        "sub" | "sub_u32" => direct("InterlockedAdd", &format!("(0u - {v})")),
+        "sub" => direct("InterlockedAdd", &format!("(0u - {v})")),
+        // LDS: NVIDIA's Blackwell drivers refuse a pipeline (E_OUTOFMEMORY) with a group-shared
+        // add of a negated value. The wave op is always 0; it hides the negation from the driver
+        "sub_u32" => direct("InterlockedAdd", &format!("((0u - {v}) | WaveActiveBitOr(0u))")),
         "and" | "and_b32" => direct("InterlockedAnd", v),
         "or" | "or_b32" => direct("InterlockedOr", v),
         "xor" | "xor_b32" => direct("InterlockedXor", v),
@@ -6264,10 +6310,27 @@ uint fmt_comp(uint4 r, uint info, uint c) {
     return select(c >= n, select(c == 3u, select(isint, 1u, 0x3F800000u), 0u), res);
 }
 // image_bvh(64)_intersect_ray: type = node & 7, at = low 32 bits of base + (node & ~7) * 8.
-// box32 (5) / box16 (4): 4 child ids + boxes → hit children (closest first when sorting),
-// misses 0xFFFFFFFF; triangle (0..3): (t numerator, denominator, i, j numerators), miss t = inf;
+// box32 (5) / box16 (4): 4 child ids + boxes (expanded by `grow` ULPs) → hit children (closest first when sorting),
+// misses 0xFFFFFFFF; triangle (0..3): mode 1 = (t numerator, denominator, i, j numerators),
+// mode 0 = (t numerator, denominator, triangle_id + type, hit_status), miss t = inf;
+// NaN in origin/dir/inv/tmax or Inf in origin inactivates the ray;
 // instance / AABB nodes are left to the shader (all 0xFFFFFFFF).
-uint4 bvh_intersect(uint type, uint at, float tmax, float3 o, float3 d, float3 inv, bool sort) {
+float bvh_grow_hi(float x, uint g) {
+    uint u = asuint(x);
+    uint mag = u & 0x7FFFFFFFu;
+    if (g == 0u || mag >= 0x7F800000u) return x;
+    bool neg = (u & 0x80000000u) != 0u && mag != 0u;
+    uint res = neg ? (mag > g ? (0x80000000u | (mag - g)) : (g - mag)) : min(mag + g, 0x7F800000u);
+    return asfloat(res);
+}
+float bvh_grow_lo(float x, uint g) {
+    return g == 0u ? x : -bvh_grow_hi(-x, g);
+}
+uint4 bvh_intersect(uint type, uint at, float tmax, float3 o, float3 d, float3 inv, bool sort, uint grow, bool tri_ret) {
+    bool bad_ray = any(isnan(o)) || any(isinf(o)) || any(isnan(d)) || any(isnan(inv)) || isnan(tmax);
+    if (bad_ray) {
+        return type <= 3u ? uint4(0x7F800000u, asuint(1.0f), 0u, 0u) : uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+    }
     if (type == 4u || type == 5u) {
         uint4 child = mem.Load4(at);
         float tn[4]; uint id[4];
@@ -6276,13 +6339,15 @@ uint4 bvh_intersect(uint type, uint at, float tmax, float3 o, float3 d, float3 i
             float3 mn, mx;
             if (type == 5u) { mn = asfloat(mem.Load3(at + 16u + 24u * k)); mx = asfloat(mem.Load3(at + 28u + 24u * k)); }
             else { uint3 h = mem.Load3(at + 16u + 12u * k); mn = float3(f16tof32(h.x), f16tof32(h.x >> 16), f16tof32(h.y)); mx = float3(f16tof32(h.y >> 16), f16tof32(h.z), f16tof32(h.z >> 16)); }
-            float3 t1 = (mn - o) * inv, t2 = (mx - o) * inv;
-            bool3 in_slab = and(o >= mn, o <= mx);
+            bool valid = and(child[k] != 0xFFFFFFFFu, all(mn <= mx));
+            float3 gmn = float3(bvh_grow_lo(mn.x, grow), bvh_grow_lo(mn.y, grow), bvh_grow_lo(mn.z, grow));
+            float3 gmx = float3(bvh_grow_hi(mx.x, grow), bvh_grow_hi(mx.y, grow), bvh_grow_hi(mx.z, grow));
+            float3 t1 = (gmn - o) * inv, t2 = (gmx - o) * inv;
+            bool3 in_slab = and(o >= gmn, o <= gmx);
             float3 lo = select(isinf(inv), select(in_slab, ninf, pinf), min(t1, t2));
             float3 hi = select(isinf(inv), select(in_slab, pinf, ninf), max(t1, t2));
             float a = max(max(lo.x, lo.y), lo.z);
             float b = min(min(hi.x, hi.y), hi.z);
-            bool valid = and(child[k] != 0xFFFFFFFFu, all(mn <= mx));
             bool hit = and(and(valid, a <= b), and(b >= 0.0f, a <= tmax));
             tn[k] = hit ? a : asfloat(0x7F800000u);
             id[k] = hit ? child[k] : 0xFFFFFFFFu;
@@ -6311,8 +6376,11 @@ uint4 bvh_intersect(uint type, uint at, float tmax, float3 o, float3 d, float3 i
         bool hit = det > 0.0f ? (i >= 0.0f && j >= 0.0f && i + j <= det) : (det < 0.0f && i <= 0.0f && j <= 0.0f && i + j >= det);
         // barycentrics back to the original vertex order: triangle id @60, per triangle I / J source
         uint4 bc = asuint(float4(det - i - j, i, j, 0.0f));
-        uint tid = mem.Load(at + 60u) >> (8u * type);
-        return hit ? uint4(asuint(t), asuint(det), pick4(bc, tid & 3u), pick4(bc, (tid >> 2) & 3u)) : uint4(0x7F800000u, asuint(1.0f), 0u, 0u);
+        uint tw = mem.Load(at + 60u);
+        uint tid = tw >> (8u * type);
+        uint w2 = tri_ret ? pick4(bc, tid & 3u) : (tw + type);
+        uint w3 = tri_ret ? pick4(bc, (tid >> 2) & 3u) : 1u;
+        return hit ? uint4(asuint(t), asuint(det), w2, w3) : uint4(0x7F800000u, asuint(1.0f), 0u, 0u);
     }
     return uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
 }
@@ -6329,7 +6397,10 @@ uint fmt_encode(uint x, uint info, uint c) {
     float maxu = w >= 32u ? 4294967295.0f : (float)((1u << w) - 1u);
     float maxs = w >= 32u ? 2147483647.0f : (float)((1u << (w - 1u)) - 1u);
     if (ty == 0u) return (uint)round(saturate(f) * maxu);
-    if (ty == 1u) return (uint)(int)round((isnan(f) ? 0.0f : clamp(f, -1.0f, 1.0f)) * maxs);
+    // SNORM to nearest even, but a 2-bit component (+-1 / 0) rounds a half away from zero
+    // (RDNA2: 0.5 stores 1, -0.5 stores -1). Its magnitude is at most 1, so compare it with 0.5 directly:
+    // floor(abs(sn) + 0.5f) would store 1 for 0.49999997 (the f32 sum rounds to 1.0)
+    if (ty == 1u) { float sn = (isnan(f) ? 0.0f : clamp(f, -1.0f, 1.0f)) * maxs; return (uint)(int)(w == 2u ? (abs(sn) >= 0.5f ? (sn < 0.0f ? -1.0f : 1.0f) : 0.0f) : round(sn)); }
     if (ty == 2u) return (uint)f;
     if (ty == 3u) return (uint)(int)f;
     if (ty == 4u) return w >= 32u ? x : min(x, (1u << w) - 1u);
@@ -6357,6 +6428,29 @@ void st_bytes(uint a, uint4 r, uint n) {
     uint m = n >= 4u ? 0xFFFFFFFFu : ((1u << (8u * n)) - 1u);
     st_part(b, m << s, r.x << s);
     if (s != 0u && s + 8u * n > 32u) st_part(b + 4u, m >> (32u - s), r.x >> (32u - s));
+}
+// code / (2^w - 1) as f16, rounded once to nearest (RDNA2's D16 of UNORM / SNORM data): the
+// binary expansion repeats the w-bit code, so p (its first 32 bits) decides the rounding, and a
+// tie cannot happen. f32tof16 of the decoded f32 rounds twice, the second time toward zero.
+uint norm16_rep(uint y, uint w) {
+    uint d = (1u << w) - 1u;
+    if (y == 0u) return 0u;
+    if (y >= d) return 0x3C00u;
+    uint p = (uint)(((uint64_t)y << 32) / (uint64_t)d);
+    uint lz = 31u - firstbithigh(p);
+    int e = 14 - (int)lz;
+    if (e >= 1) { uint b = (p << lz) >> 20; return ((uint)(e - 1) << 10) + (b >> 1) + (b & 1u); }
+    return (p >> 8) + ((p >> 7) & 1u);
+}
+// a D16 format load's non-integer channel x (decoded f32 bits) of DST_SEL sel
+uint d16_fmt(uint x, uint sel, uint info) {
+    uint ty = (info >> 3) & 7u;
+    uint w = (info >> (8u + 6u * ((sel - 4u) & 3u))) & 63u;
+    if (ty > 1u || sel < 4u || w < 2u || w > 16u) return f16_rtz(asfloat(x));
+    float f = asfloat(x);
+    if (ty == 0u) return norm16_rep((uint)round(saturate(f) * (float)((1u << w) - 1u)), w);
+    uint h = norm16_rep((uint)round(min(abs(f), 1.0f) * (float)((1u << (w - 1u)) - 1u)), w - 1u);
+    return h | select(f < 0.0f, 0x8000u, 0u);
 }
 uint dst_sel(uint4 c, uint sel, bool isint) { return select(sel == 0u, 0u, select(sel == 1u, select(isint, 1u, 0x3F800000u), pick4(c, (sel - 4u) & 3u))); }
 "#;
@@ -6795,6 +6889,8 @@ uint lanemask_lt_lo() { return lane_id >= 32u ? 0xFFFFFFFFu : (lane_id == 0u ? 0
 uint lanemask_lt_hi() { return lane_id <= 32u ? 0u : (0xFFFFFFFFu >> (64u - lane_id)); }
 uint wqm(uint m) { uint q = m | (m >> 1); q = q | (q >> 2); q &= 0x11111111u; return q * 15u; }
 float mul_legacy(float a, float b) { return select(or(a == 0.0f, b == 0.0f), 0.0f, a * b); }
+// v_mullit_f32 as RDNA2 runs it: -MAX_FLOAT when c is not above +0 (or NaN) or b is -MAX_FLOAT, -inf or NaN; else a * b with 0 * anything = +0
+float mullit(float a, float b, float c) { uint ub = asuint(b); bool m = (asuint(c) - 1u) >= 0x7F800000u || ub == 0xFF7FFFFFu || ub == 0xFF800000u || (ub & 0x7FFFFFFFu) > 0x7F800000u; return select(m, asfloat(0xFF7FFFFFu), mul_legacy(a, b)); }
 uint absd8(uint a, uint b, uint k) { uint x = (a >> k) & 0xFFu; uint y = (b >> k) & 0xFFu; return max(x, y) - min(x, y); }
 uint absd16(uint a, uint b, uint k) { uint x = (a >> k) & 0xFFFFu; uint y = (b >> k) & 0xFFFFu; return max(x, y) - min(x, y); }
 uint sad_u8(uint a, uint b) { return absd8(a, b, 0u) + absd8(a, b, 8u) + absd8(a, b, 16u) + absd8(a, b, 24u); }
@@ -6807,6 +6903,10 @@ uint sat_i32(int64_t r) { return select(r > (int64_t)0x7FFFFFFF, 0x7FFFFFFFu, se
 float div_fixup(float q, float d, float n) { return select(or(or(isnan(d), isnan(n)), or(d == 0.0f, or(isinf(d), isinf(n)))), n / d, q); }
 float fma_legacy(float a, float b, float c) { return (a == 0.0f || b == 0.0f) ? c : mad(a, b, c); }
 float mad_nf(float a, float b, float c) { precise float p = a * b; precise float r = p + c; return r; }
+// DXC fast math may erase -0 in an f16 product. Restore its sign from the operand bits only if the rounded result is zero.
+uint f16_mul_zero_sign(uint r, uint a, uint b, uint flip) {
+    return (r & 0x7FFFu) == 0u ? ((a ^ b ^ flip) & 0x8000u) : r;
+}
 // IEEE-754 binary32 -> binary16 under RDNA2 MODE[3:2]: 0 = RNE, 1 = +inf, 2 = -inf, 3 = RTZ.
 uint f32_to_f16_rm(float f, uint rm) {
     uint x = asuint(f);

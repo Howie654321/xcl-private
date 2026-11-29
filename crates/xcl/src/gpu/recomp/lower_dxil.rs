@@ -260,7 +260,14 @@ impl Ir for DxilIr {
     /// doesn't know). A register it touches that is neither an input nor an output refuses the
     /// instruction: `Lw` would read that register's value at the program's start. Blocks it makes
     /// (a guarded access, the memory window switch) end the `Ir` block in the last of them.
-    fn foreign(&mut self, d: &Decoded, guard: Value, inputs: &[(Var, Value)], outputs: &[Var]) -> Result<Vec<Value>, String> {
+    fn foreign(
+        &mut self,
+        d: &Decoded,
+        guard: Value,
+        mask: Option<(Value, Value)>,
+        inputs: &[(Var, Value)],
+        outputs: &[Var],
+    ) -> Result<Vec<Value>, String> {
         use crate::gpu::dxil::lower::{VAR_BUDGET, VAR_SCC, VAR_VGPR};
         let var = |v: Var| match v {
             Var::S(r) => r as u32,
@@ -278,7 +285,7 @@ impl Ir for DxilIr {
         // form a ballot of this half is enough, and an exchange there would wait at a barrier
         // for a half that is elsewhere when only one half reaches this block
         self.lw.local_masks = true;
-        let r = self.lw.inst_guarded(d, guard, None);
+        let r = self.lw.inst_guarded(d, guard, mask);
         self.lw.local_masks = false;
         let used = std::mem::replace(&mut self.lw.init.touched, before);
         self.lw.init.touched.extend(&used);
@@ -427,6 +434,23 @@ pub fn enabled() -> bool {
     std::env::var("XCL_PER_LANE").is_ok_and(|v| v == "1")
 }
 
+/// Decoded instruction count at which `compute_with` leaves a compute program to #1426's
+/// compact form (matches `dxil::compact::large`'s 20,000-instruction threshold): the per-lane
+/// form has no compact loop-switch lowering, so giant programs expand to multi-megabyte DXIL
+/// that can OOM driver compilers.
+pub const MAX_INSTS: usize = 20_000;
+
+/// Maximum emitted DXIL container size (bytes) accepted from `compute_with` before falling
+/// back to #1426 (1 MiB).
+pub const MAX_DXIL_BYTES: usize = 1 << 20;
+
+fn check_dxil_size(dxil_bytes: usize) -> Result<(), String> {
+    if dxil_bytes > MAX_DXIL_BYTES {
+        return Err(format!("per-lane DXIL too large ({dxil_bytes} B > {MAX_DXIL_BYTES} B)"));
+    }
+    Ok(())
+}
+
 /// A compute program in its per-lane form with the runtime's options `o` (`pso::direct_compute`):
 /// the container and its static samplers.
 pub fn compute_with(code: &[u8], cs: &super::CsInterface, o: KernelOptions) -> Result<crate::gpu::dxil::kernel::Kernel, String> {
@@ -437,13 +461,16 @@ pub fn compute_with(code: &[u8], cs: &super::CsInterface, o: KernelOptions) -> R
         off += d.len;
         insts.push(d);
     }
+    if insts.len() >= MAX_INSTS {
+        return Err(format!("program too large for the per-lane form ({} instructions >= {MAX_INSTS})", insts.len()));
+    }
     crate::gpu::rdna2::resolve_far_jumps(&mut insts);
     if o.wave64 && o.split {
         refuse_split_real_lds(&insts)?;
     }
     // as `kernel::translate_entry`: a thread with a large stack, a panic is a refusal
     let cs = cs.clone();
-    std::thread::Builder::new()
+    let k = std::thread::Builder::new()
         .name("xcl-per-lane".into())
         .stack_size(256 << 20)
         .spawn(move || {
@@ -455,7 +482,9 @@ pub fn compute_with(code: &[u8], cs: &super::CsInterface, o: KernelOptions) -> R
         .map_err(|e| {
             let msg = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
             format!("the per-lane lowering panicked: {msg}")
-        })?
+        })??;
+    check_dxil_size(k.dxil.len())?;
+    Ok(k)
 }
 
 #[cfg(test)]
@@ -519,6 +548,97 @@ mod tests {
         for l in 0..32 {
             assert_eq!(out.vgpr[l][2], if l < 16 { 7 } else { 0 }, "lane {l}");
         }
+    }
+
+    /// A bridged non-CMPX `V_CMP_*` (e.g. `V_CMP_LT_F32` in VOPC or VOP3) must clear its
+    /// destination bit in lanes outside EXEC, matching RDNA2 hardware and the HLSL path (#2458).
+    #[test]
+    fn a_bridged_v_cmp_clears_inactive_lanes_outside_exec() {
+        const F15: u64 = 15.0f32.to_bits() as u64;
+        const F31: u64 = 31.0f32.to_bits() as u64;
+        const F7: u64 = 7.0f32.to_bits() as u64;
+        // Kernel wave32: EXEC = lanes 0..15, then bridged VOPC and VOP3 float compares whose
+        // predicate holds in inactive lanes 16..31 (and for VOP3 also in active lanes 8..15).
+        let kernel_lines: &[I] = &[
+            ("V_CVT_F32_U32", "ENC_VOP1", &[("VDST", 1), ("SRC0", V)]),
+            ("V_CMP_GT_U32", "ENC_VOPC", &[("SRC0", 144), ("VSRC1", 0)]),
+            ("S_AND_SAVEEXEC_B32", "ENC_SOP1", &[("SDST", 0), ("SSRC0", 106)]),
+            ("V_CMP_LT_F32", "ENC_VOPC", &[("SRC0", 255), ("VSRC1", 1), ("LITERAL", F15)]),
+            ("V_CMP_LT_F32", "ENC_VOP3", &[("VDST", 4), ("SRC0", 255), ("SRC1", V + 1), ("LITERAL", F7)]),
+            ("S_OR_B32", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 126), ("SSRC1", 0)]),
+            ENDPGM,
+        ];
+        // Compute wave_branches (wave32 and split wave64): narrowed EXEC + bridged `V_CMP_LT_F32`
+        // false in all active lanes and true in all inactive lanes -> `S_CBRANCH_VCCZ` must be taken.
+        let branch_prog = |w64: bool| -> Vec<I> {
+            let (cut_cmp, fcmp, save, restore): (I, I, &str, &str) = if w64 {
+                (
+                    ("V_CMP_GT_U32", "ENC_VOPC", &[("SRC0", 160), ("VSRC1", 0)]),
+                    ("V_CMP_LT_F32", "ENC_VOPC", &[("SRC0", 255), ("VSRC1", 1), ("LITERAL", F31)]),
+                    "S_AND_SAVEEXEC_B64",
+                    "S_OR_B64",
+                )
+            } else {
+                (
+                    ("V_CMP_GT_U32", "ENC_VOPC", &[("SRC0", 144), ("VSRC1", 0)]),
+                    ("V_CMP_LT_F32", "ENC_VOPC", &[("SRC0", 255), ("VSRC1", 1), ("LITERAL", F15)]),
+                    "S_AND_SAVEEXEC_B32",
+                    "S_OR_B32",
+                )
+            };
+            vec![
+                ("V_CVT_F32_U32", "ENC_VOP1", &[("VDST", 1), ("SRC0", V)]),
+                ("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 129)]),
+                cut_cmp,
+                (save, "ENC_SOP1", &[("SDST", 0), ("SSRC0", 106)]),
+                fcmp,
+                ("S_CBRANCH_VCCZ", "ENC_SOPP", &[("SIMM16", 1)]),
+                ("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 137)]),
+                (restore, "ENC_SOP2", &[("SDST", 126), ("SSRC0", 126), ("SSRC1", 0)]),
+                ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 130), ("VSRC1", 0)]),
+                ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 3), ("DATA", 2), ("SADDR", 125)]),
+                ENDPGM,
+            ]
+        };
+
+        let (k_dxil, _) = super::kernel(&decode(kernel_lines), false).unwrap_or_else(|e| panic!("{e}"));
+        let mut cs32 = compute_cs();
+        cs32.threads = [32, 1, 1];
+        let b32_lines = branch_prog(false);
+        let b32_dxil = super::compute(&decode(&b32_lines), &cs32, false).unwrap_or_else(|e| panic!("{e}"));
+        let mut cs64 = compute_cs();
+        cs64.threads = [64, 1, 1];
+        let b64_lines = branch_prog(true);
+        let b64_dxil = super::compute_split(&decode(&b64_lines), &cs64).unwrap_or_else(|e| panic!("{e}"));
+        if crate::gpu::dxil::validate::validator_supported() {
+            crate::gpu::dxil::validate::validate(&k_dxil).unwrap();
+            crate::gpu::dxil::validate::validate(&b32_dxil).unwrap();
+            crate::gpu::dxil::validate::validate(&b64_dxil).unwrap();
+        }
+        if !gpu() {
+            return;
+        }
+        let (s, v) = state(32);
+        let mut st = runner::KernelState::default();
+        st.sgpr.copy_from_slice(&s);
+        for (l, regs) in v.iter().enumerate() {
+            st.vgpr[l][..regs.len()].copy_from_slice(regs);
+        }
+        let direct = runner::run(&k_dxil, &st, &[]).unwrap();
+        assert_eq!(direct.sgpr[106], 0x0000_0000, "vcc must clear inactive lanes 16..31");
+        assert_eq!(direct.sgpr[4], 0x0000_FF00, "VOP3 s4 must clear inactive lanes 16..31");
+        assert_eq!(direct.sgpr[126], u32::MAX, "exec restored");
+        if dxc::location().is_ok() {
+            let bytes: Vec<u8> = kernel_lines.iter().flat_map(encode_line).collect();
+            let t = translate(&bytes, &Options { wave64: false, ..Default::default() }).unwrap();
+            assert!(t.complete(), "{:?}", t.unsupported_why);
+            let hlsl = runner::run(&dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap(), &st, &[]).unwrap();
+            assert_eq!((direct.sgpr[106], direct.sgpr[4], direct.sgpr[126]), (hlsl.sgpr[106], hlsl.sgpr[4], hlsl.sgpr[126]));
+        }
+        let out32 = runner::dispatch(&b32_dxil, [1, 1, 1], &[], &[0; 32]).unwrap();
+        assert_eq!(&out32[..32], &[1; 32], "wave32 s_cbranch_vccz must be taken when only inactive lanes match");
+        let out64 = runner::dispatch(&b64_dxil, [1, 1, 1], &[], &[0; 64]).unwrap();
+        assert_eq!(&out64[..64], &[1; 64], "split wave64 s_cbranch_vccz must be taken when only inactive lanes match");
     }
 
     #[test]
@@ -1024,6 +1144,74 @@ mod tests {
         }
     }
 
+    /// Bridged DPP16 / DPP8 instructions (non-native VALU ops such as float ops, and DPP source
+    /// modifiers) receive the per-lane active mask and agree with HLSL on wave32 and wave64,
+    /// including under narrowed EXEC where inactive source lanes must not be read.
+    #[test]
+    fn bridged_dpp_agrees_with_hlsl_on_the_gpu() {
+        if !gpu() {
+            return;
+        }
+        if dxc::location().is_err() {
+            runner::skip_test("no DXC");
+            return;
+        }
+        let wave64_ok = runner::wave64_supported() == Ok(true);
+        for w64 in [false, true] {
+            let lanes = if w64 { 64 } else { 32 };
+            if w64 && !wave64_ok {
+                runner::skip_test("bridged_dpp, wave64: no wave64");
+                continue;
+            }
+            let saveexec = if w64 { "S_AND_SAVEEXEC_B64" } else { "S_AND_SAVEEXEC_B32" };
+            let movexec = if w64 { "S_MOV_B64" } else { "S_MOV_B32" };
+            let lines: &[I] = &[
+                // v1 = (float)(v0 + 1); v2..v7 seeded so BOUND_CTRL=0 / row_mask preservation is checked
+                ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 129), ("VSRC1", 0)]),
+                ("V_CVT_F32_U32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 257)]),
+                ("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 242)]),
+                ("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 242)]),
+                ("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 242)]),
+                ("V_MOV_B32", "ENC_VOP1", &[("VDST", 5), ("SRC0", 242)]),
+                ("V_MOV_B32", "ENC_VOP1", &[("VDST", 6), ("SRC0", 242)]),
+                ("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 242)]),
+                // DPP16 float add (row_shr:1, BOUND_CTRL=1)
+                ("V_ADD_F32", "VOP2_VOP_DPP16", &[("VDST", 2), ("SRC0", 0xFA), ("VSRC0", 1), ("VSRC1", 1), ("DPP_CTRL", 0x111), ("ROW_MASK", 0xF), ("BANK_MASK", 0xF), ("BOUND_CTRL", 1)]),
+                // DPP16 float max with SRC0_NEG=1, quad_perm [3,2,1,0], ROW_MASK=0xA, BOUND_CTRL=0
+                ("V_MAX_F32", "VOP2_VOP_DPP16", &[("VDST", 3), ("SRC0", 0xFA), ("VSRC0", 1), ("VSRC1", 1), ("DPP_CTRL", 0x1B), ("SRC0_NEG", 1), ("ROW_MASK", 0xA), ("BANK_MASK", 0xF), ("BOUND_CTRL", 0)]),
+                // DPP8 float add (FI=0, reversed 8-lane perm)
+                ("V_ADD_F32", "VOP2_VOP_DPP8", &[("VDST", 4), ("SRC0", 0xE9), ("VSRC0", 1), ("VSRC1", 1), ("LANE_SEL_0", 7), ("LANE_SEL_1", 6), ("LANE_SEL_2", 5), ("LANE_SEL_3", 4), ("LANE_SEL_4", 3), ("LANE_SEL_5", 2), ("LANE_SEL_6", 1), ("LANE_SEL_7", 0)]),
+                // Narrow EXEC to even lanes only: source lane (l - 1) is inactive in EXEC
+                ("V_AND_B32", "ENC_VOP2", &[("VDST", 8), ("SRC0", 129), ("VSRC1", 0)]),
+                ("V_CMP_EQ_U32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 8)]),
+                (saveexec, "ENC_SOP1", &[("SDST", 4), ("SSRC0", 106)]),
+                ("V_ADD_F32", "VOP2_VOP_DPP16", &[("VDST", 5), ("SRC0", 0xFA), ("VSRC0", 1), ("VSRC1", 1), ("DPP_CTRL", 0x111), ("ROW_MASK", 0xF), ("BANK_MASK", 0xF), ("BOUND_CTRL", 0)]),
+                ("V_ADD_F32", "VOP2_VOP_DPP16", &[("VDST", 6), ("SRC0", 0xFA), ("VSRC0", 1), ("VSRC1", 1), ("DPP_CTRL", 0x111), ("ROW_MASK", 0xF), ("BANK_MASK", 0xF), ("BOUND_CTRL", 1)]),
+                ("V_ADD_F32", "VOP2_VOP_DPP8", &[("VDST", 7), ("SRC0", 0xE9), ("VSRC0", 1), ("VSRC1", 1), ("LANE_SEL_0", 7), ("LANE_SEL_1", 6), ("LANE_SEL_2", 5), ("LANE_SEL_3", 4), ("LANE_SEL_4", 3), ("LANE_SEL_5", 2), ("LANE_SEL_6", 1), ("LANE_SEL_7", 0)]),
+                (movexec, "ENC_SOP1", &[("SDST", 126), ("SSRC0", 4)]),
+                ("S_ENDPGM", "ENC_SOPP", &[]),
+            ];
+            let (s, v) = state(lanes);
+            let mut st = runner::KernelState::default();
+            st.sgpr.copy_from_slice(&s);
+            for (l, regs) in v.iter().enumerate() {
+                st.vgpr[l][..regs.len()].copy_from_slice(regs);
+            }
+            let bytes: Vec<u8> = lines.iter().flat_map(encode_line).collect();
+            let t = translate(&bytes, &Options { wave64: w64, ..Default::default() }).unwrap();
+            assert!(t.complete(), "wave{lanes}: {:?}", t.unsupported_why);
+            let hlsl = runner::run(&dxc::compile(&t.hlsl, "main", "cs_6_6", &["-Gis"]).unwrap(), &st, &[]).unwrap();
+            let insts = decode(lines);
+            let (dxil, _) = super::kernel(&insts, w64).unwrap_or_else(|e| panic!("wave{lanes}: {e}"));
+            let direct = runner::run(&dxil, &st, &[]).unwrap();
+            for l in 0..lanes {
+                for r in 1..=7 {
+                    assert_eq!(direct.vgpr[l][r], hlsl.vgpr[l][r], "wave{lanes}: lane {l} v{r}: {:#x} vs {:#x}", direct.vgpr[l][r], hlsl.vgpr[l][r]);
+                }
+            }
+        }
+    }
+
     /// With the runtime's four memory windows (`compute_with`), the memory instructions go
     /// through #1426's window switch (blocks of its own in the `Ir` block) and the program
     /// still gives the CPU lowering's memory.
@@ -1276,5 +1464,25 @@ mod tests {
                 assert_eq!(gpu[g * 128 + l], if (1..32).contains(&l) { 5 } else { 0 }, "group {g}, lane {l}");
             }
         }
+    }
+
+    #[test]
+    fn compute_with_refuses_giant_programs_for_compact_fallback() {
+        let mut cs = compute_cs();
+        cs.threads = [64, 1, 1];
+        let nop = crate::gpu::rdna2::encode("S_NOP", "ENC_SOPP", &[("SIMM16", 0)], None).unwrap();
+        let end = crate::gpu::rdna2::encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap();
+        let mut code = Vec::with_capacity(super::MAX_INSTS * 4);
+        for _ in 0..super::MAX_INSTS - 1 {
+            code.extend_from_slice(&nop);
+        }
+        code.extend_from_slice(&end);
+        let o = super::KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+        let err = super::compute_with(&code, &cs, o).err().expect("program at MAX_INSTS must be refused");
+        assert!(err.contains("program too large for the per-lane form"), "unexpected error: {err}");
+
+        assert!(super::check_dxil_size(super::MAX_DXIL_BYTES).is_ok());
+        let err_sz = super::check_dxil_size(super::MAX_DXIL_BYTES + 1).unwrap_err();
+        assert!(err_sz.contains("per-lane DXIL too large"), "unexpected error: {err_sz}");
     }
 }

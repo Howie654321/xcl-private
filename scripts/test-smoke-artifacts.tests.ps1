@@ -10,10 +10,22 @@ $runDir = Join-Path $fixture 'run'
 $null = New-Item -ItemType Directory -Path $runDir
 $mockLog = Join-Path $runDir 'mock.log'
 $mockReport = Join-Path $runDir 'report.json'
+$childEnvironment = Join-Path $runDir 'environment.txt'
 $outDir1 = Join-Path $fixture 'artifacts1'
 $outDir2 = Join-Path $fixture 'artifacts2'
+$previousEnvironment = @{}
+$callerEnvironment = @{
+    XCL_PREPARE = '1'
+    XCL_NETWORK = '1'
+    XCL_RUN_SECONDS = '777'
+    XCL_ACTIVITY = '0'
+}
 
 try {
+    foreach ($name in $callerEnvironment.Keys) {
+        $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
+        [Environment]::SetEnvironmentVariable($name, $callerEnvironment[$name])
+    }
     # Generate mock log and report
     @"
 [00:00:01] activity (2 s): 30 presents
@@ -30,6 +42,7 @@ try {
     @"
 @echo off
 echo Running mock game...
+echo %XCL_PREPARE%,%XCL_NETWORK%,%XCL_RUN_SECONDS%,%XCL_ACTIVITY% >"$childEnvironment"
 echo Log: $mockLog
 exit /b 0
 "@ | Set-Content -LiteralPath $mockXcl -Encoding Ascii
@@ -37,6 +50,14 @@ exit /b 0
     # Run 1: with report.json present
     $output1 = & $runner -Game $gameDir -Xcl $mockXcl -Seconds 5 -OutDir $outDir1 -Title 'MockRun1'
     if ($LASTEXITCODE -ne 0) { throw "smoke.ps1 exited with code $LASTEXITCODE on run 1" }
+    if ((Get-Content -LiteralPath $childEnvironment -Raw).Trim() -ne '0,0,5,1') {
+        throw 'smoke did not pass the intended prepare, network, run timer and activity settings to the child'
+    }
+    foreach ($name in $callerEnvironment.Keys) {
+        if ([Environment]::GetEnvironmentVariable($name) -ne $callerEnvironment[$name]) {
+            throw "smoke changed the caller's $name value"
+        }
+    }
 
     if (-not (Test-Path (Join-Path $outDir1 'xcl.log'))) { throw 'run 1 did not preserve xcl.log' }
     if (-not (Test-Path (Join-Path $outDir1 'report.json'))) { throw 'run 1 did not preserve report.json' }
@@ -56,6 +77,9 @@ exit /b 0
     Remove-Item -LiteralPath $mockReport -Force
     $output2 = & $runner -Game $gameDir -Xcl $mockXcl -Seconds 10 -OutDir $outDir1 -Title 'MockRun2'
     if ($LASTEXITCODE -ne 0) { throw "smoke.ps1 exited with code $LASTEXITCODE on run 2" }
+    if ((Get-Content -LiteralPath $childEnvironment -Raw).Trim() -ne '0,0,10,1') {
+        throw 'smoke did not set the second child run timer'
+    }
 
     if (-not (Test-Path (Join-Path $outDir1 'xcl.log'))) { throw 'run 2 did not preserve xcl.log' }
     if (Test-Path (Join-Path $outDir1 'report.json')) { throw 'run 2 did not clean up stale report.json' }
@@ -67,6 +91,13 @@ exit /b 0
 
     Write-Host "test-smoke-artifacts: all assertions passed successfully."
 } finally {
+    foreach ($name in $previousEnvironment.Keys) {
+        if ($null -eq $previousEnvironment[$name]) {
+            Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+        } else {
+            [Environment]::SetEnvironmentVariable($name, $previousEnvironment[$name])
+        }
+    }
     if (Test-Path -LiteralPath $fixture) {
         Remove-Item -LiteralPath $fixture -Recurse -Force
     }

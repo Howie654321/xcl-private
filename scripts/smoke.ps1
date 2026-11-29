@@ -8,7 +8,8 @@
 # (trimmed, UTF-8), not the name itself, so PR descriptions do not name anyone's copy of a game (#677);
 # -Title prints the given label instead. Use the same one for the main and the PR run.
 #
-# Networking is off (XCL_NETWORK=0). Build first: cargo build --release -p xcl
+# Smoke disables networking and uses the JIT path for unstaged titles. A staged pipeline corpus
+# still gates launch; test its full preparation separately. Build first: cargo build --release -p xcl
 param(
     [Parameter(Mandatory = $true)][string]$Game,
     [int]$Seconds = 60,
@@ -53,11 +54,13 @@ $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true
 $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
 $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+# Accessing EnvironmentVariables snapshots the parent environment. Set every smoke override here.
+$psi.EnvironmentVariables['XCL_PREPARE'] = '0'
+$psi.EnvironmentVariables['XCL_NETWORK'] = '0'
+$psi.EnvironmentVariables['XCL_RUN_SECONDS'] = "$Seconds"
+$psi.EnvironmentVariables['XCL_ACTIVITY'] = '1'
 $p = New-Object System.Diagnostics.Process
 $p.StartInfo = $psi
-$env:XCL_NETWORK = '0'
-$env:XCL_RUN_SECONDS = "$Seconds"
-$env:XCL_ACTIVITY = '1'
 $null = $p.Start()
 $stdoutTask = $p.StandardOutput.ReadToEndAsync()
 $stderrTask = $p.StandardError.ReadToEndAsync()
@@ -68,7 +71,6 @@ if (-not $p.WaitForExit(($Seconds + $StartupTimeoutSeconds) * 1000)) {
 $p.WaitForExit()
 $stdout = $stdoutTask.Result
 $null = $stderrTask.Result
-Remove-Item Env:XCL_RUN_SECONDS, Env:XCL_ACTIVITY
 
 $logLine = ($stdout -split "`n" | Where-Object { $_ -match '^Log:\s+(.+)$' } | Select-Object -Last 1)
 if (-not $logLine) { throw "XCL printed no log path; its output:`n$stdout" }

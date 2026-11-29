@@ -2869,7 +2869,7 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
             if super::vram::level_pages() && super::vram::has_lazy_levels(d.res.as_raw() as usize) {
                 // (the queue waits for these mappings before the copies: `vram::before_execute`
                 // below; what a level's fresh pages held is another texture's, so all of it goes up)
-                if !map_levels_with_texels(&d.res, &subresources_in(d.src, &d.tex, d.pages.as_deref())).is_empty() {
+                if !map_levels_with_texels_in(&d.res, d.src, &d.tex, d.pages.as_deref()).is_empty() {
                     changed = None;
                 }
                 unmapped = super::vram::has_unmapped_levels(d.res.as_raw() as usize);
@@ -2990,20 +2990,56 @@ pub unsafe fn upload_and_wait(dev: &ID3D12Device, queue: &ID3D12CommandQueue, re
 /// `read_committed`). It keeps no pages, reads as zeros as it would with them, and its copy goes
 /// to tiles that are not mapped, which drops it (tiled resources tier 2). Returns the levels that
 /// got pages now (`vram::map_levels`).
+unsafe fn map_levels_from_present(r: &ID3D12Resource, count: usize, present: Vec<u32>) -> Vec<u32> {
+    // a level that had texels and has none now: the title took its memory, and it gives back its
+    // pages (this upload would only have written zeros to them)
+    let zero: Vec<u32> = (0..count as u32).filter(|l| !present.contains(l)).collect();
+    super::vram::unmap_levels(r, &zero);
+    super::vram::map_levels(r, Some(&present))
+}
+
+/// (`vram::level_pages`) Like `map_levels_with_texels`, checking each level's tiled bytes in place
+/// (`Chain::level_has_nonzero` / `volume_has_nonzero`) without allocating or detiling subresources.
+unsafe fn map_levels_with_texels_in(r: &ID3D12Resource, va: usize, tex: &xg::Texture, pages: Option<&texture_upload::PageMap>) -> Vec<u32> {
+    if !super::vram::has_lazy_levels(r.as_raw() as usize) {
+        return Vec::new();
+    }
+    let Some(tex) = tex.texels() else { return Vec::new() };
+    let c = &tex.chain;
+    let (count, present) = if tex.depth > 0 {
+        let present = texture_upload::read(pages, va, tex.size() as usize, |mem| {
+            (0..c.levels.len()).filter(|&i| c.volume_has_nonzero(mem, i)).map(|i| i as u32).collect()
+        });
+        (c.levels.len(), present)
+    } else {
+        let n = tex.array as usize * c.levels.len();
+        let mut present = Vec::new();
+        for s in 0..tex.array as usize {
+            texture_upload::read(pages, va + s * c.slice_bytes, c.slice_bytes, |slice| {
+                for i in 0..c.levels.len() {
+                    if c.level_has_nonzero(slice, i, s) {
+                        present.push((s * c.levels.len() + i) as u32);
+                    }
+                }
+            });
+        }
+        (n, present)
+    };
+    map_levels_from_present(r, count, present)
+}
+
+#[cfg(test)]
 unsafe fn map_levels_with_texels(r: &ID3D12Resource, subs: &[Subresource]) -> Vec<u32> {
     if !super::vram::has_lazy_levels(r.as_raw() as usize) {
         return Vec::new();
     }
     // (one slice: its subresources are its levels)
     let present: Vec<u32> = subs.iter().enumerate().filter(|(_, s)| !all_zero(&s.data)).map(|(i, _)| i as u32).collect();
-    // a level that had texels and has none now: the title took its memory, and it gives back its
-    // pages (this upload would only have written zeros to them)
-    let zero: Vec<u32> = (0..subs.len() as u32).filter(|l| !present.contains(l)).collect();
-    super::vram::unmap_levels(r, &zero);
-    super::vram::map_levels(r, Some(&present))
+    map_levels_from_present(r, subs.len(), present)
 }
 
 /// Whether every byte of `b` is zero (eight at a time: gigabytes a second where it is).
+#[cfg(test)]
 fn all_zero(b: &[u8]) -> bool {
     let mut words = b.chunks_exact(8);
     words.all(|w| u64::from_ne_bytes(w.try_into().unwrap()) == 0) && words.remainder().iter().all(|&x| x == 0)
@@ -4000,55 +4036,68 @@ fn publish_download(download: &ReadyDownload) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Publish changed pages in contiguous writes bounded by their writable region. A failed or
-/// incomplete write leaves the fence hidden so the caller retries the download.
+/// Coalesce contiguous changed 4 KiB page slices in `old`/`new` anchored at `at`,
+/// returning `(start_offset, end_offset)` runs within `0..new.len()`.
+fn changed_page_runs(at: usize, old: &[u8], new: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut offset = 0;
+    while offset < new.len() {
+        let page_rem = 4096 - (at.wrapping_add(offset) & 4095);
+        let end = offset.saturating_add(page_rem).min(new.len());
+        if old[offset..end] != new[offset..end] {
+            if let Some(last) = runs.last_mut() {
+                if last.1 == offset {
+                    last.1 = end;
+                    offset = end;
+                    continue;
+                }
+            }
+            runs.push((offset, end));
+        }
+        offset = end;
+    }
+    runs
+}
+
+/// Write changed 4 KiB pages without faulting if the title concurrently unmaps one. Every
+/// changed page must be committed and writable; otherwise its fence remains hidden and retries.
+/// Contiguous changed pages within a VM region are coalesced into one `WriteProcessMemory` call
+/// so publishing large GPU-written textures does not pay a per-4 KiB syscall and instruction-cache
+/// flush while holding `TEXTURES`.
 unsafe fn write_changed_pages(at: usize, old: &[u8], new: &[u8]) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT,
-        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READWRITE, PAGE_WRITECOPY};
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    const PAGE: usize = 4096;
-    const WRITE_LIMIT: usize = 1 << 20;
-    const WRITABLE: u32 = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-    if old.len() != new.len() { return false; }
-    let Some(stop) = at.checked_add(new.len()) else { return false; };
-    let page_end = |address: usize| address.saturating_add(PAGE - (address & (PAGE - 1))).min(stop);
-    let changed = |start: usize, end: usize| old[start - at..end - at] != new[start - at..end - at];
-    let mut address = at;
-    let mut writable_end = at;
-    while address < stop {
-        let mut end = page_end(address);
-        if !changed(address, end) {
-            address = end;
-            continue;
-        }
-        // VirtualQuery walks to the end of a region, which can be several GiB in the title.
-        // Reuse that answer for this download and let WriteProcessMemory check each span.
-        if end > writable_end {
-            let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-            if VirtualQuery(address as *const c_void, &mut info, std::mem::size_of_val(&info)) == 0
-                || info.State != MEM_COMMIT
-                || info.Protect & WRITABLE == 0
-                || info.Protect & PAGE_GUARD != 0
+    if old.len() != new.len() { return false }
+    let proc = GetCurrentProcess();
+    let mut region_end = 0usize;
+    for (mut offset, run_end) in changed_page_runs(at, old, new) {
+        while offset < run_end {
+            let Some(address) = at.checked_add(offset) else { return false };
+            if address >= region_end {
+                let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                if VirtualQuery(address as *const c_void, &mut info, std::mem::size_of_val(&info)) == 0
+                    || info.State != MEM_COMMIT
+                    || info.Protect & 0xCC == 0
+                    || info.Protect & PAGE_GUARD != 0
+                {
+                    return false;
+                }
+                region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+                if region_end <= address {
+                    return false;
+                }
+            }
+            let chunk_end = run_end.min(region_end.saturating_sub(at));
+            let len = chunk_end - offset;
+            let mut written = 0;
+            if WriteProcessMemory(proc, address as *const c_void, new[offset..chunk_end].as_ptr() as *const c_void, len, &mut written) == 0
+                || written != len
             {
                 return false;
             }
-            writable_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
-            if end > writable_end { return false; }
+            offset = chunk_end;
         }
-        let limit = writable_end.min(address.saturating_add(WRITE_LIMIT));
-        while end < limit && end < stop {
-            let next = page_end(end);
-            if next > limit || !changed(end, next) { break; }
-            end = next;
-        }
-        let mut written = 0;
-        let bytes = &new[address - at..end - at];
-        if WriteProcessMemory(GetCurrentProcess(), address as *const c_void, bytes.as_ptr().cast(), bytes.len(), &mut written) == 0
-            || written != bytes.len() {
-            return false;
-        }
-        address = end;
     }
     true
 }
@@ -4533,10 +4582,14 @@ pub(super) mod tests {
             let _queue_uploads = DirectQueueUploads::new(&queue);
             let (item, _mem) = r8_item(&texture, 0x3C);
             own_work(|| submit_on(dev, &queue, &[item])).unwrap();
-            assert_eq!(
-                super::super::vram::waited_for_test(raw_device as usize, key),
-                mapped,
-                "the title queue's upload must wait for the page mappings made before it"
+            // Other tests and late releases map and unmap pages on the same device meanwhile, so
+            // the upload waits for the value at its submit: at least the mapping made above, and
+            // no more than the device has reached.
+            let waited = super::super::vram::waited_for_test(raw_device as usize, key);
+            let now = super::super::vram::mapping_value_for_test(raw_device as usize);
+            assert!(
+                mapped <= waited && waited <= now,
+                "the title queue's upload must wait for the page mappings made before it (made {mapped}, waited for {waited}, device at {now})"
             );
             assert_eq!(read_r8(dev, &queue, &texture), vec![0x3C; 64 * 64]);
         }
@@ -7259,5 +7312,83 @@ pub(super) mod tests {
         drop(removed);
         ON_QUEUE.lock().unwrap().remove(&first_key);
         ON_QUEUE.lock().unwrap().remove(&second_key);
+    }
+
+    #[test]
+    fn changed_page_runs_coalesces_contiguous_and_skips_unchanged() {
+        assert!(changed_page_runs(0x10000, &[], &[]).is_empty());
+        let old = vec![0u8; 4 << 12];
+        assert!(changed_page_runs(0x10000, &old, &old).is_empty());
+
+        // Pages 0, 1, 3 changed -> two coalesced runs: [0..8192) and [12288..16384).
+        let mut new = old.clone();
+        new[10] = 1;
+        new[(1 << 12) + 5] = 2;
+        new[(3 << 12) + 99] = 3;
+        assert_eq!(changed_page_runs(0x10000, &old, &new), vec![(0, 2 << 12), (3 << 12, 4 << 12)]);
+
+        // Unaligned base (0x10200): first page slice is 0xE00 bytes, second is 0x1000, third is 0x200.
+        let old_u = vec![0u8; 2 << 12];
+        let mut new_u = old_u.clone();
+        new_u[0] = 0xAA;
+        new_u[0xE00] = 0xBB;
+        assert_eq!(changed_page_runs(0x10200, &old_u, &new_u), vec![(0, 0x1E00)]);
+        new_u[0] = 0;
+        assert_eq!(changed_page_runs(0x10200, &old_u, &new_u), vec![(0xE00, 0x1E00)]);
+    }
+
+    #[test]
+    fn write_changed_pages_coalesces_writes_and_respects_vm_protections() {
+        use windows_sys::Win32::System::Memory::{
+            GetWriteWatch, ResetWriteWatch, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+            MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+            PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        unsafe {
+            let pages = 4usize;
+            let len = pages << 12;
+            let base = VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            std::ptr::write_bytes(base as *mut u8, 0x11, len);
+            assert_eq!(ResetWriteWatch(base as *const c_void, len), 0);
+
+            let old = vec![0x11u8; len];
+            let mut new = old.clone();
+            // Modify pages 0, 1, and 3; leave page 2 untouched.
+            new[0] = 0x22;
+            new[1 << 12] = 0x33;
+            new[3 << 12] = 0x44;
+            assert!(write_changed_pages(base, &old, &new));
+
+            let got = std::slice::from_raw_parts(base as *const u8, len);
+            assert_eq!(got, new.as_slice());
+
+            let mut dirty = [std::ptr::null_mut::<c_void>(); 8];
+            let mut count = dirty.len();
+            let mut gran = 0u32;
+            assert_eq!(GetWriteWatch(0, base as *const c_void, len, dirty.as_mut_ptr(), &mut count, &mut gran), 0);
+            let mut addrs: Vec<usize> = dirty[..count].iter().map(|&p| p as usize).collect();
+            addrs.sort_unstable();
+            assert_eq!(addrs, vec![base, base + (1 << 12), base + (3 << 12)], "unchanged page 2 must not be dirtied");
+
+            // A read-only or guard page inside a changed run must fail closed without clearing PAGE_GUARD.
+            let mut prev = 0;
+            assert_ne!(VirtualProtect((base + (1 << 12)) as *const c_void, 1 << 12, PAGE_READONLY, &mut prev), 0);
+            assert_ne!(VirtualProtect((base + (2 << 12)) as *const c_void, 1 << 12, PAGE_READWRITE | PAGE_GUARD, &mut prev), 0);
+            let mut new2 = new.clone();
+            new2[0] = 0x55;
+            new2[1 << 12] = 0x66;
+            assert!(!write_changed_pages(base, &new, &new2), "read-only page in changed run must fail closed");
+
+            let mut new3 = new.clone();
+            new3[2 << 12] = 0x77;
+            assert!(!write_changed_pages(base, &new, &new3), "guard page in changed run must fail closed");
+            let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            VirtualQuery((base + (2 << 12)) as *const c_void, &mut m, std::mem::size_of_val(&m));
+            assert_ne!(m.Protect & PAGE_GUARD, 0, "guard page must remain armed");
+
+            VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
+        }
     }
 }

@@ -53,7 +53,7 @@ unsafe fn fail(error: u32) -> *mut c_void {
 /// None means this is an ordinary allocation, to be handled by kernelx.
 pub(super) unsafe fn alloc(addr: *const c_void, size: usize, flags: u32, protect: u32) -> Option<*mut c_void> {
     if flags & RESERVE_PLACEHOLDER != 0 {
-        if flags & (mem::MEM_RESERVE | mem::MEM_COMMIT) != mem::MEM_RESERVE || protect != mem::PAGE_NOACCESS || size == 0 {
+        if flags & (mem::MEM_RESERVE | mem::MEM_COMMIT | REPLACE_PLACEHOLDER) != mem::MEM_RESERVE || protect != mem::PAGE_NOACCESS || size == 0 {
             return Some(fail(ERROR_INVALID_PARAMETER));
         }
         if !addr.is_null() {
@@ -64,19 +64,46 @@ pub(super) unsafe fn alloc(addr: *const c_void, size: usize, flags: u32, protect
         REGIONS.lock().unwrap().insert(base, Region { end: base + len, placeholder: true, backing: Arc::new(Backing(base)) });
         return Some(base as *mut c_void);
     }
-    if flags & REPLACE_PLACEHOLDER == 0 || flags & mem::MEM_RESERVE == 0 {
+    if flags & REPLACE_PLACEHOLDER != 0 {
+        if flags & mem::MEM_RESERVE == 0 || size == 0 {
+            return Some(fail(ERROR_INVALID_PARAMETER));
+        }
+        if addr.is_null() {
+            return Some(fail(ERROR_INVALID_ADDRESS));
+        }
+        let base = addr as usize;
+        let mut regions = REGIONS.lock().unwrap();
+        let Some(r) = regions.get_mut(&base).filter(|r| r.placeholder && base.checked_add(size) == Some(r.end)) else {
+            return Some(fail(ERROR_INVALID_ADDRESS));
+        };
+        if flags & mem::MEM_COMMIT != 0 && super::commit_sparse(base, size, protect).is_null() {
+            return Some(std::ptr::null_mut());
+        }
+        r.placeholder = false;
+        return Some(base as *mut c_void);
+    }
+    if addr.is_null() {
         return None;
     }
     let base = addr as usize;
-    let mut regions = REGIONS.lock().unwrap();
-    let Some(r) = regions.get_mut(&base).filter(|r| r.placeholder && base.checked_add(size) == Some(r.end)) else {
+    let region = {
+        let regions = REGIONS.lock().unwrap();
+        regions.range(..=base).next_back().filter(|(_, r)| base < r.end).map(|(_, r)| (r.placeholder, r.end))
+    };
+    let Some((placeholder, region_end)) = region else {
+        return None;
+    };
+    if size == 0 || flags & (mem::MEM_COMMIT | mem::MEM_RESERVE | mem::MEM_RESET | mem::MEM_RESET_UNDO) == 0 {
+        return Some(fail(ERROR_INVALID_PARAMETER));
+    }
+    let Some(end) = base.checked_add(size).filter(|&end| !placeholder && flags & mem::MEM_RESERVE == 0 && end <= region_end) else {
         return Some(fail(ERROR_INVALID_ADDRESS));
     };
-    if flags & mem::MEM_COMMIT != 0 && super::commit_sparse(base, size, protect).is_null() {
-        return Some(std::ptr::null_mut());
+    if flags & mem::MEM_COMMIT != 0 {
+        let page_base = base & !0xFFF;
+        return Some(super::commit_sparse(page_base, end - page_base, protect));
     }
-    r.placeholder = false;
-    Some(base as *mut c_void)
+    Some(mem::VirtualAlloc(addr, size, super::sanitize_alloc_type(flags), protect))
 }
 
 /// None means the address is not one of our placeholder regions or replacements.
@@ -86,10 +113,14 @@ pub(super) unsafe fn free(addr: *mut c_void, size: usize, flags: u32) -> Option<
     let (&start, r) = regions.range(..=base).next_back().filter(|(_, r)| base < r.end)?;
     let r = r.clone();
     let fail = || { SetLastError(ERROR_INVALID_PARAMETER); Some(0) };
+    let fail_addr = || { SetLastError(ERROR_INVALID_ADDRESS); Some(0) };
     if flags == PRESERVE && r.placeholder {
         let Some(end) = base.checked_add(size).filter(|&end| size > 0 && end <= r.end && end.is_multiple_of(GRAIN)) else { return fail() };
         if !base.is_multiple_of(GRAIN) {
             return fail();
+        }
+        if start == base && end == r.end {
+            return fail_addr();
         }
         regions.remove(&start);
         if start < base {
@@ -103,17 +134,20 @@ pub(super) unsafe fn free(addr: *mut c_void, size: usize, flags: u32) -> Option<
     }
     if flags == COALESCE {
         let Some(end) = base.checked_add(size).filter(|&end| end > base) else { return fail() };
+        if start != base {
+            return fail_addr();
+        }
         let mut next = base;
         let mut keys = Vec::new();
         for (&at, region) in regions.range(base..end) {
             if at != next || !region.placeholder || !Arc::ptr_eq(&r.backing, &region.backing) || region.end > end {
-                return fail();
+                return fail_addr();
             }
             keys.push(at);
             next = region.end;
         }
-        if start != base || next != end {
-            return fail();
+        if next != end || keys.len() < 2 {
+            return fail_addr();
         }
         for key in keys {
             regions.remove(&key);
@@ -147,4 +181,114 @@ pub(super) unsafe fn free(addr: *mut c_void, size: usize, flags: u32) -> Option<
         regions.remove(&base);
     }
     Some(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::GetLastError;
+
+    unsafe fn region_state(addr: *const c_void) -> u32 {
+        let mut mbi: mem::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        assert_ne!(mem::VirtualQuery(addr, &mut mbi, std::mem::size_of_val(&mbi)), 0);
+        mbi.State
+    }
+
+    #[test]
+    fn unreplaced_placeholder_rejects_commit_and_keeps_pages_reserved() {
+        unsafe {
+            if crate::gpu::uma::get().is_none() {
+                return;
+            }
+            SetLastError(0);
+            assert!(super::super::VirtualAlloc(std::ptr::null(), GRAIN, mem::MEM_RESERVE | RESERVE_PLACEHOLDER | REPLACE_PLACEHOLDER, mem::PAGE_NOACCESS).is_null());
+            assert_eq!(GetLastError(), ERROR_INVALID_PARAMETER);
+
+            let base = super::super::VirtualAlloc(std::ptr::null(), 2 * GRAIN, mem::MEM_RESERVE | RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS);
+            assert!(!base.is_null());
+
+            SetLastError(0);
+            assert!(super::super::VirtualAlloc(base, GRAIN, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
+            assert_eq!(GetLastError(), ERROR_INVALID_ADDRESS);
+            assert_eq!(region_state(base), mem::MEM_RESERVE);
+
+            SetLastError(0);
+            assert!(super::super::VirtualAlloc(base, GRAIN, mem::MEM_COMMIT | REPLACE_PLACEHOLDER, mem::PAGE_READWRITE).is_null());
+            assert_eq!(GetLastError(), ERROR_INVALID_PARAMETER);
+            assert_eq!(region_state(base), mem::MEM_RESERVE);
+
+            assert_eq!(super::super::VirtualFree(base, 0, mem::MEM_RELEASE), 1);
+        }
+    }
+
+    #[test]
+    fn replaced_placeholder_bounds_commits_to_its_own_region() {
+        unsafe {
+            if crate::gpu::uma::get().is_none() {
+                return;
+            }
+            let base = super::super::VirtualAlloc(std::ptr::null(), 3 * GRAIN, mem::MEM_RESERVE | RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS);
+            assert!(!base.is_null());
+            let second = base.byte_add(GRAIN);
+            let third = base.byte_add(2 * GRAIN);
+            assert_eq!(super::super::VirtualFree(base, GRAIN, PRESERVE), 1);
+            assert_eq!(super::super::VirtualFree(second, GRAIN, PRESERVE), 1);
+            assert_eq!(super::super::VirtualAlloc(base, GRAIN, mem::MEM_RESERVE | REPLACE_PLACEHOLDER, mem::PAGE_READWRITE), base);
+            assert_eq!(super::super::VirtualAlloc(second, GRAIN, mem::MEM_RESERVE | REPLACE_PLACEHOLDER, mem::PAGE_READWRITE), second);
+
+            SetLastError(0);
+            assert!(super::super::VirtualAlloc(base, 2 * GRAIN, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
+            assert_eq!(GetLastError(), ERROR_INVALID_ADDRESS);
+
+            SetLastError(0);
+            assert!(super::super::VirtualAlloc(second.byte_add(GRAIN - 0x800), 0x801, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
+            assert_eq!(GetLastError(), ERROR_INVALID_ADDRESS);
+            assert_eq!(region_state(third), mem::MEM_RESERVE);
+
+            SetLastError(0);
+            assert!(super::super::VirtualAlloc(base, GRAIN, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
+            assert_eq!(GetLastError(), ERROR_INVALID_ADDRESS);
+
+            SetLastError(0);
+            assert!(super::super::VirtualAlloc(base, 0, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
+            assert_eq!(GetLastError(), ERROR_INVALID_PARAMETER);
+
+            let sub = super::super::VirtualAlloc(base.byte_add(0x1234), 0x100, mem::MEM_COMMIT, mem::PAGE_READWRITE);
+            assert_eq!(sub, base.byte_add(0x1000));
+            *(base.byte_add(0x1234) as *mut u32) = 0xCAFE_BABE;
+            assert_eq!(*(base.byte_add(0x1234) as *const u32), 0xCAFE_BABE);
+
+            assert_eq!(super::super::VirtualFree(base, GRAIN, PRESERVE), 1);
+            assert_eq!(super::super::VirtualFree(second, GRAIN, PRESERVE), 1);
+            assert_eq!(super::super::VirtualFree(base, 3 * GRAIN, COALESCE), 1);
+            assert_eq!(super::super::VirtualFree(base, 0, mem::MEM_RELEASE), 1);
+        }
+    }
+
+    #[test]
+    fn split_and_coalesce_reject_degenerate_single_placeholder_operations() {
+        unsafe {
+            if crate::gpu::uma::get().is_none() {
+                return;
+            }
+            let base = super::super::VirtualAlloc(std::ptr::null(), 2 * GRAIN, mem::MEM_RESERVE | RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS);
+            assert!(!base.is_null());
+
+            SetLastError(0);
+            assert_eq!(super::super::VirtualFree(base, 2 * GRAIN, PRESERVE), 0);
+            assert_eq!(GetLastError(), ERROR_INVALID_ADDRESS);
+
+            SetLastError(0);
+            assert_eq!(super::super::VirtualFree(base, 2 * GRAIN, COALESCE), 0);
+            assert_eq!(GetLastError(), ERROR_INVALID_ADDRESS);
+
+            SetLastError(0);
+            assert_eq!(super::super::VirtualFree(base, 0, COALESCE), 0);
+            assert_eq!(GetLastError(), ERROR_INVALID_PARAMETER);
+
+            assert_eq!(super::super::VirtualFree(base, GRAIN, PRESERVE), 1);
+            assert_eq!(super::super::VirtualFree(base, 2 * GRAIN, COALESCE), 1);
+            assert_eq!(super::super::VirtualFree(base, 0, mem::MEM_RELEASE), 1);
+        }
+    }
 }

@@ -9,10 +9,18 @@ use std::time::{Duration, Instant};
 
 const HEADER: &str = "# xcl pso manifest v1: ";
 const MAX_PIPELINES: usize = 500;
+const MAX_TAIL_PIPELINES: usize = 4096;
 
 pub(super) struct LaunchOptions {
-    pub cutoff: u64,
+    pub cutoff: HistoryCutoff,
     pub budget: Duration,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum HistoryCutoff {
+    Present(u64),
+    /// Pipelines first requested after the recording's final present.
+    Tail,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -59,14 +67,17 @@ impl HistoryTiming {
 
 pub(super) fn launch_options(cutoff: Option<&str>, seconds: Option<&str>) -> Result<Option<LaunchOptions>, String> {
     let Some(cutoff) = cutoff else { return Ok(None) };
-    let cutoff = cutoff.trim().parse::<u64>().ok().filter(|&n| n != 0)
-        .ok_or("XCL_PREPARE_HISTORY_PRESENT needs a positive present count")?;
+    let cutoff = match cutoff.trim() {
+        value if value.eq_ignore_ascii_case("tail") => HistoryCutoff::Tail,
+        value => HistoryCutoff::Present(value.parse::<u64>().ok().filter(|&n| n != 0)
+            .ok_or("XCL_PREPARE_HISTORY_PRESENT needs a positive present count or 'tail'")?),
+    };
     let seconds = seconds.unwrap_or("15").trim().parse::<u64>().ok().filter(|&n| n != 0)
         .ok_or("XCL_PREPARE_HISTORY_SECONDS needs a positive number of seconds")?;
     Ok(Some(LaunchOptions { cutoff, budget: Duration::from_secs(seconds) }))
 }
 
-fn history_prefix(reader: impl BufRead, cutoff: u64) -> Result<HistorySelection, String> {
+fn history_prefix(reader: impl BufRead, cutoff: HistoryCutoff) -> Result<HistorySelection, String> {
     let mut lines = reader.lines();
     let header = lines.next().transpose().map_err(|e| e.to_string())?.unwrap_or_default();
     if !header.starts_with(HEADER) {
@@ -74,6 +85,8 @@ fn history_prefix(reader: impl BufRead, cutoff: u64) -> Result<HistorySelection,
     }
     let (mut compute, mut graphics) = (Vec::new(), Vec::new());
     let (mut seen_compute, mut seen_graphics) = (HashSet::new(), HashSet::new());
+    let mut tail_overflow = false;
+    let limit = if cutoff == HistoryCutoff::Tail { MAX_TAIL_PIPELINES } else { MAX_PIPELINES };
     for (seq, row) in lines.enumerate() {
         let row = row.map_err(|e| e.to_string())?;
         let fields: Vec<_> = row.split('\t').collect();
@@ -89,10 +102,14 @@ fn history_prefix(reader: impl BufRead, cutoff: u64) -> Result<HistorySelection,
                 }
                 let key = u64::from_str_radix(key, 16).map_err(|_| invalid())?;
                 if kind == "compute" && seen_compute.insert(key) {
-                    if compute.len() + graphics.len() == MAX_PIPELINES {
-                        return Err(format!("manifest prefix exceeds the {MAX_PIPELINES}-pipeline startup limit"));
+                    if compute.len() + graphics.len() == limit {
+                        if cutoff != HistoryCutoff::Tail {
+                            return Err(format!("manifest prefix exceeds the {limit}-pipeline startup limit"));
+                        }
+                        tail_overflow = true;
+                    } else {
+                        compute.push(key);
                     }
-                    compute.push(key);
                 }
             }
             ["use", key, kind @ ("compute" | "graphics"), "ready" | "cold", recipe] => {
@@ -107,41 +124,66 @@ fn history_prefix(reader: impl BufRead, cutoff: u64) -> Result<HistorySelection,
                     _ => return Err(invalid()),
                 };
                 if kind == "compute" && seen_compute.insert(key) {
-                    if compute.len() + graphics.len() == MAX_PIPELINES {
-                        return Err(format!("manifest prefix exceeds the {MAX_PIPELINES}-pipeline startup limit"));
+                    if compute.len() + graphics.len() == limit {
+                        if cutoff != HistoryCutoff::Tail {
+                            return Err(format!("manifest prefix exceeds the {limit}-pipeline startup limit"));
+                        }
+                        tail_overflow = true;
+                    } else {
+                        compute.push(key);
                     }
-                    compute.push(key);
                 } else if kind == "graphics" && recipe.is_some_and(|recipe| seen_graphics.insert(recipe)) {
-                    if compute.len() + graphics.len() == MAX_PIPELINES {
-                        return Err(format!("manifest prefix exceeds the {MAX_PIPELINES}-pipeline startup limit"));
+                    if compute.len() + graphics.len() == limit {
+                        if cutoff != HistoryCutoff::Tail {
+                            return Err(format!("manifest prefix exceeds the {limit}-pipeline startup limit"));
+                        }
+                        tail_overflow = true;
+                    } else {
+                        graphics.push(recipe.unwrap());
                     }
-                    graphics.push(recipe.unwrap());
                 }
             }
             ["build", _, _, _, _, _, _] => {}
             ["present", n] => {
                 let n = n.parse::<u64>().map_err(|_| invalid())?;
-                if n == cutoff {
-                    return Ok(HistorySelection { compute, graphics });
-                }
-                if n > cutoff {
-                    break;
+                match cutoff {
+                    HistoryCutoff::Present(cutoff) if n == cutoff =>
+                        return Ok(HistorySelection { compute, graphics }),
+                    HistoryCutoff::Present(cutoff) if n > cutoff => break,
+                    HistoryCutoff::Tail => {
+                        compute.clear();
+                        graphics.clear();
+                        seen_compute.clear();
+                        seen_graphics.clear();
+                        tail_overflow = false;
+                    }
+                    HistoryCutoff::Present(_) => {}
                 }
             }
             _ => return Err(invalid()),
         }
     }
-    Err(format!("manifest has no recorded present {cutoff}"))
+    match cutoff {
+        HistoryCutoff::Present(cutoff) => Err(format!("manifest has no recorded present {cutoff}")),
+        HistoryCutoff::Tail if tail_overflow =>
+            Err(format!("manifest tail exceeds the {MAX_TAIL_PIPELINES}-pipeline startup limit")),
+        HistoryCutoff::Tail => Ok(HistorySelection { compute, graphics }),
+    }
 }
 
 #[cfg(test)]
 fn compute_prefix(reader: impl BufRead, cutoff: u64) -> Result<Vec<u64>, String> {
-    Ok(history_prefix(reader, cutoff)?.compute)
+    Ok(history_prefix(reader, HistoryCutoff::Present(cutoff))?.compute)
 }
 
 pub(super) fn history_selection(manifest: &Path, cutoff: u64) -> Result<HistorySelection, String> {
     let file = std::fs::File::open(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
-    history_prefix(BufReader::new(file), cutoff)
+    history_prefix(BufReader::new(file), HistoryCutoff::Present(cutoff))
+}
+
+pub(super) fn launch_selection(manifest: &Path, options: &LaunchOptions) -> Result<HistorySelection, String> {
+    let file = std::fs::File::open(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    history_prefix(BufReader::new(file), options.cutoff)
 }
 
 #[cfg(test)]
@@ -149,7 +191,7 @@ fn record_indices(input: &Input, keys: &[u64]) -> Result<Vec<usize>, String> {
     Ok(record_locations(std::slice::from_ref(input), keys)?.into_iter().map(|(_, index)| index).collect())
 }
 
-fn record_locations(inputs: &[Input], keys: &[u64]) -> Result<Vec<(usize, usize)>, String> {
+fn available_records(inputs: &[Input], keys: &[u64]) -> (Vec<(u64, usize, usize)>, Vec<u64>) {
     let mut wanted: HashSet<_> = keys.iter().copied().collect();
     let mut found = HashMap::new();
     for (input_index, input) in inputs.iter().enumerate() {
@@ -164,11 +206,18 @@ fn record_locations(inputs: &[Input], keys: &[u64]) -> Result<Vec<(usize, usize)
         }
         if wanted.is_empty() { break }
     }
-    if !wanted.is_empty() {
-        let missing: Vec<_> = keys.iter().filter(|key| wanted.contains(*key)).map(|key| format!("{key:016x}")).collect();
+    let selected = keys.iter().filter_map(|key| found.get(key).map(|&(input, index)| (*key, input, index))).collect();
+    let missing = keys.iter().filter(|key| wanted.contains(*key)).copied().collect();
+    (selected, missing)
+}
+
+fn record_locations(inputs: &[Input], keys: &[u64]) -> Result<Vec<(usize, usize)>, String> {
+    let (selected, missing) = available_records(inputs, keys);
+    if !missing.is_empty() {
+        let missing: Vec<_> = missing.iter().map(|key| format!("{key:016x}")).collect();
         return Err(format!("unmatched compute keys ({}): {}", missing.len(), missing.join(", ")));
     }
-    Ok(keys.iter().map(|key| found[key]).collect())
+    Ok(selected.into_iter().map(|(_, input, index)| (input, index)).collect())
 }
 
 fn selected_records(inputs: &[Input], keys: Vec<u64>) -> Result<Vec<(u64, usize, usize)>, String> {
@@ -180,10 +229,22 @@ pub(super) fn prepare_launch(
     inputs: &[Input], keys: Vec<u64>, options: &LaunchOptions, windows: u32,
     adapter: &str, progress: &super::LaunchPreparation, began: Instant, timing: &mut HistoryTiming,
 ) -> Result<(), String> {
-    let selected = selected_records(inputs, keys)?;
+    let (selected, missing) = if options.cutoff == HistoryCutoff::Tail {
+        available_records(inputs, &keys)
+    } else {
+        (selected_records(inputs, keys)?, Vec::new())
+    };
+    if !missing.is_empty() {
+        progress.total.fetch_sub(missing.len(), Ordering::Relaxed);
+        crate::xlog_info!(
+            "History preparation: skipping {} post-present compute pipelines whose shader sources are unavailable",
+            missing.len()
+        );
+    }
     if selected.is_empty() { return Ok(()) }
     let mut pipelines = Pipelines::for_adapter(adapter)?;
     pipelines.warm_blobs = super::warm_blobs::Verified::for_device(&pipelines.dev);
+    let indirect = crate::hle::d3d12x::real::earlier_indirect_split_records();
     for (key, input, index) in selected.iter().copied() {
         if progress.cancel.load(Ordering::Relaxed) { return Err("Pipeline preparation cancelled".into()) }
         if began.elapsed() >= options.budget {
@@ -199,7 +260,8 @@ pub(super) fn prepare_launch(
             return Err(format!("record for {key:016x} changed during preparation"));
         }
         let started = Instant::now();
-        pipelines.prepare_compute(&blob, windows).map_err(|e| format!("compute {key:016x}: {e}"))?;
+        let prewarm_indirect = super::used_indirect_split(&blob, &indirect);
+        pipelines.prepare_compute(&blob, windows, prewarm_indirect).map_err(|e| format!("compute {key:016x}: {e}"))?;
         timing.record("compute", key, started.elapsed());
         progress.done.fetch_add(1, Ordering::Relaxed);
     }
@@ -210,8 +272,13 @@ pub(super) fn prepare_launch(
         pipelines.created.load(Ordering::Relaxed)
     );
     crate::xlog_info!(
-        "History preparation: {} of {} compute pipelines confirmed through present {} in {:.1} s",
-        progress.done.load(Ordering::Relaxed), selected.len(), options.cutoff, began.elapsed().as_secs_f64()
+        "History preparation: {} of {} compute pipelines confirmed through {} in {:.1} s",
+        progress.done.load(Ordering::Relaxed), selected.len(),
+        match options.cutoff {
+            HistoryCutoff::Present(n) => format!("present {n}"),
+            HistoryCutoff::Tail => "the recording's post-present tail".into(),
+        },
+        began.elapsed().as_secs_f64()
     );
     Ok(())
 }
@@ -267,11 +334,11 @@ mod tests {
             "{HEADER}seq\n0\t0\tuse\t0000000000000001\tgraphics\tcold\n1\t0\tuse\t0000000000000001\tgraphics\tcold\t00000000000000a1\n2\t0\tuse\t0000000000000002\tcompute\tready\t-\n3\t0\tuse\t0000000000000003\tgraphics\tready\t00000000000000a1\n4\t0\tuse\t0000000000000003\tgraphics\tready\t00000000000000a2\n5\t0\tpresent\t1\n"
         );
         assert_eq!(
-            history_prefix(events.as_bytes(), 1).unwrap(),
+            history_prefix(events.as_bytes(), HistoryCutoff::Present(1)).unwrap(),
             HistorySelection { compute: vec![2], graphics: vec![0xa1, 0xa2] }
         );
         let malformed = format!("{HEADER}seq\n0\t0\tuse\t0000000000000001\tgraphics\tcold\tnot-a-recipe\n1\t0\tpresent\t1\n");
-        assert!(history_prefix(malformed.as_bytes(), 1).is_err());
+        assert!(history_prefix(malformed.as_bytes(), HistoryCutoff::Present(1)).is_err());
     }
 
     #[test]
@@ -327,6 +394,21 @@ mod tests {
     }
 
     #[test]
+    fn tail_record_selection_keeps_available_sources_and_reports_the_rest() {
+        let root = std::env::temp_dir().join(format!("xcl-milestone-tail-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let code = super::super::tests::compute_sample();
+        let key = shaders_key(std::slice::from_ref(&code));
+        let path = root.join("compute.bin");
+        std::fs::write(&path, code).unwrap();
+        let (selected, missing) = available_records(&[Input::Files(vec![path.clone()])], &[9, key, 1]);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        assert_eq!(selected, [(key, 0, 0)]);
+        assert_eq!(missing, [9, 1]);
+    }
+
+    #[test]
     fn rejects_a_prefix_over_the_startup_limit() {
         let mut events = format!("{HEADER}seq\n");
         for key in 1..=MAX_PIPELINES + 1 {
@@ -334,18 +416,35 @@ mod tests {
         }
         events.push_str(&format!("{}\t0\tpresent\t1\n", MAX_PIPELINES + 1));
         assert!(compute_prefix(events.as_bytes(), 1).unwrap_err().contains("500-pipeline startup limit"));
+
+        let mut tail = events;
+        tail.push_str(&format!("{}\t1\tuse\t000000000000ffff\tcompute\tcold\n", MAX_PIPELINES + 2));
+        assert_eq!(
+            history_prefix(tail.as_bytes(), HistoryCutoff::Tail).unwrap().compute,
+            [0xffff]
+        );
     }
 
     #[test]
     fn launch_options_are_opt_in_bounded_and_strict() {
         assert!(launch_options(None, None).unwrap().is_none());
         let options = launch_options(Some("64"), None).unwrap().unwrap();
-        assert_eq!(options.cutoff, 64);
+        assert_eq!(options.cutoff, HistoryCutoff::Present(64));
         assert_eq!(options.budget, Duration::from_secs(15));
+        assert_eq!(launch_options(Some("TAIL"), None).unwrap().unwrap().cutoff, HistoryCutoff::Tail);
         assert_eq!(launch_options(Some("8"), Some("3")).unwrap().unwrap().budget, Duration::from_secs(3));
         for (present, seconds) in [(Some("0"), None), (Some("bad"), None), (Some("1"), Some("0")), (Some("1"), Some("bad"))] {
             assert!(launch_options(present, seconds).is_err());
         }
+    }
+
+    #[test]
+    fn selects_first_uses_after_the_last_present_when_tail_is_requested() {
+        let tail = format!("{EVENTS}8\t4\tuse\t0000000000000004\tcompute\tcold\n");
+        assert_eq!(
+            history_prefix(tail.as_bytes(), HistoryCutoff::Tail).unwrap(),
+            HistorySelection { compute: vec![4], graphics: Vec::new() }
+        );
     }
 
     #[test]

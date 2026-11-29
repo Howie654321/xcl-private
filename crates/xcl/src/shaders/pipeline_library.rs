@@ -28,29 +28,27 @@ struct Active {
 
 static ACTIVE: std::sync::OnceLock<Active> = std::sync::OnceLock::new();
 
-pub(crate) fn activate(device: &ID3D12Device) {
+pub(crate) fn activate(device: &ID3D12Device) -> std::result::Result<(), String> {
     let Some(ready) = super::warm_library::take_ready() else {
         super::history_compute::activate(device);
-        return;
+        return Ok(());
     };
+    let driver = crate::hle::d3d12x::real::preparation_driver_identity(device)
+        .ok_or("Pipeline library: runtime driver identity is unavailable")?;
+    if driver != ready.driver { return Err("Pipeline library: runtime adapter or driver differs from the prepared cache".into()) }
+    if !NativeLibrary::supported(device) { return Err("Pipeline library: runtime device does not support pipeline libraries".into()) }
     let open = |bytes| NativeLibrary::open_shared(device, bytes);
-    let graphics = match ready.graphics.map(open).transpose() {
-        Ok(library) => library,
-        Err(e) => {
-            crate::xlog_warn!("Pipeline library: runtime graphics activation failed ({e})");
-            return;
-        }
-    };
-    let compute = match ready.compute.map(open).transpose() {
-        Ok(library) => library,
-        Err(e) => {
-            crate::xlog_warn!("Pipeline library: runtime compute activation failed ({e})");
-            return;
-        }
-    };
+    let graphics = ready.graphics.map(open).transpose()
+        .map_err(|e| format!("Pipeline library: runtime graphics activation failed ({e})"))?;
+    let compute = ready.compute.map(open).transpose()
+        .map_err(|e| format!("Pipeline library: runtime compute activation failed ({e})"))?;
+    if let Some((path, bytes)) = ready.migration {
+        write_atomic(&path, &bytes).map_err(|e| format!("Pipeline library: writing migrated receipt: {e}"))?;
+    }
     if ACTIVE.set(Active { graphics, compute, names: std::array::from_fn(|_| std::sync::Mutex::new(())) }).is_ok() {
         crate::xlog_info!("Pipeline library: activated prepared PSOs for lazy runtime loading");
     }
+    Ok(())
 }
 
 fn with_name<T>(name: &str, f: impl FnOnce(&Active) -> Option<windows::core::Result<T>>) -> Option<T> {
@@ -391,7 +389,7 @@ void main() {{ output.Store(0, {n}); }}
 
     #[test]
     fn builder_deduplicates_names_and_atomically_replaces_output() {
-        let _serial = BUILD_TEST.lock().unwrap();
+        let _serial = BUILD_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let Some((pipelines, dxil, root)) = fixture() else { return };
         let desc = compute_desc(&dxil, &root);
         let pso = unsafe { pipelines.dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) }
@@ -433,7 +431,7 @@ void main() {{ output.Store(0, {n}); }}
 
     #[test]
     fn graphics_pipeline_round_trips_through_serialized_library() {
-        let _serial = BUILD_TEST.lock().unwrap();
+        let _serial = BUILD_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let Some((pipelines, _, _)) = fixture() else { return };
         let source = r#"
 #define RS ""
@@ -497,7 +495,7 @@ struct V { float4 p : SV_Position; };
 
     #[test]
     fn mesh_pipeline_round_trips_through_serialized_library() {
-        let _serial = BUILD_TEST.lock().unwrap();
+        let _serial = BUILD_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let Some((pipelines, _, _)) = fixture() else { return };
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
         if unsafe {

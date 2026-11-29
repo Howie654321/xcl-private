@@ -473,6 +473,16 @@ static UMA_BUFFER: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
 /// contiguous `(seg_offset, seg_len, heap_raw)` segments (1 entry for single-heap windows, N for
 /// `XCL_UMA_DRIVER=mixed:...`).
 static UMA_HEAPS: Mutex<Vec<Vec<(usize, usize, usize)>>> = Mutex::new(Vec::new());
+/// Coherent UMA bytes counted by DXGI for the device that opened them: `(device_raw, non_local, local)`.
+/// Shadowed windows are omitted because their CPU and GPU allocations are separate.
+static UMA_DXGI_BYTES: Mutex<(usize, u64, u64)> = Mutex::new((0, 0, 0));
+
+/// Coherent UMA bytes counted by DXGI for `device`: `(non_local, local)`.
+/// Never initializes the UMA region.
+pub(super) fn uma_dxgi_bytes_for(device: usize) -> (u64, u64) {
+    let &(dev, non_local, local) = &*UMA_DXGI_BYTES.lock().unwrap();
+    if dev == device && device != 0 { (non_local, local) } else { (0, 0) }
+}
 
 fn uma_heap_for(k: usize, offset: usize, len: usize) -> Option<(usize, usize)> {
     let g = UMA_HEAPS.lock().unwrap();
@@ -685,6 +695,7 @@ unsafe fn open_uma(device: &ID3D12Device, allow_driver_remap: bool) {
     let mut bufs: Vec<(usize, u64)> = vec![(0, 0); n];
     let mut heaps: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); n];
     let mut shadows: Vec<(usize, ID3D12Resource)> = Vec::new();
+    let (mut uma_non_local, mut uma_local) = (0u64, 0u64);
     for k in 0..n {
         if !u.is_committed_window(k) {
             continue;
@@ -696,6 +707,10 @@ unsafe fn open_uma(device: &ID3D12Device, allow_driver_remap: bool) {
             match super::uma_driver::remake_window(device, base, size, u.committed_window() == Some(k)) {
                 Ok(remade) => {
                     u.set_driver_window(k);
+                    let l0 = remade.watched_regions.as_ref().map_or(size, |segs| segs.iter().map(|&(_, l)| l).sum()) as u64;
+                    let l1 = (size as u64).saturating_sub(l0);
+                    uma_non_local = uma_non_local.saturating_add(l0);
+                    uma_local = uma_local.saturating_add(l1);
                     if let Some(segs) = remade.watched_regions {
                         crate::gpu::uma::set_driver_watch_segments(k, segs);
                     }
@@ -720,12 +735,15 @@ unsafe fn open_uma(device: &ID3D12Device, allow_driver_remap: bool) {
                 shadows.push((k, buf.clone()));
             }
             let va = buf.GetGPUVirtualAddress();
-            Ok((buf.into_raw() as usize, va, heap.into_raw() as usize))
+            Ok((buf.into_raw() as usize, va, heap.into_raw() as usize, shadowed))
         });
         match made {
-            Ok((buf_raw, va, heap_raw)) => {
+            Ok((buf_raw, va, heap_raw, shadowed)) => {
                 bufs[k] = (buf_raw, va);
                 heaps[k] = vec![(0, u.window(k).1, heap_raw)];
+                if !shadowed {
+                    uma_non_local = uma_non_local.saturating_add(u.window(k).1 as u64);
+                }
             }
             Err(e) => {
                 crate::xlog_warn!("D3D12.X: UMA not available to the GPU: {e}");
@@ -760,6 +778,7 @@ unsafe fn open_uma(device: &ID3D12Device, allow_driver_remap: bool) {
         w0_va
     );
     *UMA_HEAPS.lock().unwrap() = heaps;
+    *UMA_DXGI_BYTES.lock().unwrap() = (device.as_raw() as usize, uma_non_local, uma_local);
     for (k, buf) in &shadows {
         let (base, size) = u.window(*k);
         u.set_shadowed();
@@ -966,6 +985,7 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
             }
             for (adapter, desc) in list {
                 if let Ok(dev) = crate::gpu::agility::create_device(&adapter, D3D_FEATURE_LEVEL_12_0) {
+                    super::gpu_awake::start(&dev, desc.VendorId);
                     device = Some(dev);
                     vendor = desc.VendorId;
                     dedicated_memory = desc.DedicatedVideoMemory;
@@ -1002,7 +1022,8 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
         }
         open_uma(&device, allow_driver_remap);
         super::device_x::probe_dynamic_depth_bias(&device);
-        crate::shaders::pipeline_library::activate(&device);
+        crate::shaders::pipeline_library::activate(&device)?;
+        probe_logic_op(&device);
         let raw = device.into_raw(); // one reference kept for the process lifetime
         adopt(raw, Kind::Device);
         DEVICE.store(raw as usize, Ordering::Release);
@@ -2628,6 +2649,7 @@ unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
         }
         super::depth_uav::forget(this as usize);
         super::barrier_payload_probe::forget(this as usize);
+        super::barrier_groups::forget(this as usize);
         let final_state = super::title_textures::forget(this as usize);
         super::lut3d::forget(this as usize);
         if !had_private_data {
@@ -4947,7 +4969,7 @@ pub fn end_title(code: u32) -> ! {
         let _ = std::thread::Builder::new().name("xcl-end-watchdog".into()).spawn(move || {
             let _ = tx.send(windows_sys::Win32::System::Threading::GetCurrentThreadId());
             std::thread::sleep(std::time::Duration::from_secs(15));
-            windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code);
+            crate::eh::end_process_now(code as i32);
         });
         let watchdog = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap_or(0);
         crate::log::flush();
@@ -6510,7 +6532,7 @@ pub(crate) mod driver_cache {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     /// builds shorter than this are not worth a file
-    const KEEP: std::time::Duration = std::time::Duration::from_millis(250);
+    const KEEP: std::time::Duration = std::time::Duration::from_millis(50);
     /// … of a compute pipeline: one not kept is compiled again in every run, at its first bind,
     /// often on one of the title's threads (a retail title's thread spent 228 ms on a 4 KB
     /// program that no file was kept for)
@@ -7184,13 +7206,13 @@ pub(crate) mod driver_cache {
             assert_eq!(std::fs::read(&target).unwrap(), b"not the cache entry");
         }
 
-        /// A compute build of 20 ms or more keeps its file (it was 250 ms, as for the others, and
-        /// `XCL_PSO_DISK_CACHE_MIN_MS` did not reach it); the switch chooses for both.
+        /// A compute build of 20 ms or more keeps its file; other pipelines use 50 ms. The
+        /// `XCL_PSO_DISK_CACHE_MIN_MS` switch chooses for both.
         #[test]
         fn a_compute_build_of_a_tenth_of_a_second_keeps_its_file() {
             let ms = std::time::Duration::from_millis;
             assert_eq!(keep_threshold_of(None, COMPUTE_KEEP), ms(20));
-            assert_eq!(keep_threshold_of(None, KEEP), ms(250), "the others' as before");
+            assert_eq!(keep_threshold_of(None, KEEP), ms(50));
             assert_eq!(keep_threshold_of(Some(" 100 "), COMPUTE_KEEP), ms(100));
             assert_eq!(keep_threshold_of(Some("0"), KEEP), ms(0));
             assert_eq!(keep_threshold_of(Some("soon"), COMPUTE_KEEP), ms(20));
@@ -8151,8 +8173,9 @@ unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, desc: *const
     let vs_dxil = vs_c.dxil;
     let ps_started = std::time::Instant::now();
     let vs_took = ps_started - vs_started;
+    let rt32 = rt32_mask_d3d12(d.NumRenderTargets, &d.RTVFormats);
     let ps_dxil = match shader_bytes(&d.PS) {
-        Some(p) if is_console(p) => match console_to_dxil_for(p, Stage::Pixel, samplers.len() as u32, split) {
+        Some(p) if is_console(p) => match crate::gpu::recomp::pso::console_ps_to_dxil_for(p, samplers.len() as u32, split, rt32) {
             Ok(b) => {
                 samplers.extend(b.samplers);
                 Some(b.dxil)
@@ -9409,24 +9432,52 @@ fn driver_identity(device: *mut c_void) -> Option<u64> {
     *ids.entry(key).or_insert_with(|| unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory1().ok()?;
         let adapter: IDXGIAdapter = factory.EnumAdapterByLuid(luid).ok()?;
-        let desc = adapter.GetDesc().ok()?;
-        let version = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok()?;
-        let mut h = Fnv64::new();
-        h.u32(desc.VendorId);
-        h.u32(desc.DeviceId);
-        h.u32(desc.SubSysId);
-        h.u32(desc.Revision);
-        h.u64(version as u64);
-        Some(h.finish())
+        preparation_adapter_identity(&adapter)
     })
 }
 
-/// The console PS of a two-pass pipeline (a PC PS passes as it is).
+fn preparation_adapter_identity(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter) -> Option<u64> {
+    use windows::Win32::Graphics::Dxgi::*;
+    let desc = unsafe { adapter.GetDesc().ok()? };
+    let version = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok()? };
+    let mut h = Fnv64::new();
+    h.u32(desc.VendorId);
+    h.u32(desc.DeviceId);
+    h.u32(desc.SubSysId);
+    h.u32(desc.Revision);
+    h.u64(version as u64);
+    Some(h.finish())
+}
+
+/// Bitmask of render targets 0..8 whose D3D12 format has 32-bit per-channel components.
+fn rt32_mask_d3d12(count: u32, formats: &[windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT]) -> u8 {
+    let mut raw = [0u32; 8];
+    let n = (count as usize).min(formats.len()).min(8);
+    for i in 0..n {
+        raw[i] = formats[i].0 as u32;
+    }
+    crate::gpu::recomp::rt32_mask_from_formats(&raw[..n])
+}
+
+/// Extract PC-mapped render target formats and count from a PSO subobject stream.
+fn stream_rt_formats(subs: &[(u32, &[u8])]) -> (u32, [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT; 8]) {
+    let mut rt_count = 0u32;
+    let mut rt_formats = [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(0); 8];
+    if let Some((_, p)) = subs.iter().find(|(ty, p)| *ty == 15 && p.len() >= 36) {
+        for k in 0..8 {
+            let f = super::device_x::pc_target_format(u32::from_le_bytes(p[4 * k..4 * k + 4].try_into().unwrap()));
+            rt_formats[k] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32);
+        }
+        rt_count = u32::from_le_bytes(p[32..36].try_into().unwrap());
+    }
+    (rt_count, rt_formats)
+}
+
 /// The PS of a two-pass pipeline (DXIL, static samplers – a PC PS passes as it is).
-fn two_pass_ps(ps: Option<&[u8]>, split_wave64: bool) -> Result<(Option<Vec<u8>>, Vec<crate::gpu::recomp::pso::StaticSampler>), String> {
-    use crate::gpu::recomp::pso::{console_to_dxil_for, is_console, Stage};
+fn two_pass_ps(ps: Option<&[u8]>, split_wave64: bool, rt32_mask: u8) -> Result<(Option<Vec<u8>>, Vec<crate::gpu::recomp::pso::StaticSampler>), String> {
+    use crate::gpu::recomp::pso::{console_ps_to_dxil_for, is_console};
     match ps {
-        Some(p) if is_console(p) => console_to_dxil_for(p, Stage::Pixel, 0, split_wave64).map(|c| (Some(c.dxil), c.samplers)).map_err(|e| format!("PS: {e}")),
+        Some(p) if is_console(p) => console_ps_to_dxil_for(p, 0, split_wave64, rt32_mask).map(|c| (Some(c.dxil), c.samplers)).map_err(|e| format!("PS: {e}")),
         Some(p) => Ok((Some(p.to_vec()), Vec::new())),
         None => Ok((None, Vec::new())),
     }
@@ -9434,6 +9485,21 @@ fn two_pass_ps(ps: Option<&[u8]>, split_wave64: bool) -> Result<(Option<Vec<u8>>
 
 pub(crate) fn preparation_driver_identity(dev: &ID3D12Device) -> Option<u64> {
     driver_identity(dev.as_raw())
+}
+
+pub(crate) fn preparation_driver_identity_for_adapter(configured: &str) -> Option<u64> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Dxgi::*;
+    unsafe {
+        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let selector = crate::gpu::adapter::Selector::from_env_or(configured);
+        let adapter: IDXGIAdapter = if selector == crate::gpu::adapter::Selector::Warp {
+            factory.EnumWarpAdapter().ok()?
+        } else {
+            crate::gpu::adapter::candidates(&factory, &selector).into_iter().next()?.0.cast().ok()?
+        };
+        preparation_adapter_identity(&adapter)
+    }
 }
 
 /// Create the mesh pipeline (RS and shaders already in the stream) and its compute pass.
@@ -9881,7 +9947,9 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
     }
     let ps = subs.iter().find(|s| s.0 == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS.0 as u32).and_then(|s| payload_shader(s.1));
     let console_ps = ps;
-    let (tp, (ps, ps_samplers)) = match (console_mesh(ms, ps, wave32_only(this)), two_pass_ps(ps, graphics_wave32(this))) {
+    let (rt_count, rt_formats) = stream_rt_formats(&subs);
+    let rt32 = rt32_mask_d3d12(rt_count, &rt_formats);
+    let (tp, (ps, ps_samplers)) = match (console_mesh(ms, ps, wave32_only(this)), two_pass_ps(ps, graphics_wave32(this), rt32)) {
         (Ok(tp), Ok(ps)) => (tp, ps),
         (Err(e), _) => {
             note_translation_error(format!("MS: {e}"));
@@ -9895,17 +9963,6 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
     let Some(rs) = abi_rs_for(this, &ps_samplers) else { return Some(E_INVALIDARG) };
     // the title's state (blend, rasteriser, depth, formats …) with XCL's RS and shaders
     let mut out = two_pass_mesh_stream(rs, &tp.ms, ps.as_deref());
-    // Extract PC-mapped render target formats upfront so BLEND (type 8) can be sanitized for
-    // integer RTVs regardless of subobject order in the stream.
-    let mut rt_count = 0u32;
-    let mut rt_formats = [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(0); 8];
-    if let Some((_, p)) = subs.iter().find(|(ty, p)| *ty == 15 && p.len() >= 36) {
-        for k in 0..8 {
-            let f = super::device_x::pc_target_format(u32::from_le_bytes(p[4 * k..4 * k + 4].try_into().unwrap()));
-            rt_formats[k] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32);
-        }
-        rt_count = u32::from_le_bytes(p[32..36].try_into().unwrap());
-    }
     for (ty, payload) in &subs {
         let skip = [0, 2, 14, 19, 24, 25].contains(ty); // RS, PS, topology, cached PSO, AS, MS
         if !skip {
@@ -9913,7 +9970,7 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
             // BLEND: clear BlendEnable / LogicOpEnable on integer render targets (PC D3D12 rejects them)
             if *ty == 8 && payload.len() >= std::mem::size_of::<D3D12_BLEND_DESC>() {
                 let mut blend: D3D12_BLEND_DESC = std::ptr::read_unaligned(payload.as_ptr() as *const D3D12_BLEND_DESC);
-                sanitize_integer_rt_blend(&mut blend, rt_count, &rt_formats);
+                sanitize_integer_rt_blend(&mut blend, rt_count, &rt_formats, logic_op_supported());
                 out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, &blend);
                 continue;
             }
@@ -9948,9 +10005,10 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
 /// A graphics PSO with a console VS + GS: the GS pipeline in two passes, as a mesh pipeline
 /// with the description's state.
 unsafe fn translated_gs_pso(this: *mut c_void, d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, vs: &[u8], gs: &[u8], riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    let rt32 = rt32_mask_d3d12(d.NumRenderTargets, &d.RTVFormats);
     let (tp, (ps, ps_samplers)) = match (
         crate::gpu::recomp::pso::console_geometry(vs, gs, shader_bytes(&d.PS), wave32_only(this)),
-        two_pass_ps(shader_bytes(&d.PS), graphics_wave32(this)),
+        two_pass_ps(shader_bytes(&d.PS), graphics_wave32(this), rt32),
     ) {
         (Ok(tp), Ok(ps)) => (tp, ps),
         (Err(e), _) => {
@@ -10001,7 +10059,7 @@ unsafe fn translated_gs_pso(this: *mut c_void, d: &D3D12_GRAPHICS_PIPELINE_STATE
     }
     let dsv = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(super::device_x::pc_view_format(d.DSVFormat.0 as u32) as i32);
     let mut blend = d.BlendState;
-    sanitize_integer_rt_blend(&mut blend, rt.NumRenderTargets, &rt.RTFormats);
+    sanitize_integer_rt_blend(&mut blend, rt.NumRenderTargets, &rt.RTFormats, logic_op_supported());
     out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, &blend);
     out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, &d.SampleMask);
     out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, &d.RasterizerState);
@@ -10089,7 +10147,7 @@ unsafe fn fallback_stream(desc: *const u8) -> Option<(Vec<u8>, [usize; 2])> {
             25 => put(&mut buf, &dm?.0),
             8 if psize >= std::mem::size_of::<D3D12_BLEND_DESC>() => {
                 let mut blend: D3D12_BLEND_DESC = std::ptr::read_unaligned(buf[at..].as_ptr() as *const D3D12_BLEND_DESC);
-                sanitize_integer_rt_blend(&mut blend, rt_count, &rt_formats);
+                sanitize_integer_rt_blend(&mut blend, rt_count, &rt_formats, logic_op_supported());
                 let bytes = std::slice::from_raw_parts(&blend as *const D3D12_BLEND_DESC as *const u8, std::mem::size_of::<D3D12_BLEND_DESC>());
                 buf[at..at + bytes.len()].copy_from_slice(bytes);
             }
@@ -10196,11 +10254,14 @@ fn is_integer_dxgi_format(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT
 /// When `IndependentBlendEnable` is false and a mix of integer and non-integer RTs has blending
 /// enabled on slot 0, promote to `IndependentBlendEnable = TRUE` so non-integer slots keep
 /// blending while integer slots have it cleared (clearing `LogicOpEnable` on all slots as D3D12
-/// requires when independent blend is enabled).
+/// requires when independent blend is enabled). With `IndependentBlendEnable` false, slot 0's
+/// logic op is kept only when every bound target is `*_UINT` and `logic_op_supported` (the
+/// device's `OutputMergerLogicOp`), the only case PC D3D12 accepts; its `BlendEnable` is cleared.
 fn sanitize_integer_rt_blend(
     blend: &mut D3D12_BLEND_DESC,
     num_render_targets: u32,
     rt_formats: &[windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT; 8],
+    logic_op_supported: bool,
 ) {
     let n = (num_render_targets as usize).min(8);
     if n == 0 {
@@ -10215,17 +10276,22 @@ fn sanitize_integer_rt_blend(
         }
         return;
     }
-    let any_int = (0..n).any(|i| is_integer_dxgi_format(rt_formats[i]));
-    if !any_int {
-        return;
+    let all_uint = (0..n).all(|i| is_uint_dxgi_format(rt_formats[i]));
+    if blend.RenderTarget[0].LogicOpEnable.as_bool() && !(all_uint && logic_op_supported) {
+        blend.RenderTarget[0].LogicOpEnable = false.into();
+        if all_uint {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                crate::xlog_warn!("D3D12.X: the device has no OutputMergerLogicOp; logic ops on UINT render targets are dropped");
+            });
+        }
     }
-    let rt0_blend = blend.RenderTarget[0].BlendEnable.as_bool();
-    let rt0_logic = blend.RenderTarget[0].LogicOpEnable.as_bool();
-    if !rt0_blend && !rt0_logic {
+    let any_int = (0..n).any(|i| is_integer_dxgi_format(rt_formats[i]));
+    if !any_int || !blend.RenderTarget[0].BlendEnable.as_bool() {
         return;
     }
     let any_non_int = (0..n).any(|i| !is_integer_dxgi_format(rt_formats[i]));
-    if rt0_blend && any_non_int {
+    if any_non_int {
         let mut base = blend.RenderTarget[0];
         base.LogicOpEnable = false.into();
         blend.IndependentBlendEnable = true.into();
@@ -10240,8 +10306,44 @@ fn sanitize_integer_rt_blend(
         }
     } else {
         blend.RenderTarget[0].BlendEnable = false.into();
-        blend.RenderTarget[0].LogicOpEnable = false.into();
     }
+}
+
+/// Cached `D3D12_FEATURE_DATA_D3D12_OPTIONS.OutputMergerLogicOp` of the device: -1 = not yet
+/// probed, 0 = unsupported, 1 = supported.
+static LOGIC_OP: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+
+/// Query `D3D12_FEATURE_D3D12_OPTIONS` for output-merger logic op support and cache it.
+fn probe_logic_op(dev: &ID3D12Device) {
+    let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    let ok = unsafe { dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &mut o as *mut _ as *mut c_void, std::mem::size_of_val(&o) as u32) }.is_ok()
+        && o.OutputMergerLogicOp.as_bool();
+    LOGIC_OP.store(ok as i8, Ordering::Release);
+}
+
+/// Whether the device supports logic ops; false until the device is probed (logic ops cleared).
+fn logic_op_supported() -> bool {
+    LOGIC_OP.load(Ordering::Acquire) == 1
+}
+
+/// Whether `f` is one of `is_integer_dxgi_format`'s `*_UINT` formats, the only render target
+/// formats on which PC D3D12 accepts `LogicOpEnable = TRUE`.
+fn is_uint_dxgi_format(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    matches!(
+        f,
+        DXGI_FORMAT_R32G32B32A32_UINT
+            | DXGI_FORMAT_R32G32B32_UINT
+            | DXGI_FORMAT_R16G16B16A16_UINT
+            | DXGI_FORMAT_R32G32_UINT
+            | DXGI_FORMAT_R10G10B10A2_UINT
+            | DXGI_FORMAT_R8G8B8A8_UINT
+            | DXGI_FORMAT_R16G16_UINT
+            | DXGI_FORMAT_R32_UINT
+            | DXGI_FORMAT_R8G8_UINT
+            | DXGI_FORMAT_R16_UINT
+            | DXGI_FORMAT_R8_UINT
+    )
 }
 
 /// A topology type the PC has: the console's for rect lists (19, with draws of topology 17 –
@@ -10254,7 +10356,7 @@ fn pc_topology_type(g: &mut D3D12_GRAPHICS_PIPELINE_STATE_DESC) {
     for f in g.RTVFormats.iter_mut() {
         *f = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(super::device_x::pc_target_format(f.0 as u32) as i32);
     }
-    sanitize_integer_rt_blend(&mut g.BlendState, g.NumRenderTargets, &g.RTVFormats);
+    sanitize_integer_rt_blend(&mut g.BlendState, g.NumRenderTargets, &g.RTVFormats, logic_op_supported());
     if !(1..=4).contains(&g.PrimitiveTopologyType.0) {
         g.PrimitiveTopologyType = if g.HS.pShaderBytecode.is_null() { D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE } else { D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH };
     }
@@ -10313,10 +10415,11 @@ mod pso_blend_and_tsharp_tests {
         assert!(!m.BlendState.RenderTarget[1].LogicOpEnable.as_bool());
         assert_eq!(m.BlendState.RenderTarget[1].SrcBlend, D3D12_BLEND_SRC_ALPHA);
 
-        // Case 3: IndependentBlendEnable=FALSE with all-integer RTs -> clears slot 0 without enabling independent blend.
+        // Case 3: IndependentBlendEnable=FALSE with all-integer RTs -> clears blend on slot 0 without
+        // enabling independent blend; a logic op stays only when every target is UINT.
         let mut a: D3D12_GRAPHICS_PIPELINE_STATE_DESC = unsafe { std::mem::zeroed() };
         a.NumRenderTargets = 1;
-        a.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UINT;
+        a.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_SINT;
         a.BlendState.IndependentBlendEnable = false.into();
         a.BlendState.RenderTarget[0].BlendEnable = true.into();
         a.BlendState.RenderTarget[0].LogicOpEnable = true.into();
@@ -10324,6 +10427,88 @@ mod pso_blend_and_tsharp_tests {
         assert!(!a.BlendState.IndependentBlendEnable.as_bool());
         assert!(!a.BlendState.RenderTarget[0].BlendEnable.as_bool());
         assert!(!a.BlendState.RenderTarget[0].LogicOpEnable.as_bool());
+    }
+
+    fn logic_op_pso(formats: &[DXGI_FORMAT], blend: bool) -> D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        let mut g: D3D12_GRAPHICS_PIPELINE_STATE_DESC = unsafe { std::mem::zeroed() };
+        g.NumRenderTargets = formats.len() as u32;
+        g.RTVFormats[..formats.len()].copy_from_slice(formats);
+        g.BlendState.IndependentBlendEnable = false.into();
+        g.BlendState.RenderTarget[0].BlendEnable = blend.into();
+        g.BlendState.RenderTarget[0].LogicOpEnable = true.into();
+        g.BlendState.RenderTarget[0].LogicOp = D3D12_LOGIC_OP_OR;
+        g.BlendState.RenderTarget[0].RenderTargetWriteMask = 0xF;
+        g
+    }
+
+    fn sanitize(g: &mut D3D12_GRAPHICS_PIPELINE_STATE_DESC, logic_op_supported: bool) {
+        sanitize_integer_rt_blend(&mut g.BlendState, g.NumRenderTargets, &g.RTVFormats, logic_op_supported);
+    }
+
+    #[test]
+    fn logic_op_dropped_without_output_merger_logic_op() {
+        let mut g = logic_op_pso(&[DXGI_FORMAT_R32_UINT], false);
+        sanitize(&mut g, false);
+        assert!(!g.BlendState.RenderTarget[0].LogicOpEnable.as_bool());
+        assert!(!g.BlendState.RenderTarget[0].BlendEnable.as_bool());
+        let mut k = logic_op_pso(&[DXGI_FORMAT_R32_UINT], false);
+        sanitize(&mut k, true);
+        assert!(k.BlendState.RenderTarget[0].LogicOpEnable.as_bool());
+    }
+
+    #[test]
+    fn logic_op_stays_on_uint_render_targets() {
+        for blend in [false, true] {
+            let mut g = logic_op_pso(&[DXGI_FORMAT_R32_UINT], blend);
+            sanitize(&mut g, true);
+            let rt = g.BlendState.RenderTarget[0];
+            assert!(rt.LogicOpEnable.as_bool(), "blend={blend}");
+            assert_eq!(rt.LogicOp, D3D12_LOGIC_OP_OR);
+            assert!(!rt.BlendEnable.as_bool());
+            assert!(!g.BlendState.IndependentBlendEnable.as_bool());
+        }
+        // Several UINT targets share slot 0's logic op.
+        let mut m = logic_op_pso(&[DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R16G16_UINT], false);
+        sanitize(&mut m, true);
+        assert!(m.BlendState.RenderTarget[0].LogicOpEnable.as_bool());
+        assert!(!m.BlendState.IndependentBlendEnable.as_bool());
+    }
+
+    #[test]
+    fn logic_op_dropped_unless_every_target_is_uint() {
+        // SINT alone, or UINT next to SINT: logic op is invalid on PC, drop it.
+        for formats in [&[DXGI_FORMAT_R32_SINT][..], &[DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8_SINT][..]] {
+            let mut g = logic_op_pso(formats, false);
+            sanitize(&mut g, true);
+            assert!(!g.BlendState.RenderTarget[0].LogicOpEnable.as_bool(), "{formats:?}");
+            assert!(!g.BlendState.RenderTarget[0].BlendEnable.as_bool());
+        }
+        // UINT next to a float target with blending: promoted to independent blend, no logic op.
+        let mut f = logic_op_pso(&[DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_UINT], true);
+        sanitize(&mut f, true);
+        assert!(f.BlendState.IndependentBlendEnable.as_bool());
+        assert!(f.BlendState.RenderTarget[0].BlendEnable.as_bool());
+        for i in 0..2 {
+            assert!(!f.BlendState.RenderTarget[i].LogicOpEnable.as_bool());
+        }
+        // IndependentBlendEnable=TRUE: integer slots lose blend and logic op, as before.
+        let mut ind = logic_op_pso(&[DXGI_FORMAT_R32_UINT], true);
+        ind.BlendState.IndependentBlendEnable = true.into();
+        sanitize(&mut ind, true);
+        assert!(!ind.BlendState.RenderTarget[0].LogicOpEnable.as_bool());
+        assert!(!ind.BlendState.RenderTarget[0].BlendEnable.as_bool());
+        // Float-only target set: logic ops need UINT targets, so it is dropped; blending stays.
+        let mut fl = logic_op_pso(&[DXGI_FORMAT_R8G8B8A8_UNORM], false);
+        sanitize(&mut fl, true);
+        assert!(!fl.BlendState.RenderTarget[0].LogicOpEnable.as_bool());
+        let mut fb = logic_op_pso(&[DXGI_FORMAT_R8G8B8A8_UNORM], true);
+        sanitize(&mut fb, true);
+        assert!(!fb.BlendState.RenderTarget[0].LogicOpEnable.as_bool());
+        assert!(fb.BlendState.RenderTarget[0].BlendEnable.as_bool());
+        // An UNKNOWN slot inside NumRenderTargets is not UINT.
+        let mut u = logic_op_pso(&[DXGI_FORMAT_R32_UINT, DXGI_FORMAT_UNKNOWN], false);
+        sanitize(&mut u, true);
+        assert!(!u.BlendState.RenderTarget[0].LogicOpEnable.as_bool());
     }
 
     #[test]
@@ -10731,7 +10916,7 @@ unsafe fn rewrite_graphics_stream(
         if matches!(ty, 10 | 27 | 28) { saw_rasterizer = true; }
         let (_, palign) = super::null::subobject_payload(ty).unwrap_or((0, 4));
         match ty {
-            8 if payload.len() >= std::mem::size_of::<D3D12_BLEND_DESC>() => patch_sub::<D3D12_BLEND_DESC>(&mut out, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, payload, |b| sanitize_integer_rt_blend(b, rt_count, &rt_formats)),
+            8 if payload.len() >= std::mem::size_of::<D3D12_BLEND_DESC>() => patch_sub::<D3D12_BLEND_DESC>(&mut out, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, payload, |b| sanitize_integer_rt_blend(b, rt_count, &rt_formats, logic_op_supported())),
             10 if no_cull && payload.len() >= std::mem::size_of::<D3D12_RASTERIZER_DESC>() => patch_sub::<D3D12_RASTERIZER_DESC>(&mut out, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, payload, |r| r.CullMode = D3D12_CULL_MODE_NONE),
             27 if no_cull && payload.len() >= std::mem::size_of::<D3D12_RASTERIZER_DESC1>() => patch_sub::<D3D12_RASTERIZER_DESC1>(&mut out, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1, payload, |r| r.CullMode = D3D12_CULL_MODE_NONE),
             28 if no_cull && payload.len() >= std::mem::size_of::<D3D12_RASTERIZER_DESC2>() => patch_sub::<D3D12_RASTERIZER_DESC2>(&mut out, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2, payload, |r| r.CullMode = D3D12_CULL_MODE_NONE),
@@ -10862,8 +11047,10 @@ unsafe fn translated_graphics_stream_once(this: *mut c_void, desc: *const c_void
     let vs_c = match console_to_dxil_for(vs, Stage::Vertex, 0, split) { Ok(b) => b, Err(e) => { note_translation_error(format!("VS: {e}")); return Some(E_INVALIDARG); } };
     let mut samplers = vs_c.samplers;
     let console_ps = subs.iter().find(|s| s.0 == 2).and_then(|s| payload_shader(s.1));
+    let (rt_count, rt_formats) = stream_rt_formats(&subs);
+    let rt32 = rt32_mask_d3d12(rt_count, &rt_formats);
     let ps_dxil = match console_ps {
-        Some(p) if is_console(p) => match console_to_dxil_for(p, Stage::Pixel, samplers.len() as u32, split) {
+        Some(p) if is_console(p) => match crate::gpu::recomp::pso::console_ps_to_dxil_for(p, samplers.len() as u32, split, rt32) {
             Ok(b) => { samplers.extend(b.samplers); Some(b.dxil) }
             Err(e) => { note_translation_error(format!("PS: {e}")); return Some(E_INVALIDARG); }
         },
@@ -11885,6 +12072,7 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
         stop_if_device_removed();
         return;
     }
+    super::gpu_awake::note_activity();
     super::capture::submit(this, std::slice::from_raw_parts(lists, n as usize));
     crate::stall::note_submitter();
     // from here to the end: XCL's uploads and tile mappings before the lists, then the driver's

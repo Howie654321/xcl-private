@@ -24,34 +24,100 @@ mod pack_mapping;
 mod workers;
 pub(crate) mod warm_replay;
 
-pub(crate) fn warm_settings_key() -> u64 {
-    warm_settings(std::env::vars_os(), crate::state::boot().map(|boot| boot.config.is_series_s()))
+pub(crate) fn warm_settings_key() -> u64 { warm_settings(std::env::vars_os(), boot_series_s()) }
+pub(crate) fn legacy_warm_settings_key() -> u64 { legacy_warm_settings(std::env::vars_os(), boot_series_s()) }
+
+/// The boot record's console profile is Series S (`lockhart`); None without a boot (a
+/// standalone `xcl shaders`, a preparation worker): then `XCL_DEVICE_TYPE` says.
+fn boot_series_s() -> Option<bool> {
+    crate::state::boot().map(|boot| boot.config.is_series_s())
+}
+
+/// `XCL_DEVICE_TYPE`'s value names the Series S profile.
+fn series_s_device_type(value: &std::ffi::OsStr) -> bool {
+    crate::config::parse_device_type(&value.to_string_lossy()) == Some("lockhart")
 }
 
 // Driver and cache directory are keyed separately. Worker PIDs, title paths, scheduling
-// and observation settings do not affect the recipe the driver validates.
+// and observation settings do not affect the recipe the driver validates. The console profile
+// does: a Series S title's pipelines are keyed apart from the others.
+fn semantic_pipeline_setting(name: &str) -> bool {
+    matches!(name,
+        "XCL_BAR_ALIVE" | "XCL_BAR_STATE" | "XCL_DEBUG_CS_SUB" | "XCL_DEBUG_LOD0" |
+        "XCL_DEBUG_MAGENTA" | "XCL_DEBUG_NO_CULL" | "XCL_DEBUG_NO_STENCIL" |
+        "XCL_DEBUG_PS_EXPR" | "XCL_DEBUG_PS_SUB" | "XCL_DIRECT_COMPACT" |
+        "XCL_DIRECT_COMPACT_NEST" | "XCL_DIRECT_DXIL" | "XCL_DIRECT_HUGE" |
+        "XCL_DIRECT_SPLIT_INSTRUCTIONS" | "XCL_DXIL_NO_OPT" | "XCL_HEAP_FLAT" |
+        "XCL_HEAP_WINDOWS" | "XCL_LDS_TOP" | "XCL_LINK_MEM" | "XCL_MEM_ACCESSORS" |
+        "XCL_MW" | "XCL_PAGE_ALIAS" | "XCL_PER_LANE" | "XCL_PIXEL" |
+        "XCL_RECOMP_DXIL" | "XCL_RECOMP_NO_STRUCTURED" | "XCL_SAFE_BARRIER" |
+        "XCL_SPLIT_WAVE64" | "XCL_WAVE64_SPIN" | "XCL_WT" | "XCL_X64_ALL_MASKS" |
+        "XCL_XC" | "XCL_XS" | "XCL_XW" | "XCL_X_FAIL" | "XCL_X_LDS_ORDER" |
+        "XCL_X_LDS_TOP" | "XCL_X_SLOT" | "XCL_X_SPIN" | "XCL_X_THREADS" | "XCL_X_WAVES")
+}
+
 fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>, boot_series_s: Option<bool>) -> u64 {
+    let mut settings = Vec::new();
+    let mut series_s = false;
+    for (name, value) in vars {
+        let name = name.to_string_lossy().to_ascii_uppercase();
+        if name == "XCL_DEVICE_TYPE" {
+            series_s = series_s_device_type(&value);
+            continue;
+        }
+        if semantic_pipeline_setting(&name) { settings.push((name, value.to_string_lossy().into_owned())); }
+    }
+    if boot_series_s.unwrap_or(series_s) {
+        settings.push(("XCL_DEVICE_TYPE".into(), "lockhart".into()));
+    }
+    settings.sort();
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"xcl-pipeline-settings-v2\0");
+    for (name, value) in settings {
+        bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(value.as_bytes());
+    }
+    shader::fnv64(&bytes)
+}
+
+/// The key before `warm_settings` kept only the semantic switches: what an earlier build saved a
+/// prepared cache under (`warm_library` migrates it). xcl-dev's left-out settings and this
+/// fork's own, with the Series S profile as this fork keyed it.
+fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>, boot_series_s: Option<bool>) -> u64 {
     let mut settings = Vec::new();
     let mut series_s = false;
     for (name, value) in vars {
         let name = name.to_string_lossy().to_ascii_uppercase();
         if !name.starts_with("XCL_") { continue; }
         if name == "XCL_DEVICE_TYPE" {
-            series_s = crate::config::parse_device_type(&value.to_string_lossy()) == Some("lockhart");
+            series_s = series_s_device_type(&value);
             continue;
         }
         if matches!(name.as_str(),
             "XCL_HOST" | "XCL_DATA_ROOT" | "XCL_ADAPTER" | "XCL_DXIL_CACHE" | "XCL_UMA_MB" |
             "XCL_PRECOMPILE_PARENT" | "XCL_PREPARATION_PARENT" | "XCL_PREPARATION_MENU" |
-            "XCL_PRECOMPILE_SLICE" | "XCL_PRECOMPILE_COMPUTE_RECORDS" |
+            "XCL_PRECOMPILE_SLICE" | "XCL_PRECOMPILE_COVERAGE_MAP" | "XCL_PRECOMPILE_COVERAGE_DIR" |
+            "XCL_PRECOMPILE_COMPUTE_RECORDS" |
             "XCL_DXC_THREADS" | "XCL_PIPELINE_THREADS" | "XCL_PREPARE_WORKERS" | "XCL_PIPELINE_LIBRARY_OUT" | "XCL_PREPARE" |
+            "XCL_HUGE_PSO_CONCURRENCY" | "XCL_PSO_AHEAD" | "XCL_PSO_PRELOAD" |
             "XCL_PREPARE_HISTORY_PRESENT" | "XCL_PREPARE_HISTORY_SECONDS" | "XCL_HISTORY_COMPUTE_LIBRARY" | "XCL_PSO_MANIFEST" |
             "XCL_PREPARE_GRAPHICS" | "XCL_GFX_VARIANT_PRELOAD" | "XCL_PREPARE_ALL_LIVE" | "XCL_PREPARE_COMPUTE_MIN_KIB" |
             "XCL_PREPARE_WORKER_STALL_SECONDS" | "XCL_PREPARE_USED_NATIVE_SECONDS" | "XCL_RUN_SECONDS" | "XCL_PRESS_AT" |
             "XCL_PRESS_AFTER_POLL" | "XCL_CONTROLLER_TEST_FILE" | "XCL_ACTIVITY" | "XCL_SKIP_BINK" | "XCL_FRAME_DUMP" |
             "XCL_FRAME_DUMP_FULL" | "XCL_GPU_CULPRIT" | "XCL_GPU_COMPUTE_TIMES" | "XCL_DSTORAGE_LATE_PAGE_MS" | "XCL_DISPATCH_TILE_AXIS" |
             "XCL_RESUBMIT_WAIT_MS" | "XCL_SMALL_TEXTURES" | "XCL_SHADER_CODE_TRACE" | "XCL_BARRIER_PAYLOAD_TRACE" |
-            "XCL_SLOT146_DEPTH_TRANSITIONS") {
+            "XCL_SLOT146_DEPTH_TRANSITIONS" |
+            // how long binds wait and how many huge builds run at once, which builds keep a file,
+            // the sync watchdogs, dumps, DRED, the network, thread dumps, placement retirement
+            // and its log
+            "XCL_PSO_WAIT_MS" | "XCL_GFX_PSO_WAIT_MS" |
+            "XCL_HUGE_PSO_WANTED_CONCURRENCY" | "XCL_PSO_DISK_CACHE_MIN_MS" | "XCL_PREPARE_CACHE_ONLY" |
+            "XCL_GPU_WAIT_TIMEOUT_MS" | "XCL_WAIT_TIMEOUT_MS" | "XCL_DUMP_TARGETS" | "XCL_DUMP_AFTER_S" |
+            "XCL_THREAD_DUMP_AT" | "XCL_NETWORK" | "XCL_DRED" | "XCL_PLACE_RETIRE" | "XCL_PLACE_CHECK")
+            // logging only: the trace family
+            || name.starts_with("XCL_TRACE_") {
             continue;
         }
         settings.push((name, value));
@@ -68,8 +134,12 @@ fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::O
 fn warm_settings_ignore_worker_identity_but_keep_backend_changes() {
     let key = |entries: &[(&str, &str)]| warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())), None);
     let offline = key(&[("XCL_DIRECT_DXIL", "1")]);
-    let worker = key(&[("XCL_PRECOMPILE_PARENT", "812"), ("XCL_PRECOMPILE_COMPUTE_RECORDS", "worker.bin"),
-        ("XCL_DXC_THREADS", "2"), ("XCL_PREPARE_COMPUTE_MIN_KIB", "56"), ("xcl_direct_dxil", "1")]);
+    let worker = key(&[
+        ("XCL_PRECOMPILE_PARENT", "812"), ("XCL_PRECOMPILE_COMPUTE_RECORDS", "worker.bin"),
+        ("XCL_DXC_THREADS", "2"), ("XCL_PREPARE_COMPUTE_MIN_KIB", "56"),
+        ("XCL_HUGE_PSO_CONCURRENCY", "4"), ("XCL_PSO_AHEAD", "0"),
+        ("XCL_PSO_PRELOAD", "0"), ("xcl_direct_dxil", "1"),
+    ]);
     assert_eq!(offline, worker);
     assert_eq!(
         key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_PREPARE_USED_NATIVE_SECONDS", "0")]),
@@ -85,6 +155,74 @@ fn warm_settings_ignore_worker_identity_but_keep_backend_changes() {
     assert_eq!(offline, key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_BARRIER_PAYLOAD_TRACE", "1")]));
     assert_eq!(offline, key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_SLOT146_DEPTH_TRANSITIONS", "1")]));
     assert_ne!(offline, key(&[("xcl_direct_dxil", "all")]));
+}
+
+/// A prepared cache this fork saved before the semantic-switch key is still found to migrate: the
+/// legacy key leaves out what this fork left out, and keeps the Series S profile.
+#[cfg(test)]
+#[test]
+fn legacy_warm_settings_leave_out_the_forks_settings_and_keep_series_s() {
+    let key = |entries: &[(&str, &str)]| legacy_warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())), None);
+    let plain = key(&[("XCL_DIRECT_DXIL", "1")]);
+    for knob in [
+        ("XCL_PRECOMPILE_COMPUTE_RECORDS", "worker.bin"), ("XCL_HISTORY_COMPUTE_LIBRARY", "0"),
+        ("XCL_PSO_MANIFEST", "1"), ("XCL_GFX_VARIANT_PRELOAD", "1"), ("XCL_PREPARE_COMPUTE_MIN_KIB", "56"),
+        ("XCL_PREPARE_WORKER_STALL_SECONDS", "30"), ("XCL_PREPARE_USED_NATIVE_SECONDS", "120"),
+        ("XCL_CONTROLLER_TEST_FILE", "c.txt"), ("XCL_GPU_COMPUTE_TIMES", "4,190"), ("XCL_RESUBMIT_WAIT_MS", "1000"),
+        ("XCL_SMALL_TEXTURES", "1"), ("XCL_SHADER_CODE_TRACE", "1"), ("XCL_BARRIER_PAYLOAD_TRACE", "1"),
+        ("XCL_SLOT146_DEPTH_TRANSITIONS", "1"), ("XCL_PSO_AHEAD", "0"), ("XCL_TRACE_SHADERS", "1"),
+    ] {
+        assert_eq!(plain, key(&[("XCL_DIRECT_DXIL", "1"), knob]), "{} stays out of the legacy key", knob.0);
+    }
+    assert_ne!(plain, key(&[("XCL_DIRECT_DXIL", "all")]));
+    assert_ne!(key(&[("XCL_DEVICE_TYPE", "lockhart")]), key(&[]));
+    assert_eq!(key(&[("XCL_DEVICE_TYPE", "xss")]), legacy_warm_settings([], Some(true)));
+    assert_eq!(key(&[("XCL_DEVICE_TYPE", "anaconda")]), key(&[]));
+}
+
+#[cfg(test)]
+#[test]
+fn warm_settings_ignore_waits_watchdogs_and_traces_but_keep_pipeline_switches() {
+    let key = |entries: &[(&str, &str)]| warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())), None);
+    let plain = key(&[("XCL_DIRECT_DXIL", "1")]);
+    let left_out = [
+        ("XCL_PSO_WAIT_MS", "500"),
+        ("XCL_GFX_PSO_WAIT_MS", "40"),
+        ("XCL_HUGE_PSO_CONCURRENCY", "2"),
+        ("XCL_HUGE_PSO_WANTED_CONCURRENCY", "3"),
+        ("XCL_PSO_DISK_CACHE_MIN_MS", "100"),
+        ("XCL_GPU_WAIT_TIMEOUT_MS", "9000"),
+        ("XCL_WAIT_TIMEOUT_MS", "4000"),
+        ("XCL_DUMP_TARGETS", "1"),
+        ("XCL_DUMP_AFTER_S", "30"),
+        ("XCL_THREAD_DUMP_AT", "60"),
+        ("XCL_NETWORK", "0"),
+        ("XCL_DRED", "pagefault"),
+        ("XCL_PLACE_RETIRE", "0"),
+        ("XCL_PLACE_CHECK", "1"),
+        ("XCL_PREPARE_CACHE_ONLY", "1"),
+        ("xcl_trace_frame", "1"),
+        ("XCL_TRACE_SHADERS", "0123456789abcdef"),
+    ];
+    for &knob in &left_out {
+        assert_eq!(plain, key(&[("XCL_DIRECT_DXIL", "1"), knob]), "{} stays out of the key", knob.0);
+    }
+    let mut all = vec![("XCL_DIRECT_DXIL", "1")];
+    all.extend(left_out);
+    assert_eq!(plain, key(&all));
+    assert_ne!(plain, key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_PAGE_ALIAS", "1")]), "page alias stays in the key");
+    assert_eq!(plain, key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_TRACEX", "1")]), "unknown diagnostics stay cache-neutral until reviewed");
+}
+
+#[cfg(test)]
+#[test]
+fn warm_settings_are_canonical_and_only_hash_semantic_switches() {
+    let key = |entries: &[(&str, &str)]| warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())), None);
+    let a = key(&[("XCL_HEAP_WINDOWS", "1"), ("xcl_direct_dxil", "all")]);
+    let b = key(&[("XCL_DIRECT_DXIL", "all"), ("XCL_HEAP_WINDOWS", "1")]);
+    assert_eq!(a, b);
+    assert_ne!(a, key(&[("XCL_DIRECT_DXIL", "1"), ("XCL_HEAP_WINDOWS", "1")]));
+    assert_eq!(a, key(&[("XCL_HEAP_WINDOWS", "1"), ("XCL_DIRECT_DXIL", "all"), ("XCL_NEW_LOG", "yes")]));
 }
 
 /// `--iface`: how console programs connect to their DXBC signatures (hypothesis checks for
@@ -1429,6 +1567,9 @@ struct Pipelines {
     dev: windows::Win32::Graphics::Direct3D12::ID3D12Device,
     signatures: Mutex<std::collections::HashMap<(PipelineRoot, Vec<u32>), windows::Win32::Graphics::Direct3D12::ID3D12RootSignature>>,
     warm_blobs: Option<warm_blobs::Verified>,
+    /// `CreateComputePipelineState` calls, with and without a blob
+    #[cfg(test)]
+    native_creates: AtomicUsize,
     verified: AtomicUsize,
     made: AtomicUsize,
     refused: AtomicUsize,
@@ -1580,6 +1721,10 @@ fn split_whole_roots(prewarm_indirect: bool) -> &'static [PipelineRoot] {
     }
 }
 
+fn required_piece_workers(piece_count: usize, root: PipelineRoot) -> usize {
+    if root == PipelineRoot::IndirectChain { piece_count.min(2) } else { 1 }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct PipelineCacheIdentity {
     dxil_len: usize,
@@ -1682,6 +1827,15 @@ mod inflight_build_tests {
             super::split_whole_roots(true),
             &[PipelineRoot::DirectChain, PipelineRoot::IndirectChain],
         );
+    }
+
+    #[test]
+    fn required_indirect_piece_preparation_is_capped_at_two_workers() {
+        assert_eq!(super::required_piece_workers(0, PipelineRoot::IndirectChain), 0);
+        assert_eq!(super::required_piece_workers(1, PipelineRoot::IndirectChain), 1);
+        assert_eq!(super::required_piece_workers(2, PipelineRoot::IndirectChain), 2);
+        assert_eq!(super::required_piece_workers(25, PipelineRoot::IndirectChain), 2);
+        assert_eq!(super::required_piece_workers(25, PipelineRoot::DirectChain), 1);
     }
 
     #[test]
@@ -1991,6 +2145,8 @@ mod pipeline_cap_tests {
     fn stale_blob_cannot_bypass_the_offline_pipeline_cap() {
         use super::{Pipelines, recomp, Ordering};
         use std::time::{Instant, SystemTime, UNIX_EPOCH};
+        // Pipelines::make* stores into the process-wide library builder that the library tests begin.
+        let _serial = crate::shaders::pipeline_library::BUILD_TEST.lock().unwrap_or_else(|e| e.into_inner());
 
         struct Scratch(std::path::PathBuf);
         impl Drop for Scratch {
@@ -2029,6 +2185,69 @@ mod pipeline_cap_tests {
         assert!(!path.exists(), "rejected blob should not be retried next run");
     }
 
+    /// #2939: a driver that takes a blob it cannot use (here the stock pipeline's blob with 16
+    /// bytes appended, ettehn's 1,418 → 1,402 byte case) returns a pipeline compiled from the
+    /// DXIL. That pipeline is made with one native create, and its own blob replaces the stale one.
+    #[test]
+    fn a_stale_blob_the_driver_takes_is_made_with_one_create_and_replaced() {
+        use super::{Pipelines, recomp, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        if let Err(reason) = recomp::dxc::location() {
+            recomp::runner::skip_test(&format!("no DXC: {reason}"));
+            return;
+        }
+        let pipelines = match Pipelines::new() {
+            Ok(pipelines) => pipelines,
+            Err(reason) => {
+                recomp::runner::skip_test(&format!("no D3D12 device: {reason}"));
+                return;
+            }
+        };
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let scratch = Scratch(std::env::temp_dir().join(format!("xcl-padded-pso-{}-{nonce}", std::process::id())));
+        std::fs::create_dir(&scratch.0).expect("scratch cache directory");
+        let hlsl = "RWByteAddressBuffer mem : register(u2); [numthreads(1,1,1)] void main() { mem.Store(0, 42); }";
+        let dxil = recomp::dxc::compile(hlsl, "main", "cs_6_6", &[]).expect("DXC compile");
+        let compiled = recomp::pso::Compiled { dispatch_chain: None, dxil, samplers: vec![], dispatch_remap: None };
+        let path = scratch.0.join("padded.pso");
+
+        pipelines.make_with_cache_path(&compiled, Some(path.clone()));
+        let good = std::fs::read(&path).expect("the driver's blob of the first build");
+        assert_eq!(pipelines.native_creates.load(Ordering::Relaxed), 1);
+
+        let mut padded = good.clone();
+        padded.extend([0; 16]);
+        // whether this driver takes the padded blob at all: one that refuses it never gets here
+        let rs = recomp::pso::abi_root_signature_with(&pipelines.dev, true, &[]).expect("ABI root signature");
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(rs)),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: compiled.dxil.as_ptr().cast(), BytecodeLength: compiled.dxil.len() },
+            CachedPSO: D3D12_CACHED_PIPELINE_STATE { pCachedBlob: padded.as_ptr().cast(), CachedBlobSizeInBytes: padded.len() },
+            ..Default::default()
+        };
+        let taken = unsafe { pipelines.dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) };
+        drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+        if let Err(e) = taken {
+            recomp::runner::skip_test(&format!("the driver refuses a blob with bytes appended ({e}): no successful stale probe on this adapter"));
+            return;
+        }
+        std::fs::write(&path, &padded).expect("padded blob");
+        pipelines.make_with_cache_path(&compiled, Some(path.clone()));
+        let creates = pipelines.native_creates.load(Ordering::Relaxed) - 1;
+        let (made, refused, reused) = (pipelines.made.load(Ordering::Relaxed), pipelines.refused.load(Ordering::Relaxed), pipelines.reused.load(Ordering::Relaxed));
+        let kept = std::fs::read(&path).expect("blob after the stale probe");
+        println!("adapter={} good_blob={} padded_blob={} creates={creates} made={made} refused={refused} reused={reused} kept_blob={}", recomp::runner::adapter().unwrap_or_default(), good.len(), padded.len(), kept.len());
+        assert_eq!((made, refused, reused), (2, 0, 0));
+        assert_eq!(kept.len(), good.len(), "the stale blob is replaced by the driver's own");
+        assert_eq!(creates, 1, "a successful stale probe is not created a second time");
+    }
+
     #[test]
     fn split_compute_program_prebuilds_and_caches_chain_pieces() {
         use super::{Pipelines, recomp, Ordering};
@@ -2036,6 +2255,7 @@ mod pipeline_cap_tests {
         use std::sync::Arc;
         use std::time::{SystemTime, UNIX_EPOCH};
         use windows::Win32::Graphics::Direct3D12::*;
+        let _serial = crate::shaders::pipeline_library::BUILD_TEST.lock().unwrap_or_else(|e| e.into_inner());
 
         struct Scratch(std::path::PathBuf);
         impl Drop for Scratch {
@@ -2178,6 +2398,8 @@ impl Pipelines {
                 dev,
                 signatures: Mutex::new(Default::default()),
                 warm_blobs: None,
+                #[cfg(test)]
+                native_creates: AtomicUsize::new(0),
                 verified: AtomicUsize::new(0),
                 made: AtomicUsize::new(0),
                 refused: AtomicUsize::new(0),
@@ -2235,20 +2457,50 @@ impl Pipelines {
         self.make_one(&c.dxil, &c.samplers, PipelineRoot::Whole, path_override);
     }
 
-    fn prepare_compute(&self, blob: &[u8], windows: u32) -> Result<(), String> {
+    fn prepare_compute(&self, blob: &[u8], windows: u32, prewarm_indirect: bool) -> Result<(), String> {
         let split = recomp::pso::wave32_only_for_device(&self.dev);
         let program = recomp::pso::console_to_dxil_in(blob, recomp::pso::Stage::Compute, 0, split, windows)?;
-        self.prepare_compiled_compute(&program, false, false)
+        self.prepare_compiled_compute(&program, false, prewarm_indirect)
     }
 
-    fn prepare_compiled_compute(&self, program: &recomp::pso::Compiled, defer_chains: bool, first_indirect_whole: bool) -> Result<(), String> {
+    fn prepare_compiled_compute(&self, program: &recomp::pso::Compiled, defer_chains: bool, prewarm_indirect: bool) -> Result<(), String> {
         let make = |dxil: &[u8], root| {
             self.make_required(dxil, &program.samplers, root, None, true)
         };
-        if prepare_compute_variants(program, defer_chains, first_indirect_whole, make)? {
+        let pieces = |pieces: &[Vec<u8>], root| self.make_chain_pieces_required(pieces, &program.samplers, root);
+        if prepare_compute_variants(program, defer_chains, prewarm_indirect, make, pieces)? {
             self.deferred_chains.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    fn make_chain_pieces_required(&self, pieces: &[Vec<u8>], samplers: &[recomp::pso::StaticSampler],
+                                  root: PipelineRoot) -> Result<(), String> {
+        let workers = required_piece_workers(pieces.len(), root);
+        if workers <= 1 {
+            for piece in pieces {
+                self.make_required(piece, samplers, root, None, true)?;
+            }
+            return Ok(());
+        }
+
+        let next = AtomicUsize::new(0);
+        let failure = Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    if failure.lock().unwrap_or_else(|e| e.into_inner()).is_some() { break }
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(piece) = pieces.get(i) else { break };
+                    if let Err(error) = self.make_required(piece, samplers, root, None, true) {
+                        let mut first = failure.lock().unwrap_or_else(|e| e.into_inner());
+                        if first.is_none() { *first = Some(error) }
+                        break;
+                    }
+                });
+            }
+        });
+        failure.into_inner().unwrap_or_else(|e| e.into_inner()).map_or(Ok(()), Err)
     }
 
     fn make_chain_pieces(&self, pieces: &[Vec<u8>], samplers: &[recomp::pso::StaticSampler], root: PipelineRoot) {
@@ -2400,93 +2652,76 @@ impl Pipelines {
             loaded = path.as_deref().and_then(driver_cache::load);
             cached = loaded.as_ref().map(driver_cache::LoadedBlob::shared);
         }
-        let from_cache = if let Some(bytes) = cached.as_ref() {
-            use crate::hle::d3d12x::real::{cached_creation_status, pso_device_lost, stale_cached_pso_refusal};
-            use windows::core::Interface;
-
-            desc.CachedPSO = D3D12_CACHED_PIPELINE_STATE { pCachedBlob: bytes.as_ptr().cast(), CachedBlobSizeInBytes: bytes.len() };
-            // a driver that cannot use the blob may compile from the DXIL itself and still
-            // return Ok: only the pipeline carrying a blob of the size we handed over is a hit
-            match unsafe { self.dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) } {
-                Ok(pso) => match unsafe { pso.GetCachedBlob() } {
-                    Ok(blob) => (unsafe { blob.GetBufferSize() } == bytes.len()).then_some(pso),
-                    Err(error) if pso_device_lost(error.code().0) => {
-                        drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
-                        return Err(format!("Device lost while checking a cached compute pipeline: {error}"));
-                    }
-                    Err(_) => None,
-                },
-                Err(error) => {
-                    let hr = unsafe { cached_creation_status(self.dev.as_raw(), error.code().0) };
-                    if !stale_cached_pso_refusal(hr) {
-                        drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
-                        return Err(format!("Could not validate a cached compute pipeline ({hr:#x})"));
-                    }
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        // A stale blob is not a usable cache hit. Do not let its presence bypass the offline
-        // size cap and start the expensive uncached driver compile.
-        if cached.is_some() && from_cache.is_none() {
+        // (a blob is written where this process may write it: it claimed the pipeline, or the
+        // blob there was handed to the driver)
+        let persist_path = path.as_deref().filter(|_| _claim.is_some() || cached.is_some());
+        let build = build_with_blob(
+            cached.as_deref().map(Vec::as_slice),
+            persist_path.is_some(),
+            over_cap,
+            |blob| {
+                desc.CachedPSO = blob.map_or_else(Default::default, |b| D3D12_CACHED_PIPELINE_STATE { pCachedBlob: b.as_ptr().cast(), CachedBlobSizeInBytes: b.len() });
+                #[cfg(test)]
+                self.native_creates.fetch_add(1, Ordering::Relaxed);
+                unsafe { self.dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) }
+            },
+            |pso| {
+                DriverBlob::of(unsafe { pso.GetCachedBlob() }.ok()?)
+            },
+        );
+        // A stale blob is not a usable cache hit: remove the file object that supplied it.
+        if cached.is_some() && !matches!(build, BlobBuild::Made { reused: true, .. }) {
             if let Some(loaded) = loaded.take() {
                 let _ = loaded.invalidate();
             }
         }
-        if cached.is_some() && from_cache.is_none() && over_cap {
-            self.capped.fetch_add(1, Ordering::Relaxed);
-            self.capped_bytes.fetch_add(dxil.len(), Ordering::Relaxed);
-            drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
-            return Err(format!("The cached compute pipeline was rejected and {} bytes of DXIL exceed the limit", dxil.len()));
-        }
-        let mut reusable = from_cache.is_some();
-        let r = if let Some(pso) = from_cache {
-            if let (Some(((book, layout), path)), Some(blob)) = (receipt, cached.as_ref()) {
-                book.record(warm_blobs::stamp(path, layout, blob));
+        // (a pipeline the next launch finds in the driver cache: `prepare_compute_variants` may
+        // leave its split pieces to the runtime)
+        let mut reusable = false;
+        let r = match build {
+            // A stale blob is not a usable cache hit. Do not let its presence bypass the offline
+            // size cap and start the expensive uncached driver compile.
+            BlobBuild::Capped => {
+                self.capped.fetch_add(1, Ordering::Relaxed);
+                self.capped_bytes.fetch_add(dxil.len(), Ordering::Relaxed);
+                drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+                return Err(format!("The cached compute pipeline was rejected and {} bytes of DXIL exceed the limit", dxil.len()));
             }
-            self.reused.fetch_add(1, Ordering::Relaxed);
-            Ok(pso)
-        } else {
-            desc.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
-            let pso = unsafe { self.dev.CreateComputePipelineState::<ID3D12PipelineState>(&desc) };
-            let persist_path = path.as_deref().filter(|_| _claim.is_some() || cached.is_some());
-            let persistence = pso.as_ref().ok().map(|pso| match persist_path {
-                None => PersistenceOutcome::Disabled,
-                Some(path) => match unsafe { pso.GetCachedBlob() } {
-                    Ok(blob) => {
-                        let bytes = unsafe { blob.GetBufferPointer() }.cast::<u8>();
-                        let len = unsafe { blob.GetBufferSize() };
-                        if bytes.is_null() || len == 0 {
-                            PersistenceOutcome::BlobUnavailable
-                        } else {
-                            let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
-                            if driver_cache::write(path, bytes) {
-                                if let Some(((book, layout), _)) = receipt {
-                                    book.record(warm_blobs::stamp(path, layout, bytes));
-                                }
-                                PersistenceOutcome::Saved
-                            } else {
-                                PersistenceOutcome::WriteFailed
+            BlobBuild::Made { pso, reused: true, .. } => {
+                reusable = true;
+                if let (Some(((book, layout), path)), Some(blob)) = (receipt, cached.as_ref()) {
+                    book.record(warm_blobs::stamp(path, layout, blob));
+                }
+                self.reused.fetch_add(1, Ordering::Relaxed);
+                Ok(pso)
+            }
+            BlobBuild::Made { pso, reused: false, replacement } => {
+                let persistence = match (persist_path, replacement) {
+                    (None, _) => PersistenceOutcome::Disabled,
+                    (Some(_), None) => PersistenceOutcome::BlobUnavailable,
+                    (Some(path), Some(blob)) => {
+                        if driver_cache::write(path, blob.as_ref()) {
+                            if let Some(((book, layout), _)) = receipt {
+                                book.record(warm_blobs::stamp(path, layout, blob.as_ref()));
                             }
+                            PersistenceOutcome::Saved
+                        } else {
+                            PersistenceOutcome::WriteFailed
                         }
                     }
-                    Err(_) => PersistenceOutcome::BlobUnavailable,
-                },
-            });
-            reusable = matches!(persistence, Some(PersistenceOutcome::Saved));
-            record_fresh_creation(persistence, &self.created, &self.persistence);
-            if let Some(outcome) = persistence {
-                if matches!(outcome, PersistenceOutcome::BlobUnavailable | PersistenceOutcome::WriteFailed)
+                };
+                reusable = matches!(persistence, PersistenceOutcome::Saved);
+                record_fresh_creation(Some(persistence), &self.created, &self.persistence);
+                if matches!(persistence, PersistenceOutcome::BlobUnavailable | PersistenceOutcome::WriteFailed)
                     && !self.persistence_warned.swap(true, Ordering::Relaxed)
                 {
                     if let Some(path) = persist_path {
                         crate::xlog_warn!("Shader preparation: failed to persist driver blob {}; this pipeline will be rebuilt on the next run", path.display());
                     }
                 }
+                Ok(pso)
             }
-            pso
+            BlobBuild::Refused(e) => Err(e),
         };
         let library = match &r {
             Ok(pso) => pipeline_library::store(library_name, pso),
@@ -2507,19 +2742,26 @@ impl Pipelines {
 
 /// The runtime tries a cached whole PSO first. If it has one, build the alternate chain only
 /// when needed at runtime. A staged pipeline corpus still prepares all its declared variants.
-fn prepare_compute_variants(program: &recomp::pso::Compiled, defer_chains: bool, first_indirect_whole: bool,
+/// `prewarm_indirect`: an earlier run's ExecuteIndirect used the split program, which wants the
+/// whole program under the split roots at its first dispatch (`split_whole_roots`), and with the
+/// pieces built, the indirect root's pieces too (`split_piece_roots`). True: the pieces were left.
+fn prepare_compute_variants(program: &recomp::pso::Compiled, defer_chains: bool, prewarm_indirect: bool,
     mut make: impl FnMut(&[u8], PipelineRoot) -> Result<bool, String>,
+    mut make_pieces: impl FnMut(&[Vec<u8>], PipelineRoot) -> Result<(), String>,
 ) -> Result<bool, String> {
-    let chain = program.dispatch_chain.as_deref().filter(|c| c.pieces.len() >= 2);
-    // ExecuteIndirect can require the whole program with the split pipeline's root,
-    // even when the normal whole pipeline is already in the driver cache.
-    let warmed_indirect = first_indirect_whole && chain.is_some()
-        && make(&program.dxil, PipelineRoot::DirectChain).is_ok();
     let reusable = make(&program.dxil, PipelineRoot::Whole)?;
-    let Some(chain) = chain else { return Ok(false) };
-    if defer_chains && reusable { return Ok(true); }
-    for piece in &chain.pieces { make(piece, PipelineRoot::DirectChain)?; }
-    if !warmed_indirect { make(&program.dxil, PipelineRoot::DirectChain)?; }
+    let Some(chain) = program.dispatch_chain.as_deref().filter(|c| c.pieces.len() >= 2) else { return Ok(false) };
+    if defer_chains && reusable {
+        // (a whole form that fails here is made again at its first dispatch)
+        for &root in split_whole_roots(prewarm_indirect) {
+            let _ = make(&program.dxil, root);
+        }
+        return Ok(true);
+    }
+    for &root in split_piece_roots(prewarm_indirect) {
+        make_pieces(&chain.pieces, root)?;
+        make(&program.dxil, root)?;
+    }
     Ok(false)
 }
 
@@ -2535,6 +2777,221 @@ fn parse_pipeline_keys(text: &str) -> std::collections::HashSet<u64> {
 /// to `used-pipelines.txt`. Return the keys this record satisfied so unmatched inputs can be named.
 fn selected_keys(blob: &[u8], selected: &std::collections::HashSet<u64>) -> Vec<u64> {
     [shader::fnv64(blob), pipeline_key(blob)].into_iter().filter(|key| selected.contains(key)).collect()
+}
+
+/// What `--pipelines` made of one program, with the driver's blob of an earlier run or without one
+/// (`build_with_blob`).
+enum BlobBuild<P, B, E> {
+    /// `reused`: made from the blob handed over. `replacement`: the driver's blob of a pipeline
+    /// that was not, to keep for the next run.
+    Made { pso: P, reused: bool, replacement: Option<B> },
+    Refused(E),
+    /// a program over the cap whose blob was not used: not compiled without it
+    Capped,
+}
+
+/// The driver's blob of a made pipeline, read in place: only a blob that replaces a stale one is
+/// read, to be written out.
+struct DriverBlob(windows::Win32::Graphics::Direct3D::ID3DBlob);
+
+impl DriverBlob {
+    /// `None` for an empty blob
+    fn of(blob: windows::Win32::Graphics::Direct3D::ID3DBlob) -> Option<Self> {
+        let blob = Self(blob);
+        (!blob.as_ref().is_empty()).then_some(blob)
+    }
+}
+
+impl AsRef<[u8]> for DriverBlob {
+    fn as_ref(&self) -> &[u8] {
+        let bytes = unsafe { self.0.GetBufferPointer() }.cast::<u8>();
+        let len = unsafe { self.0.GetBufferSize() };
+        if bytes.is_null() || len == 0 {
+            return &[];
+        }
+        // the blob owns its buffer, which lives as long as it does
+        unsafe { std::slice::from_raw_parts(bytes, len) }
+    }
+}
+
+/// The pipeline of one program: `create(Some(blob))` with the blob kept from an earlier run
+/// (`cached`), `create(None)` without one; `blob_of` is the driver's blob of a made pipeline,
+/// asked for a pipeline made without a blob only when it can be kept (`keep`: there is a path
+/// to write it to).
+///
+/// A driver that cannot use the blob may compile from the DXIL itself and still succeed (#1774):
+/// that pipeline is made, so it is not created a second time (#2939). It is a hit only when it
+/// carries a blob of the size handed over; otherwise its own blob replaces the stale one. A
+/// refused blob is compiled again without it. Over the cap a blob that was not used is a miss,
+/// as before: that compile takes tens of minutes and gigabytes and is left to the runtime.
+fn build_with_blob<P, B: AsRef<[u8]>, E>(cached: Option<&[u8]>, keep: bool, over_cap: bool, mut create: impl FnMut(Option<&[u8]>) -> Result<P, E>, blob_of: impl Fn(&P) -> Option<B>) -> BlobBuild<P, B, E> {
+    if let Some(bytes) = cached {
+        match create(Some(bytes)) {
+            Ok(pso) => {
+                let blob = blob_of(&pso);
+                let reused = blob.as_ref().is_some_and(|b| b.as_ref().len() == bytes.len());
+                if !reused && over_cap {
+                    return BlobBuild::Capped;
+                }
+                return BlobBuild::Made { pso, reused, replacement: blob.filter(|_| !reused && keep) };
+            }
+            Err(_) if over_cap => return BlobBuild::Capped,
+            Err(_) => {}
+        }
+    }
+    match create(None) {
+        Ok(pso) => {
+            let replacement = if keep { blob_of(&pso) } else { None };
+            BlobBuild::Made { pso, reused: false, replacement }
+        }
+        Err(e) => BlobBuild::Refused(e),
+    }
+}
+
+#[cfg(test)]
+mod build_with_blob_tests {
+    use super::{build_with_blob, BlobBuild};
+
+    /// A driver for `build_with_blob`: each create is recorded with the blob it was handed, and
+    /// answers `answer(blob)`; a made pipeline is the blob the driver returns for it.
+    struct Driver {
+        creates: Vec<Option<Vec<u8>>>,
+    }
+
+    impl Driver {
+        fn build(&mut self, cached: Option<&[u8]>, over_cap: bool, answer: impl Fn(Option<&[u8]>) -> Result<Vec<u8>, &'static str>) -> BlobBuild<Vec<u8>, Vec<u8>, &'static str> {
+            self.build_keeping(cached, true, over_cap, answer).0
+        }
+
+        /// `build`, with `keep`; also the number of blobs asked of made pipelines
+        fn build_keeping(&mut self, cached: Option<&[u8]>, keep: bool, over_cap: bool, answer: impl Fn(Option<&[u8]>) -> Result<Vec<u8>, &'static str>) -> (BlobBuild<Vec<u8>, Vec<u8>, &'static str>, usize) {
+            let exports = std::cell::Cell::new(0);
+            let built = build_with_blob(
+                cached,
+                keep,
+                over_cap,
+                |blob| {
+                    self.creates.push(blob.map(<[u8]>::to_vec));
+                    answer(blob)
+                },
+                |pso| {
+                    exports.set(exports.get() + 1);
+                    Some(pso.clone()).filter(|b| !b.is_empty())
+                },
+            );
+            (built, exports.get())
+        }
+    }
+
+    #[test]
+    fn without_a_path_a_pipeline_made_without_a_blob_is_not_asked_for_its_blob() {
+        // XCL_PSO_DISK_CACHE=0: nothing to write the blob to, so it is not exported (akimfomin)
+        let mut d = Driver { creates: vec![] };
+        let (built, exports) = d.build_keeping(None, false, false, |_| Ok(good()));
+        let BlobBuild::Made { reused, replacement, .. } = built else { panic!("not made") };
+        assert_eq!(d.creates, vec![None]);
+        assert_eq!(exports, 0);
+        assert!(!reused);
+        assert_eq!(replacement, None);
+    }
+
+    #[test]
+    fn with_a_path_a_pipeline_made_without_a_blob_is_asked_for_its_blob_once() {
+        let mut d = Driver { creates: vec![] };
+        let (_, exports) = d.build_keeping(None, true, false, |_| Ok(good()));
+        assert_eq!(exports, 1);
+    }
+
+    /// the driver's blob of the stock pipeline; a stale one is longer (ettehn's 1,418 → 1,402 bytes)
+    fn good() -> Vec<u8> {
+        (0..1402u32).map(|i| (i * 7) as u8).collect()
+    }
+
+    #[test]
+    fn a_stale_blob_the_driver_takes_is_one_create_and_replaced() {
+        let mut stale = good();
+        stale.extend([0; 16]);
+        let mut d = Driver { creates: vec![] };
+        let BlobBuild::Made { pso, reused, replacement } = d.build(Some(&stale), false, |_| Ok(good())) else { panic!("not made") };
+        assert_eq!(d.creates, vec![Some(stale)], "one native create, with the blob");
+        assert_eq!(pso, good());
+        assert!(!reused);
+        assert_eq!(replacement, Some(good()));
+    }
+
+    #[test]
+    fn a_stale_blob_over_the_cap_the_driver_takes_is_capped_after_one_create() {
+        let mut stale = good();
+        stale.extend([0; 16]);
+        let mut d = Driver { creates: vec![] };
+        assert!(matches!(d.build(Some(&stale), true, |_| Ok(good())), BlobBuild::Capped));
+        assert_eq!(d.creates.len(), 1);
+    }
+
+    #[test]
+    fn a_blob_the_driver_hands_back_over_the_cap_is_a_hit() {
+        let mut d = Driver { creates: vec![] };
+        let BlobBuild::Made { reused, .. } = d.build(Some(&good()), true, |b| Ok(b.unwrap().to_vec())) else { panic!("not made") };
+        assert_eq!(d.creates.len(), 1);
+        assert!(reused);
+    }
+
+    #[test]
+    fn a_returned_blob_of_the_same_size_but_other_bytes_is_one_create() {
+        // akimfomin's control: a size comparison cannot tell these apart, but the one-create rule
+        // holds whatever the hit rule makes of them
+        let mut d = Driver { creates: vec![] };
+        let other: Vec<u8> = good().iter().map(|b| !b).collect();
+        let BlobBuild::Made { pso, .. } = d.build(Some(&good()), false, |_| Ok(other.clone())) else { panic!("not made") };
+        assert_eq!(d.creates.len(), 1);
+        assert_eq!(pso, other);
+    }
+
+    #[test]
+    fn the_blob_the_driver_hands_back_is_a_hit_and_not_written_again() {
+        let mut d = Driver { creates: vec![] };
+        let BlobBuild::Made { reused, replacement, .. } = d.build(Some(&good()), false, |b| Ok(b.unwrap().to_vec())) else { panic!("not made") };
+        assert_eq!(d.creates.len(), 1);
+        assert!(reused);
+        assert_eq!(replacement, None);
+    }
+
+    #[test]
+    fn a_made_pipeline_without_a_blob_is_no_hit() {
+        let mut d = Driver { creates: vec![] };
+        let BlobBuild::Made { reused, replacement, .. } = d.build(Some(&good()), false, |_| Ok(vec![])) else { panic!("not made") };
+        assert_eq!(d.creates.len(), 1);
+        assert!(!reused);
+        assert_eq!(replacement, None);
+    }
+
+    #[test]
+    fn a_refused_blob_is_compiled_again_without_it() {
+        let mut d = Driver { creates: vec![] };
+        let answer = |b: Option<&[u8]>| if b.is_some() { Err("E_INVALIDARG") } else { Ok(good()) };
+        let BlobBuild::Made { reused, replacement, .. } = d.build(Some(b"garbage"), false, answer) else { panic!("not made") };
+        assert_eq!(d.creates, vec![Some(b"garbage".to_vec()), None]);
+        assert!(!reused);
+        assert_eq!(replacement, Some(good()));
+    }
+
+    #[test]
+    fn a_refused_blob_over_the_cap_is_capped_after_one_create() {
+        let mut d = Driver { creates: vec![] };
+        let built = d.build(Some(b"garbage"), true, |b| if b.is_some() { Err("E_INVALIDARG") } else { Ok(good()) });
+        assert!(matches!(built, BlobBuild::Capped));
+        assert_eq!(d.creates.len(), 1);
+    }
+
+    #[test]
+    fn without_a_blob_one_create_and_its_blob_is_kept() {
+        let mut d = Driver { creates: vec![] };
+        let BlobBuild::Made { reused, replacement, .. } = d.build(None, false, |_| Ok(good())) else { panic!("not made") };
+        assert_eq!(d.creates, vec![None]);
+        assert!(!reused);
+        assert_eq!(replacement, Some(good()));
+        assert!(matches!(d.build(None, false, |_| Err("refused")), BlobBuild::Refused("refused")));
+    }
 }
 
 /// A compute program a title used in an earlier run (`--used-only`): its pipeline's key, as the
@@ -2731,9 +3188,10 @@ pub fn warm(target: &Path, all: bool) -> i32 {
 }
 
 pub(crate) fn prepare_for_launch(root: &Path, progress: &LaunchPreparation) -> Result<(), String> {
+    let cache_only = std::env::var("XCL_PREPARE_CACHE_ONLY").is_ok_and(|v| v.trim() == "1");
     let summary = pso_corpus::summary(root)?;
     if let Some(corpus) = &summary {
-        if warm_library::reuse(corpus, &progress.adapter) {
+        if warm_library::reuse(corpus, &progress.adapter, cache_only) {
             let (graphics, compute) = corpus.counts();
             let total = graphics.checked_add(compute).ok_or("Pipeline corpus count overflow")?;
             progress.begin_corpus(total);
@@ -2741,6 +3199,9 @@ pub(crate) fn prepare_for_launch(root: &Path, progress: &LaunchPreparation) -> R
             crate::xlog_info!("Pipeline preparation: reused the complete native pipeline libraries ({total} recipes)");
             return Ok(());
         }
+        cache_only_miss(true, cache_only)?;
+    } else {
+        cache_only_miss(false, cache_only)?;
     }
     let corpus = pso_corpus::discover(root)?;
     let cutoff = std::env::var("XCL_PREPARE_HISTORY_PRESENT").ok();
@@ -2751,7 +3212,7 @@ pub(crate) fn prepare_for_launch(root: &Path, progress: &LaunchPreparation) -> R
         let mut windows = crate::gpu::uma::configured_runtime_windows() as u32;
         if windows > 1 && recomp::pso::heap_windows() { windows |= recomp::HEAP_WINDOWS; }
         let manifest = crate::gpu::recomp::dxc::cache_dir().join("pso-manifest.txt");
-        let selected = milestone::history_selection(&manifest, options.cutoff)?;
+        let selected = milestone::launch_selection(&manifest, &options)?;
         progress.done.store(0, Ordering::Relaxed);
         progress.total.store(selected.compute.len() + selected.graphics.len(), Ordering::Relaxed);
         progress.workers.store(1, Ordering::Relaxed);
@@ -2768,6 +3229,37 @@ pub(crate) fn prepare_for_launch(root: &Path, progress: &LaunchPreparation) -> R
         progress.check_corpus_complete()?;
     }
     Ok(())
+}
+
+fn cache_only_miss(corpus_exists: bool, cache_only: bool) -> Result<(), String> {
+    if !cache_only { return Ok(()) }
+    Err(if corpus_exists {
+        "XCL_PREPARE_CACHE_ONLY=1: the prepared native pipeline cache is not reusable"
+    } else {
+        "XCL_PREPARE_CACHE_ONLY=1: no complete prepared pipeline corpus exists"
+    }.into())
+}
+
+#[cfg(test)]
+#[test]
+fn cache_only_refuses_missing_and_incompatible_preparation() {
+    assert!(cache_only_miss(false, false).is_ok());
+    assert!(cache_only_miss(true, false).is_ok());
+    assert!(cache_only_miss(false, true).unwrap_err().contains("no complete prepared pipeline corpus"));
+    assert!(cache_only_miss(true, true).unwrap_err().contains("not reusable"));
+}
+
+pub fn cache_status(path: &Path) -> i32 {
+    let root = if path.is_file() { path.parent().unwrap_or(path) } else { path };
+    let corpus = match pso_corpus::summary(root) {
+        Ok(Some(corpus)) => corpus,
+        Ok(None) => { eprintln!("xcl cache status: no prepared pipeline corpus under {}", root.display()); return 1; }
+        Err(e) => { eprintln!("xcl cache status: {e}"); return 1; }
+    };
+    match warm_library::status(&corpus, "auto") {
+        Ok(lines) => { for line in lines { println!("{line}"); } 0 }
+        Err(e) => { eprintln!("xcl cache status: {e}"); 1 }
+    }
 }
 
 fn title_inputs(root: &Path) -> Result<Vec<Input>, String> {
@@ -3704,9 +4196,10 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                     match recomp::pso::console_to_dxil_in(&blob, recomp::pso::Stage::Compute, 0, split, windows) {
                         Ok(c) => {
                             if let Some(p) = pipelines {
+                                // (history's ExecuteIndirect records, or a preparation worker's own)
+                                let prewarm_indirect = indirect.or(worker_indirect.as_ref()).is_some_and(|i| used_indirect_split(&blob, i));
                                 if mandatory {
-                                    let first_indirect_whole = worker_indirect.as_ref().is_some_and(|known| used_indirect_split(&blob, known));
-                                    if let Err(e) = p.prepare_compiled_compute(&c, true, first_indirect_whole) {
+                                    if let Err(e) = p.prepare_compiled_compute(&c, true, prewarm_indirect) {
                                         failed.fetch_add(1, Ordering::Relaxed);
                                         let mut logs = errors.lock().unwrap();
                                         if logs.len() < 10 { logs.push(format!("{name}: {e}")); }
@@ -3715,7 +4208,6 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                                     }
                                 } else {
                                     let used = used_earlier.contains(&pipeline_key(&blob));
-                                    let prewarm_indirect = indirect.is_some_and(|i| used_indirect_split(&blob, i));
                                     pipeline_jobs.lock().unwrap().push(PipelineJob { used, prewarm_indirect, compiled: c });
                                 }
                             }
@@ -3799,7 +4291,7 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                             match recomp::dxc::compile_cached(src, "main", profile) {
                                 Ok((bytes, hit)) => {
                                     if pack_proof.is_some() {
-                                        let key = recomp::dxc::cache_key(src, "main", profile);
+                                        let key = recomp::dxc::generated_cache_key(src, "main", profile);
                                         stage_outputs.push((PathBuf::from(format!("{key:016x}.dxil")), bytes.len() as u64));
                                     }
                                     if hit { &cached } else { &compiled }.fetch_add(1, Ordering::Relaxed)
@@ -4481,24 +4973,33 @@ mod tests {
                 pieces: vec![vec![2], vec![3]],
             })),
         };
-        for (allow_defer, reusable, first_indirect_whole) in [
+        for (allow_defer, reusable, prewarm_indirect) in [
             (true, true, false), (true, false, false), (false, true, false),
-            (true, true, true), (true, false, true),
+            (true, true, true), (true, false, true), (false, true, true),
         ] {
-            let mut made = Vec::new();
-            let deferred = prepare_compute_variants(&program, allow_defer, first_indirect_whole, |dxil, root| {
-                made.push((dxil[0], root));
-                Ok(reusable)
-            }).unwrap();
+            let made = std::cell::RefCell::new(Vec::new());
+            let deferred = prepare_compute_variants(&program, allow_defer, prewarm_indirect,
+                |dxil, root| {
+                    made.borrow_mut().push((dxil[0], root));
+                    Ok(reusable)
+                },
+                |pieces, root| {
+                    made.borrow_mut().extend(pieces.iter().map(|piece| (piece[0], root)));
+                    Ok(())
+                },
+            ).unwrap();
             assert_eq!(deferred, allow_defer && reusable);
-            let mut expected = Vec::new();
-            if first_indirect_whole { expected.push((1, PipelineRoot::DirectChain)); }
-            expected.push((1, PipelineRoot::Whole));
-            if !deferred {
-                expected.extend([2, 3].map(|byte| (byte, PipelineRoot::DirectChain)));
-                if !first_indirect_whole { expected.push((1, PipelineRoot::DirectChain)); }
+            let mut expected = vec![(1, PipelineRoot::Whole)];
+            if deferred {
+                // the whole form under the split roots an earlier ExecuteIndirect asks for
+                expected.extend(split_whole_roots(prewarm_indirect).iter().map(|&root| (1, root)));
+            } else {
+                for &root in split_piece_roots(prewarm_indirect) {
+                    expected.extend([2, 3].map(|byte| (byte, root)));
+                    expected.push((1, root));
+                }
             }
-            assert_eq!(made, expected);
+            assert_eq!(made.into_inner(), expected, "defer {allow_defer}, reusable {reusable}, indirect {prewarm_indirect}");
         }
     }
 
@@ -4663,6 +5164,7 @@ mod tests {
             recomp::runner::skip_test(&e);
             return;
         }
+        let _serial = crate::shaders::pipeline_library::BUILD_TEST.lock().unwrap_or_else(|e| e.into_inner());
         struct Temp(std::path::PathBuf);
         impl Drop for Temp {
             fn drop(&mut self) {

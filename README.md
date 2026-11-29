@@ -44,7 +44,7 @@ XCL is a compatibility layer that runs Xbox Series X|S (GDK) games you own on a 
 | **Unicorn Overlord**<br><sub>`SEGAofAmericaInc.Pa253b0c1Y` 1.0.0.6</sub> | ✅&nbsp;playable | fully playable | – |
 | **Fortnite**<br><sub>`436609B6.FortniteClient` 2.0.1461.7919</sub> | ✅&nbsp;works | works fully, as far as the game allows without its online services | the game itself is online-only (multiplayer servers) |
 | **XDefiant**<br><sub>`Ubisoft.XDefiant-Game` 1.0.0.186</sub> | ✅&nbsp;works | works fully, as far as the game allows without its servers | the game's own servers have been shut down |
-| **A newer retail game** | 🚧&nbsp;**≈&nbsp;60&nbsp;%**<br><sub>estimate</sub> | starts in ~4 s, runs at a steady 30 fps without a crash, shows its menus and goes on past the first one to its settings; fits a 32 GB machine (~15 GB committed in the menus). With the NVIDIA integration work now merged into `main` ([#3203](https://github.com/xcl-dev/xcl/pull/3203), formerly [#2057](https://github.com/xcl-dev/xcl/pull/2057)) it goes on into its 3D world: **~5 fps there** on an RTX 5090 (14 fps on average over a whole 5-minute run, its menus and loading included) | not playable yet: the picture of the world is incomplete (its minimap and other mesh pipelines are refused), and it does not keep running there for long |
+| **A newer retail game** | 🚧 | its 3D world loads and is visible, with some graphical artifacts; runs at ~5 fps there; on AMD GPUs use the [`amd-dev`](https://github.com/xcl-dev/xcl/tree/amd-dev) branch | unstable; some graphical artifacts |
 
 ## Highlights
 
@@ -284,6 +284,8 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   With presentation disabled, preparation runs without a window. A staged corpus still gates
   launch when the null renderer is selected. For an unstaged title set `XCL_PREPARE=0`
   to skip startup preparation, or `XCL_PREPARE_GRAPHICS=0` to skip optional graphics history.
+  `XCL_PREPARE_CACHE_ONLY=1` instead stops launch if the complete native cache cannot be reused.
+  `xcl cache status <game>` reports the saved and current identities without preparing pipelines.
   Set `shader_preparation = "used"` or `XCL_PREPARE=used` to prepare compute shaders and
   exact graphics recipes recorded by earlier runs. `XCL_GFX_VARIANT_PRELOAD=1` also records
   related exact graphics recipes. On adapters that support native pipeline libraries, slow
@@ -297,7 +299,8 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   count to also build speculative compute pipelines in the background.
   Under Series S (`lockhart`) the usage manifests and graphics history use `-lockhart` file names.
   `XCL_PREPARE_HISTORY_PRESENT=N` instead prepares at most 500 compute and exact graphics/mesh
-  pipelines used through present `N` in the previous `XCL_PSO_MANIFEST=1` recording. Graphics
+  pipelines used through present `N` in the previous `XCL_PSO_MANIFEST=1` recording; use `tail`
+  to prepare up to 4,096 pipelines first requested after its last present. Graphics
   recipes need a recording made by a build that writes their exact identity; older recordings
   still select compute pipelines. XCL checks the time budget between pipelines
   (`XCL_PREPARE_HISTORY_SECONDS`, 15 by default); one driver call cannot be interrupted.
@@ -352,6 +355,9 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   - `XCL_MUTE_TTS`: the title gets no Windows speech synthesis: its XAccessibility requests are
     answered by XCL's own object, which has closed captions and high contrast only. Off by
     default; any value except empty, `0`, `off` or `false` (in any case) turns it on.
+  - `XCL_RAM_MB=<MB>` / `XCL_RAM_MB=auto`: a hard maximum for the process's working set (unset: none);
+    Windows then takes the pages used least out of RAM as it grows past it. `auto` keeps
+    `XCL_RAM_FREE_MB` (6144 unless given) of the system's RAM available. Commit is unchanged.
   - `XCL_FRAME_INTERVAL_US`: changes the console frame clock. Unset, the title's own frame
     interval (`SetFrameIntervalX`) is kept. `0`, `off` or `uncapped` removes the cap, so
     `WaitFrameEventX` returns at once with a fresh token. A number of microseconds is an upper
@@ -377,12 +383,16 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   the memory cap is tight. Each slice keeps the draw's original mesh group IDs.
 - Translated shaders are reused across XCL rebuilds when the translator sources and DXC
   toolchain are unchanged; `XCL_TRANSLATED_CACHE=0` disables that disk cache.
+  Generated HLSL that differs only in comments or outer indentation shares one DXIL entry;
+  an existing exact-source entry is promoted without recompiling it.
   Loading a cached shader without split pieces reuses the file buffer, avoiding a second
   payload-sized allocation.
-- XCL saves an eligible driver blob when its pipeline takes at least 250 ms to build, even
+- XCL saves an eligible driver blob when its pipeline takes at least 50 ms to build, even
   after the bounded in-memory blob cache fills. This is off by default on AMD;
   `XCL_PSO_DISK_CACHE=1` forces it on, and `XCL_PSO_DISK_CACHE=0` disables it elsewhere.
   Compute blobs with different ordered static-sampler root signatures use separate entries.
+  Pipelines used by an earlier run are dequeued for preload before never-used speculative
+  pipelines resume building ahead; demanded pipelines still overtake either kind.
 - Direct compute dispatches can split large programs into pipelines built in parallel.
   `XCL_DIRECT_SPLIT_INSTRUCTIONS` sets the target instructions per piece (default 12500,
   zero disables splitting). Loops stay in one piece. A strongly connected component over the

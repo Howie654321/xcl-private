@@ -1,0 +1,62 @@
+# Deterministic issue spam/malware filter: neutralizes, closes (not_planned),
+# locks (spam), labels, and (when SPAM_ORG_BLOCK_TOKEN is configured) org-blocks
+# suspected scam/malware/flood accounts using only the GitHub API.
+name: Issue spam filter
+
+on:
+  issues:
+    types: [opened, edited, reopened]
+  workflow_dispatch:
+    inputs:
+      backfill_hours:
+        description: "Scan recent issues from the last N hours and org-block spammers"
+        required: false
+        default: "24"
+        type: string
+      block_users:
+        description: "Optional comma-separated usernames to org-block directly"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  filter:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.actor != 'github-actions[bot]' &&
+       github.event.issue.pull_request == null &&
+       !contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"]'), github.event.issue.author_association))
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    concurrency:
+      group: issue-spam-filter-${{ github.event.issue.number || 'dispatch' }}
+      cancel-in-progress: true
+    steps:
+      - name: Checkout spam filter script only
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/filter_issue_spam.py
+
+      - name: Check and neutralize spam issue
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SPAM_ORG_BLOCK_TOKEN: ${{ secrets.SPAM_ORG_BLOCK_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          BACKFILL_HOURS: ${{ github.event.inputs.backfill_hours }}
+          BLOCK_USERS: ${{ github.event.inputs.block_users }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ -n "$BLOCK_USERS" ]; then
+              python3 scripts/filter_issue_spam.py --repo "$REPO" --block-users "$BLOCK_USERS"
+            else
+              python3 scripts/filter_issue_spam.py --repo "$REPO" --backfill-hours "${BACKFILL_HOURS:-24}"
+            fi
+          else
+            python3 scripts/filter_issue_spam.py --repo "$REPO" --issue "$ISSUE_NUMBER"
+          fi

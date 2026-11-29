@@ -111,7 +111,10 @@ mod placeholders;
 pub mod lazy;
 pub const MEM_TITLE: u32 = 0x4000_0000;
 const STD_ALLOC_MASK: u32 = 0x1000 | 0x2000 | 0x8_0000 | 0x10_0000 | 0x20_0000 | 0x100_0000;
-const STD_PROTECT_MASK: u32 = 0xFF | 0x100 | 0x200 | 0x400;
+/// Standard Win32 page access + PAGE_GUARD (0x100). Strips console PAGE_GRAPHICS_* bits as well
+/// as PAGE_NOCACHE (0x200) and PAGE_WRITECOMBINE (0x400) so CPU-side texture/buffer upload scans
+/// do not read uncached host memory on PC.
+const STD_PROTECT_MASK: u32 = 0xFF | 0x100;
 
 static WARNED_FLAGS: AtomicU32 = AtomicU32::new(0);
 
@@ -997,12 +1000,12 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t: 
             return q;
         }
     }
-    // the title's GPU heaps (committed with a PAGE_GRAPHICS_* protection, write-combined: memory
-    // the CPU writes and the GPU reads, as a PC game's upload heaps): in the coherent window, which
-    // the GPU reads where it is – one copy (a retail game's 4.4 GB; as plain memory its shaders
-    // read zeros, in the sparse windows video memory would have doubled them). The window is as
-    // large as what the title put in it last time with this setting (`uma::coherent_hint`).
-    if addr.is_null() && t & 0x1000 != 0 && p & PAGE_GRAPHICS_ANY != 0 && size <= crate::gpu::uma::MAX_SIZE && std::env::var("XCL_COHERENT_HEAPS").map_or(true, |v| v != "0") {
+    // the title's GPU heaps (committed with a GPU-accessible PAGE_GRAPHICS_* protection,
+    // excluding PAGE_GRAPHICS_NOACCESS): in the coherent window, which the GPU reads where it is –
+    // one copy (a retail game's 4.4 GB; as plain memory its shaders read zeros, in the sparse
+    // windows video memory would have doubled them). The window is as large as what the title put
+    // in it last time with this setting (`uma::coherent_hint`).
+    if addr.is_null() && t & 0x1000 != 0 && p & PAGE_GRAPHICS_GPU_ACCESS != 0 && size <= crate::gpu::uma::MAX_SIZE && std::env::var("XCL_COHERENT_HEAPS").map_or(true, |v| v != "0") {
         let align = if t & 0x2000_0000 != 0 && t & 0x0040_0000 == 0 { 2 << 20 } else { crate::gpu::uma::GRAIN };
         static ASKED: AtomicUsize = AtomicUsize::new(0);
         // `XCL_COHERENT_HEAPS=sparse[:N]`: heaps of at least N MB (all with no N) go to the
@@ -1099,10 +1102,11 @@ fn parse_sparse_heaps(v: &str) -> Option<usize> {
 }
 
 /// Whether a VirtualAlloc that reached the plain-memory fallback is GPU-visible title memory
-/// (a reservation with MEM_GRAPHICS, MEM_LARGE_PAGES / MEM_64K_PAGES or a PAGE_GRAPHICS_*
-/// protection, at no fixed address), which is reserved write-watched (`reserve_watched`).
+/// (a reservation with MEM_GRAPHICS, MEM_LARGE_PAGES / MEM_64K_PAGES or a GPU-accessible
+/// PAGE_GRAPHICS_* protection, at no fixed address), which is reserved write-watched
+/// (`reserve_watched`).
 fn gpu_visible_fallback(addr: *const c_void, t: u32, p: u32) -> bool {
-    addr.is_null() && t & 0x2000 != 0 && (t & (MEM_GRAPHICS | 0x2000_0000) != 0 || p & PAGE_GRAPHICS_ANY != 0)
+    addr.is_null() && t & 0x2000 != 0 && (t & (MEM_GRAPHICS | 0x2000_0000) != 0 || p & PAGE_GRAPHICS_GPU_ACCESS != 0)
 }
 
 /// Plain memory for GPU-visible title memory, write-watched and recorded with the graphics
@@ -1117,9 +1121,9 @@ unsafe fn reserve_watched(size: usize, t: u32, p: u32) -> *mut c_void {
     q
 }
 
-/// PAGE_GRAPHICS_NOACCESS … PAGE_GRAPHICS_NOCACHE (0x800 – 0x40000): the console's protection of
-/// GPU-visible memory
-const PAGE_GRAPHICS_ANY: u32 = 0x7_F800;
+/// GPU-accessible console page protections: PAGE_GRAPHICS_READONLY (0x1000) through
+/// PAGE_GRAPHICS_NOCACHE (0x40000), excluding PAGE_GRAPHICS_NOACCESS (0x800).
+const PAGE_GRAPHICS_GPU_ACCESS: u32 = 0x7_F000;
 
 /// `XCL_TRACE_MEM=1`: the title's allocations of 64 KiB or more (the first 60; `XCL_TRACE_MEM=n`:
 /// the first n when n > 1)
@@ -3477,6 +3481,16 @@ mod tests {
         assert_eq!(sanitize_alloc_type(MEM_TITLE), 0x3000);
         assert_eq!(sanitize_protect(0x1000_0004), 0x04);
         assert_eq!(sanitize_protect(0x2000_0000), mem::PAGE_READWRITE);
+        // PAGE_NOCACHE (0x200), PAGE_WRITECOMBINE (0x400) and PAGE_GRAPHICS_* bits go; PAGE_GUARD (0x100) stays
+        assert_eq!(sanitize_protect(0x2404), mem::PAGE_READWRITE);
+        assert_eq!(sanitize_protect(0x1204), mem::PAGE_READWRITE);
+        assert_eq!(sanitize_protect(mem::PAGE_READWRITE | mem::PAGE_GUARD), mem::PAGE_READWRITE | mem::PAGE_GUARD);
+        // PAGE_GRAPHICS_NOACCESS alone is not GPU-accessible; READONLY / READWRITE / COHERENT are
+        let null = std::ptr::null();
+        assert!(!gpu_visible_fallback(null, 0x2000, mem::PAGE_READWRITE | 0x800));
+        assert!(gpu_visible_fallback(null, 0x2000, mem::PAGE_READWRITE | 0x1000));
+        assert!(gpu_visible_fallback(null, 0x2000, mem::PAGE_READWRITE | 0x2000));
+        assert!(gpu_visible_fallback(null, 0x2000, mem::PAGE_READWRITE | 0x20000));
         unsafe {
             let p = VirtualAlloc(std::ptr::null(), 0x10000, MEM_GRAPHICS | MEM_TITLE | 0x3000, 0x0400_0004);
             assert!(!p.is_null());

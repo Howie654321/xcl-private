@@ -1247,6 +1247,155 @@ fn gpu_valu_float_and_int() {
     }
 }
 
+/// `v_mullit_f32` and `v_cvt_off_f32_i4` against values read from RDNA2 hardware (gfx1036,
+/// native wave64): (S0, S1, S2, result) and (S0, result). Rows with a NaN S0 (its payload bits differ
+/// between hosts) or a denormal operand or result (flushed in the kernel's float mode) are left out.
+const MULLIT_RDNA2: [[u32; 4]; 41] = [
+    [0x40200000, 0x00000000, 0x3f800000, 0x00000000],
+    [0x40200000, 0x0da24260, 0x3f800000, 0x0e4ad2f8],
+    [0x40200000, 0x3f800000, 0x3f800000, 0x40200000],
+    [0x40200000, 0x40200000, 0x3f800000, 0x40c80000],
+    [0x40200000, 0x40400000, 0x3f800000, 0x40f00000],
+    [0x40200000, 0x7149f2ca, 0x3f800000, 0x71fc6f7c],
+    [0x40200000, 0x7f7fffff, 0x3f800000, 0x7f800000],
+    [0x40200000, 0x7f800000, 0x3f800000, 0x7f800000],
+    [0x40200000, 0x7fa00000, 0x3f800000, 0xff7fffff],
+    [0x40200000, 0x7fc00000, 0x3f800000, 0xff7fffff],
+    [0x40200000, 0x80000000, 0x3f800000, 0x00000000],
+    [0x40200000, 0xbf000000, 0x3f800000, 0xbfa00000],
+    [0x40200000, 0xbf800000, 0x3f800000, 0xc0200000],
+    [0x40200000, 0xc0400000, 0x3f800000, 0xc0f00000],
+    [0x40200000, 0xff7fffff, 0x3f800000, 0xff7fffff],
+    [0x40200000, 0xff800000, 0x3f800000, 0xff7fffff],
+    [0x40200000, 0x40400000, 0x00000000, 0xff7fffff],
+    [0x40200000, 0x40400000, 0x0da24260, 0x40f00000],
+    [0x40200000, 0x40400000, 0x7f800000, 0x40f00000],
+    [0x40200000, 0x40400000, 0x7fc00000, 0xff7fffff],
+    [0x40200000, 0x40400000, 0x80000000, 0xff7fffff],
+    [0x40200000, 0x40400000, 0xbf800000, 0xff7fffff],
+    [0x40200000, 0x40400000, 0xff800000, 0xff7fffff],
+    [0x00000000, 0x40400000, 0x3f800000, 0x00000000],
+    [0x0da24260, 0x40400000, 0x3f800000, 0x0e736390],
+    [0x3f800000, 0x40400000, 0x3f800000, 0x40400000],
+    [0x40400000, 0x40400000, 0x3f800000, 0x41100000],
+    [0x7149f2ca, 0x40400000, 0x3f800000, 0x72177618],
+    [0x7f7fffff, 0x40400000, 0x3f800000, 0x7f800000],
+    [0x7f800000, 0x40400000, 0x3f800000, 0x7f800000],
+    [0x80000000, 0x40400000, 0x3f800000, 0x00000000],
+    [0xbf000000, 0x40400000, 0x3f800000, 0xbfc00000],
+    [0xbf800000, 0x40400000, 0x3f800000, 0xc0400000],
+    [0xc0400000, 0x40400000, 0x3f800000, 0xc1100000],
+    [0xff7fffff, 0x40400000, 0x3f800000, 0xff800000],
+    [0xff800000, 0x40400000, 0x3f800000, 0xff800000],
+    [0x00000000, 0x7f800000, 0x3f800000, 0x00000000],
+    [0x00000000, 0xbf800000, 0x3f800000, 0x00000000],
+    [0x00000000, 0x80000000, 0x3f800000, 0x00000000],
+    [0x00000000, 0xff800000, 0x3f800000, 0xff7fffff],
+    [0x7f800000, 0xbf800000, 0x3f800000, 0xff800000],
+];
+const CVT_OFF_RDNA2: [[u32; 2]; 64] = [
+    [0x00000000, 0x00000000],
+    [0x00000001, 0x3d800000],
+    [0x00000002, 0x3e000000],
+    [0x00000003, 0x3e400000],
+    [0x00000004, 0x3e800000],
+    [0x00000005, 0x3ea00000],
+    [0x00000006, 0x3ec00000],
+    [0x00000007, 0x3ee00000],
+    [0x00000008, 0xbf000000],
+    [0x00000009, 0xbee00000],
+    [0x0000000a, 0xbec00000],
+    [0x0000000b, 0xbea00000],
+    [0x0000000c, 0xbe800000],
+    [0x0000000d, 0xbe400000],
+    [0x0000000e, 0xbe000000],
+    [0x0000000f, 0xbd800000],
+    [0x00000010, 0x00000000],
+    [0x00000011, 0x3d800000],
+    [0x00000012, 0x3e000000],
+    [0x00000013, 0x3e400000],
+    [0x00000014, 0x3e800000],
+    [0x00000015, 0x3ea00000],
+    [0x00000016, 0x3ec00000],
+    [0x00000017, 0x3ee00000],
+    [0x00000018, 0xbf000000],
+    [0x00000019, 0xbee00000],
+    [0x0000001a, 0xbec00000],
+    [0x0000001b, 0xbea00000],
+    [0x0000001c, 0xbe800000],
+    [0x0000001d, 0xbe400000],
+    [0x0000001e, 0xbe000000],
+    [0x0000001f, 0xbd800000],
+    [0x0abcd020, 0x00000000],
+    [0x0abcd021, 0x3d800000],
+    [0x0abcd022, 0x3e000000],
+    [0x0abcd023, 0x3e400000],
+    [0x0abcd024, 0x3e800000],
+    [0x0abcd025, 0x3ea00000],
+    [0x0abcd026, 0x3ec00000],
+    [0x0abcd027, 0x3ee00000],
+    [0x0abcd028, 0xbf000000],
+    [0x0abcd029, 0xbee00000],
+    [0x0abcd02a, 0xbec00000],
+    [0x0abcd02b, 0xbea00000],
+    [0x0abcd02c, 0xbe800000],
+    [0x0abcd02d, 0xbe400000],
+    [0x0abcd02e, 0xbe000000],
+    [0x0abcd02f, 0xbd800000],
+    [0x0abcd030, 0x00000000],
+    [0x0abcd031, 0x3d800000],
+    [0x0abcd032, 0x3e000000],
+    [0x0abcd033, 0x3e400000],
+    [0x0abcd034, 0x3e800000],
+    [0x0abcd035, 0x3ea00000],
+    [0x0abcd036, 0x3ec00000],
+    [0x0abcd037, 0x3ee00000],
+    [0x0abcd038, 0xbf000000],
+    [0x0abcd039, 0xbee00000],
+    [0x0abcd03a, 0xbec00000],
+    [0x0abcd03b, 0xbea00000],
+    [0x0abcd03c, 0xbe800000],
+    [0x0abcd03d, 0xbe400000],
+    [0x0abcd03e, 0xbe000000],
+    [0x0abcd03f, 0xbd800000],
+];
+
+#[test]
+fn gpu_mullit_and_cvt_off_match_rdna2() {
+    if !gpu_ready() {
+        return;
+    }
+    let code = prog(&[
+        ("V_MULLIT_F32", "ENC_VOP3", &[("VDST", 10), ("SRC0", V + 1), ("SRC1", V + 2), ("SRC2", V + 3)], None),
+        ("V_CVT_OFF_F32_I4", "ENC_VOP1", &[("VDST", 11), ("SRC0", V + 4)], None),
+    ]);
+    let wave64 = true;
+    let mut st = KernelState::default();
+    for (l, r) in st.vgpr.iter_mut().take(64).enumerate() {
+        let m = MULLIT_RDNA2[l % MULLIT_RDNA2.len()];
+        (r[1], r[2], r[3]) = (m[0], m[1], m[2]);
+        r[4] = CVT_OFF_RDNA2[l][0];
+    }
+    for direct in [false, true] {
+        let dxil = if direct {
+            let o = crate::gpu::dxil::kernel::KernelOptions { wave64, split: !gpu_waves().contains(&true), mem_windows: 1, sampler_base: 0 };
+            crate::gpu::dxil::kernel::translate(&code, o).unwrap_or_else(|e| panic!("direct DXIL: {e}"))
+        } else {
+            let t = translate(&code, &Options { wave64, split_wave64: !gpu_waves().contains(&true), ..Default::default() }).unwrap();
+            assert!(t.complete(), "{:?}
+{}", t.unsupported_why, t.hlsl);
+            super::dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("{e}
+{}", t.hlsl))
+        };
+        let r = runner::run(&dxil, &st, &[]).unwrap();
+        for l in 0..64 {
+            let m = MULLIT_RDNA2[l % MULLIT_RDNA2.len()];
+            assert_eq!(r.vgpr[l][10], m[3], "direct={direct} lane {l}: v_mullit_f32({:#010x}, {:#010x}, {:#010x})", m[0], m[1], m[2]);
+            assert_eq!(r.vgpr[l][11], CVT_OFF_RDNA2[l][1], "direct={direct} lane {l}: v_cvt_off_f32_i4({:#010x})", CVT_OFF_RDNA2[l][0]);
+        }
+    }
+}
+
 /// Output modifiers each instruction kind applies: omod on f64 (clamp stays in double
 /// precision) and on the f64 → f32 / f32 → f16 conversions, and the integer clamp (saturation) of the
 /// unsigned adds, the packed 16-bit adds and the integer dot products.
@@ -1831,8 +1980,126 @@ fn gpu_typed_buffer_loads_and_stores() {
     assert_eq!(r.sgpr[50], 1 | 1 << 5, "s_bitset1");
 }
 
+#[test]
+fn gpu_buffer_d16_loads_of_32_bit_floats_truncate() {
+    // RDNA2 packs a D16 load of a 32-bit float toward zero (boykopovar/AnyPS5#22750). The host's
+    // legacyF32ToF16 truncates on some drivers and rounds to nearest on others (vkd3d-proton), so
+    // these values tell the two apart: 1 + 1.5 / 1.75 ulp, overflow, a denormal half-way.
+    if !gpu_ready() {
+        return;
+    }
+    const IN: [u32; 8] = [0x3F80_3000, 0x3F80_3800, 0x4788_B800, 0xC788_B800, 0x477F_FF00, 0x33C0_0000, 0xBFC0_0000, 0x7F80_0000];
+    const WANT: [u16; 8] = [0x3C01, 0x3C01, 0x7BFF, 0xFBFF, 0x7BFF, 0x0001, 0xBE00, 0x7C00];
+    let ident = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+    let code = prog(&[("BUFFER_LOAD_FORMAT_D16_X", "ENC_MUBUF", &[("VDATA", 10), ("VADDR", 1), ("SRSRC", 3), ("SOFFSET", 128), ("OFFEN", 1)], None)]);
+    let mut mem = vec![0u32; 512];
+    mem[0x40..0x48].copy_from_slice(&IN);
+    let mut st = KernelState::default();
+    st.sgpr[12..16].copy_from_slice(&[0x100, 0, 0x100, ident | 22 << 12]); // 32_FLOAT
+    for (l, r) in st.vgpr.iter_mut().enumerate() {
+        r[1] = 4 * (l % 8) as u32;
+    }
+    let r = runner::run_code(&code, &st, &mem).unwrap();
+    let mut bad = Vec::new();
+    for l in 0..64 {
+        let got = (r.vgpr[l][10] & 0xFFFF) as u16;
+        if got != WANT[l % 8] {
+            bad.push(format!("lane {l}: {:#010x} -> {got:#06x}, want {:#06x}", IN[l % 8], WANT[l % 8]));
+        }
+    }
+    assert!(bad.is_empty(), "{} of 64 differ:
+{}", bad.len(), bad.join("
+"));
+}
+
+/// D16 format loads of 16_UNORM / 16_SNORM: RDNA2 rounds the normalised value to f16 once, to
+/// nearest even (XCL-BT-020, gfx1031; AnyPS5#22750 over 256 16-bit codes, gfx1036). 64 lanes each
+/// load their own code; the expected halves are the exact value rounded once.
+#[test]
+fn gpu_buffer_d16_loads_of_16_bit_norms_round_once() {
+    if !gpu_ready() {
+        return;
+    }
+    const UNORM: [u16; 64] = [0x0000, 0xFFFF, 0xFFAF, 0xFFEF, 0x0801, 0x0803, 0x0805, 0x0807, 0x8000, 0x7FFF, 0x1234, 0x4321, 0xEBBE, 0x78FA, 0xE20F, 0xF2BF, 0x4275, 0x8398, 0xBD51, 0x1BC1, 0xB57A, 0x7378, 0x64F0, 0x9631, 0xA93D, 0x1078, 0xE750, 0x620A, 0x03BF, 0x5971, 0x9EFA, 0xA070, 0xC8CB, 0x2DF2, 0xF2DD, 0xEEA9, 0x028F, 0xD55A, 0x6C19, 0x23A3, 0xE272, 0x61DF, 0x186A, 0xB09A, 0x0F62, 0xAD5F, 0x89C7, 0xDB80, 0x92C3, 0x507A, 0x6FF9, 0x5CFD, 0xF790, 0xCFC4, 0xB827, 0xE334, 0x70BB, 0xF609, 0x5ADA, 0x4EDA, 0xDEC6, 0xCA73, 0xAAE7, 0x0E6C];
+    const UNORM_F16: [u16; 64] = [0x0000, 0x3C00, 0x3BFD, 0x3BFF, 0x2801, 0x2802, 0x2803, 0x2804, 0x3800, 0x3800, 0x2C8D, 0x3432, 0x3B5E, 0x3790, 0x3B10, 0x3B96, 0x3427, 0x381D, 0x39EB, 0x2EF0, 0x39AC, 0x3738, 0x364F, 0x38B2, 0x394A, 0x2C1E, 0x3B3B, 0x3621, 0x237E, 0x3597, 0x38F8, 0x3904, 0x3A46, 0x31BE, 0x3B97, 0x3B75, 0x211E, 0x3AAB, 0x36C2, 0x3074, 0x3B14, 0x361E, 0x2E1B, 0x3985, 0x2BB1, 0x396B, 0x384E, 0x3ADC, 0x3896, 0x3508, 0x3700, 0x35D0, 0x3BBD, 0x3A7E, 0x39C1, 0x3B1A, 0x370C, 0x3BB0, 0x35AE, 0x34EE, 0x3AF6, 0x3A54, 0x3957, 0x2B36];
+    const SNORM: [u16; 64] = [0x0000, 0x7FFF, 0x8000, 0x8001, 0x7FF7, 0x8009, 0x0401, 0x0403, 0xFBFF, 0xC000, 0x4000, 0x0001, 0x0669, 0x5B5B, 0x93FA, 0x9DB5, 0xAA7E, 0x4B72, 0x6920, 0xC24D, 0x6F99, 0x4FDA, 0x507E, 0xE531, 0x1C88, 0x0D1A, 0x3151, 0xDB97, 0xDA66, 0xADB0, 0xF832, 0xE808, 0xFE62, 0xD349, 0xEFCC, 0xFC89, 0xFF9D, 0xAEB5, 0x3CAB, 0xA475, 0x1B07, 0xFCAC, 0x2B11, 0x067A, 0xA023, 0x872F, 0xAC57, 0x775A, 0x3629, 0x315A, 0xA1B8, 0x6C88, 0xA7C3, 0xD5E3, 0xECDC, 0x4E5C, 0x6CEB, 0xFB6D, 0x0ED9, 0x00B7, 0x0A51, 0x205A, 0x490A, 0x246B];
+    const SNORM_F16: [u16; 64] = [0x0000, 0x3C00, 0xBC00, 0xBC00, 0x3BFF, 0xBBFF, 0x2801, 0x2803, 0xA801, 0xB800, 0x3800, 0x0200, 0x2A69, 0x39B6, 0xBAC0, 0xBA25, 0xB958, 0x38B7, 0x3A92, 0xB7B6, 0x3AFA, 0x38FE, 0x3908, 0xB2B4, 0x3322, 0x2E8D, 0x362A, 0xB48D, 0xB4B3, 0xB925, 0xABCE, 0xB1FE, 0xA278, 0xB597, 0xB00D, 0xA6EE, 0x9A30, 0xB915, 0x3795, 0xB9B9, 0x32C2, 0xA6A8, 0x3562, 0x2A7A, 0xB9FE, 0xBB8D, 0xB93B, 0x3B76, 0x36C5, 0x362B, 0xB9E5, 0x3AC9, 0xB984, 0xB544, 0xB0C9, 0x38E6, 0x3ACF, 0xA893, 0x2F6D, 0x1DB8, 0x2D29, 0x340B, 0x3891, 0x348D];
+    let ident = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+    let vs = |base: u32, fmt: u32| [base, 0, 0x100, ident | fmt << 12];
+    let code = prog(&[
+        ("BUFFER_LOAD_FORMAT_D16_X", "ENC_MUBUF", &[("VDATA", 10), ("VADDR", 1), ("SRSRC", 3), ("SOFFSET", 128), ("OFFEN", 1)], None),
+        ("BUFFER_LOAD_FORMAT_D16_X", "ENC_MUBUF", &[("VDATA", 11), ("VADDR", 1), ("SRSRC", 4), ("SOFFSET", 128), ("OFFEN", 1)], None),
+    ]);
+    let mut mem = vec![0u32; 512];
+    for l in 0..64 {
+        let put = |mem: &mut Vec<u32>, base: usize, v: u16| {
+            let (w, sh) = ((base + 2 * l) / 4, 16 * (l % 2));
+            mem[w] |= (v as u32) << sh;
+        };
+        put(&mut mem, 0x100, UNORM[l]);
+        put(&mut mem, 0x200, SNORM[l]);
+    }
+    let mut st = KernelState::default();
+    st.sgpr[12..16].copy_from_slice(&vs(0x100, 7)); // 16_UNORM
+    st.sgpr[16..20].copy_from_slice(&vs(0x200, 8)); // 16_SNORM
+    for (l, r) in st.vgpr.iter_mut().enumerate() {
+        r[1] = 2 * l as u32;
+    }
+    let r = runner::run_code(&code, &st, &mem).unwrap();
+    let mut bad = Vec::new();
+    for l in 0..64 {
+        let (u, s) = ((r.vgpr[l][10] & 0xFFFF) as u16, (r.vgpr[l][11] & 0xFFFF) as u16);
+        if u != UNORM_F16[l] {
+            bad.push(format!("16_UNORM {:#06x}: {u:#06x}, want {:#06x}", UNORM[l], UNORM_F16[l]));
+        }
+        if s != SNORM_F16[l] {
+            bad.push(format!("16_SNORM {:#06x}: {s:#06x}, want {:#06x}", SNORM[l], SNORM_F16[l]));
+        }
+    }
+    assert!(bad.is_empty(), "{} of 128 differ:\n{}", bad.len(), bad.join("\n"));
+}
+
 fn el(name: &str, index: u32, sv: u32, ct: u32, reg: u32, mask: u8) -> crate::gpu::dxbc::SigElement {
     crate::gpu::dxbc::SigElement { name: name.into(), index, system_value: sv, component_type: ct, register: reg, mask, rw_mask: mask, stream: 0 }
+}
+
+#[test]
+fn gpu_wave32_pixel_carry_preserves_adjacent_mask_at_triangle_edges() {
+    if !gpu_ready() {
+        return;
+    }
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32_FLOAT;
+    // GFX1030 wave32. Expected green counts the odd lanes of WQM EXEC. Red
+    // counts the same lanes through s21, after writing the neighboring s20.
+    let words: &[u32] = &[
+        0xbefe097e,                         // s_wqm_b32 exec_lo, exec_lo
+        0x8706ff7e, 0xaaaaaaaa,             // s_and_b32 s6, exec_lo, 0xaaaaaaaa
+        0xbe870f06,                         // s_bcnt1_i32_b32 s7, s6
+        0xd7650002, 0x020100c1,             // v_mbcnt_lo_u32_b32 v2, -1, 0
+        0x36040481,                         // v_and_b32 v2, 1, v2
+        0xd70f1503, 0x020204c1,             // v_add_co_u32 v3, s21, -1, v2
+        0xd70f1403, 0x02020480,             // v_add_co_u32 v3, s20, 0, v2
+        0xd7640004, 0x02010015,             // v_bcnt_u32_b32 v4, s21, 0
+        0x7e080d04, 0x7e0a0c07, 0x7e0c02f2, // convert v4 and s7 to float, set v6 to 1.0
+        0xf800180f, 0x06060504, 0xbf810000, // exp mrt0 v4, v5, v6, v6 done vm; end
+    ];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let ps = super::PsInterface { inputs: vec![el("SV_Position", 0, 1, 3, 0, 15)],
+        outputs: vec![el("SV_Target", 0, 64, 3, 0, 15)], input_ena: 0x300, attrs: None };
+    let t = translate(&code, &Options { wave64: false, mode: Mode::Pixel(ps), ..Default::default() }).unwrap();
+    assert!(t.complete(), "{:?}", t.unsupported_why);
+    let ps = super::dxc::compile(&t.hlsl, "main", "ps_6_6", &[]).unwrap();
+    let vs = super::dxc::compile("float4 main(float2 p:POSITION):SV_Position { return float4(p,0.5,1); }",
+        "main", "vs_6_6", &[]).unwrap();
+    let layout = [runner::VertexElement { semantic: "POSITION", index: 0, format: DXGI_FORMAT_R32G32_FLOAT, offset: 0 }];
+    let triangles = [-1.,-1., 1.,-1., -1.,1., 1.,-1., 1.,1., -1.,1.];
+    let pixels = runner::draw(&vs, &ps, &layout, &triangles, 8, &[], &[], 32, [-99.; 4]).unwrap();
+    assert_eq!(pixels.len(), 1024);
+    for (i, c) in pixels.iter().enumerate() {
+        assert_eq!((c[2], c[3]), (1., 1.), "raster coverage at {i}");
+        assert!((1.0..=16.0).contains(&c[1]), "odd active lanes at {i}: {c:?}");
+        assert_eq!(c[0], c[1], "mask popcount at {i}");
+    }
 }
 
 /// VS + PS pair recompiled to graphics stages and drawn on the GPU: VS inputs from the
@@ -3414,6 +3681,39 @@ fn gpu_images_a16_d16() {
     }
 }
 
+/// v_ldexp_f16 at the edges: ±0 and ±inf keep their value for any exponent (no 0·inf NaN from a
+/// 2^n that overflows f32), NaN stays NaN, underflow lands on 0 and exact scalings stay exact
+/// (#658). Overflow of a finite value is left out: it depends on the f16 rounding mode (#111).
+#[test]
+fn gpu_ldexp_f16_zero_inf_and_large_exponents() {
+    for wave64 in gpu_waves() {
+        let p = prog(&[("V_LDEXP_F16", "ENC_VOP2", &[("VDST", 10), ("SRC0", V), ("VSRC1", 1)], None)]);
+        let (dxil, mem) = kernel_wave(&p, wave64);
+        // (x, n, want)
+        let cases: [(u16, i16, u16); 11] = [
+            (0x0000, 200, 0x0000), (0x8000, 300, 0x8000), (0x0000, 32767, 0x0000), (0x8000, -32768, 0x8000),
+            (0x7C00, -200, 0x7C00), (0xFC00, -300, 0xFC00), (0x7C00, -32768, 0x7C00), (0x7E00, 5, 0x7E00),
+            (0x3C00, -30, 0x0000), (0x0001, 10, 0x0400), (0x3C00, 3, 0x4800),
+        ];
+        let mut st = KernelState::default();
+        for (l, r) in st.vgpr.iter_mut().enumerate() {
+            let (x, n, _) = cases[l % cases.len()];
+            (r[0], r[1], r[10]) = (x as u32, n as u16 as u32, 0);
+        }
+        let r = runner::run(&dxil, &st, &mem).unwrap();
+        let mut bad = Vec::new();
+        for (l, (x, n, want)) in cases.iter().enumerate() {
+            let got = (r.vgpr[l][10] & 0xFFFF) as u16;
+            // any NaN encoding counts as NaN
+            let ok = got == *want || (*want & 0x7C00 == 0x7C00 && *want & 0x3FF != 0 && got & 0x7C00 == 0x7C00 && got & 0x3FF != 0);
+            if !ok {
+                bad.push(format!("ldexp_f16({x:#06x}, {n}) = {got:#06x}, want {want:#06x}"));
+            }
+        }
+        assert!(bad.is_empty(), "wave{}: {} of {} wrong\n{}", if wave64 { 64 } else { 32 }, bad.len(), cases.len(), bad.join("\n"));
+    }
+}
+
 /// f32 → IEEE half bits (exact for the small values used in tests).
 fn half_bits(x: f32) -> u32 {
     if x == 0.0 {
@@ -3693,6 +3993,41 @@ fn gpu_dot2_f32_f16_abs_neg_on_src2() {
             assert_eq!(v[5], f(-3.0), "wave{lanes} lane {l} v_dot2_f32_f16 neg_lo:[0,0,1] neg_hi:[0,0,1]");
             assert_eq!(v[6], f(7.0), "wave{lanes} lane {l} v_dot2_f32_f16 neg_lo:[0,0,1]");
         }
+    }
+}
+
+#[test]
+fn gpu_f16_multiply_preserves_zero_sign() {
+    if !gpu_ready() {
+        return;
+    }
+    let p = prog(&[
+        ("V_MUL_F16", "ENC_VOP2", &[("VDST", 2), ("SRC0", V), ("VSRC1", 1)], None),
+        ("V_PK_MUL_F16", "ENC_VOP3P", &[("VDST", 3), ("SRC0", V), ("SRC1", V + 1), ("OP_SEL_HI", 3), ("OP_SEL_HI_2", 1)], None),
+        ("V_PK_MUL_F16", "ENC_VOP3P", &[("VDST", 4), ("SRC0", V), ("SRC1", V + 1), ("OP_SEL_HI", 3), ("OP_SEL_HI_2", 1), ("NEG", 1), ("NEG_HI", 2)], None),
+        ("V_MUL_F16", "ENC_VOP3", &[("VDST", 5), ("SRC0", V), ("SRC1", V + 1), ("NEG", 1)], None),
+    ]);
+    let cases: [(u32, u32, u32); 4] = [
+        (0x8000_0001, 0x3C00_8000, 0x8000_8000), // +subnormal * -0; -0 * +1
+        (0x0000_8000, 0x8000_8000, 0x8000_0000), // -0 * -0; +0 * -0
+        (0xBC00_3C00, 0x4000_4000, 0xC000_4000), // ordinary nonzero controls
+        (0x0001_8001, 0x8000_0000, 0x8000_8000), // -subnormal * +0; +subnormal * -0
+    ];
+    let mut st = KernelState::default();
+    for (lane, regs) in st.vgpr.iter_mut().enumerate() {
+        let (a, b, _) = cases[lane % cases.len()];
+        regs[0] = a;
+        regs[1] = b;
+        regs[2] = 0xBEEF_0000;
+        regs[5] = 0xCAFE_0000;
+    }
+    let result = runner::run_program(&p, &st, &[]).unwrap().0;
+    for (lane, regs) in result.vgpr.iter().enumerate() {
+        let (_, _, packed) = cases[lane % cases.len()];
+        assert_eq!(regs[2], 0xBEEF_0000 | (packed & 0xFFFF), "lane {lane}: scalar mul");
+        assert_eq!(regs[3], packed, "lane {lane}: packed mul");
+        assert_eq!(regs[4], packed ^ 0x8000_8000, "lane {lane}: packed mul with negated sources");
+        assert_eq!(regs[5], 0xCAFE_0000 | ((packed ^ 0x8000) & 0xFFFF), "lane {lane}: scalar mul with negated source");
     }
 }
 
@@ -5498,8 +5833,8 @@ fn gpu_bvh_intersect_ray() {
     code.extend(mimg("IMAGE_BVH64_INTERSECT_RAY", 116, 60, 2)); // triangle A, 64-bit node id
     code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
     let mut st = KernelState::default();
-    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 1 << 31, u32::MAX, 0]);
-    st.sgpr[12..16].copy_from_slice(&[(base >> 8) as u32, 0, u32::MAX, 0]);
+    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 1 << 31, u32::MAX, 1 << 24]);
+    st.sgpr[12..16].copy_from_slice(&[(base >> 8) as u32, 0, u32::MAX, 1 << 24]);
     // lane 0: ray along +z from the origin; lane 1: the same with t max 3.5; lane 2: from (5, 5)
     let ray = |l: usize| -> ([f32; 3], f32) {
         match l % 3 {
@@ -5872,7 +6207,7 @@ fn gpu_built_bvh_nodes_match_the_cpu_node_test() {
     let mut code = encode("IMAGE_BVH_INTERSECT_RAY", "ENC_MIMG", &[("VDATA", 100), ("VADDR", 0), ("SRSRC", 2), ("DMASK", 15)], None).unwrap();
     code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
     let mut st = KernelState::default();
-    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 1 << 31, u32::MAX, 0]);
+    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 1 << 31, u32::MAX, 1 << 24]);
     let mut r = bvh::tests::rng(17);
     let mut rays = vec![];
     for (l, v) in st.vgpr.iter_mut().enumerate() {
@@ -5940,7 +6275,7 @@ fn gpu_triangle_pair_and_box16_nodes() {
     let mut code = encode("IMAGE_BVH_INTERSECT_RAY", "ENC_MIMG", &[("VDATA", 100), ("VADDR", 0), ("SRSRC", 2), ("DMASK", 15)], None).unwrap();
     code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
     let mut st = KernelState::default();
-    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 1 << 31, u32::MAX, 0]);
+    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 1 << 31, u32::MAX, 1 << 24]);
     let mut r = bvh::tests::rng(5);
     let nodes = [root, t0, t1];
     let mut rays = vec![];
@@ -6105,6 +6440,172 @@ fn gpu_bvh_node_in_an_unmapped_window_returns_a_miss() {
     }
 }
 
+/// `image_bvh_intersect_ray` descriptor options and ray validation across both HLSL and Direct DXIL:
+/// - box-grow ULP expansion (word 1 bits [30:23]) expands valid box32/box16 bounds without
+///   activating inverted or NaN-disabled boxes;
+/// - NaN in origin/dir/inv/tmax or Inf in origin produces a clean miss for boxes and triangles;
+/// - triangle return mode 0 (word 3 bit 24 == 0) returns `(t_num, t_denom, triangle_id + type, hit_status)`
+///   while mode 1 (bit 24 == 1) returns `(t_num, t_denom, i_num, j_num)`.
+#[test]
+fn gpu_bvh_box_grow_nan_inactivation_and_tri_mode0() {
+    if !gpu_ready() {
+        return;
+    }
+    let base = 0x1000usize;
+    let mut mem = vec![0u32; 0x2000 / 4];
+    let w = |mem: &mut Vec<u32>, at: usize, vals: &[u32]| mem[(base + at) / 4..(base + at) / 4 + vals.len()].copy_from_slice(vals);
+    let ff = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+
+    // Box32 at 0: child 0 = [1.0..2.0, -1.0..1.0, 5.0..6.0], child 1 = inverted (mn > mx by 1 ULP),
+    // child 2 = NaN-disabled box, child 3 = invalid.
+    let c0 = 0x100u32 >> 3;
+    let c1 = 0x140u32 >> 3;
+    let c2 = 0x180u32 >> 3;
+    let inv_lo = f32::from_bits(1.0f32.to_bits() + 1);
+    w(&mut mem, 0, &[c0, c1, c2, u32::MAX]);
+    w(&mut mem, 16, &ff(&[1.0, -1.0, 5.0, 2.0, 1.0, 6.0]));
+    w(&mut mem, 40, &ff(&[inv_lo, -1.0, 5.0, 1.0, 1.0, 6.0]));
+    w(&mut mem, 64, &ff(&[f32::NAN, -1.0, 5.0, 2.0, 1.0, 6.0]));
+
+    // Box16 at 0x80: child 0 = [1.0..2.0, -1.0..1.0, 5.0..6.0].
+    let h = |x: f32| half_bits(x);
+    w(&mut mem, 0x80, &[c0, u32::MAX, u32::MAX, u32::MAX]);
+    w(&mut mem, 0x90, &[h(1.0) | (h(-1.0) << 16), h(5.0) | (h(2.0) << 16), h(1.0) | (h(6.0) << 16)]);
+
+    // Triangle node at 0xC0: type 0 = (v0, v1, v2) and type 1 = (v1, v3, v2) in z = 5.
+    // triangle_id dword @60 = 0x0909_0909 (plain vertex order for all 4 slots).
+    w(&mut mem, 0xC0, &ff(&[-1.0, -1.0, 5.0, 1.0, -1.0, 5.0, -1.0, 1.0, 5.0, 1.0, 1.0, 5.0]));
+    let tri_id_word = 0x0909_0909u32;
+    w(&mut mem, 0xC0 + 60, &[tri_id_word]);
+
+    let root32 = 5u32;
+    let root16 = (0x80u32 >> 3) | 4;
+    let tri0 = 0xC0u32 >> 3;
+    let tri1 = tri0 | 1;
+
+    let mimg = |vdata: u64, vaddr: u64, srsrc: u64| encode("IMAGE_BVH_INTERSECT_RAY", "ENC_MIMG", &[("VDATA", vdata), ("VADDR", vaddr), ("SRSRC", srsrc), ("DMASK", 15)], None).unwrap();
+    let mut code = Vec::new();
+    // srsrc 2 (s[8:11]): grow = 0, mode 0 (d3 = 0)
+    // srsrc 3 (s[12:15]): grow = 4 ULPs, mode 1 (d3 = 1 << 24)
+    code.extend(mimg(100, 0, 2));  // box32, grow=0
+    code.extend(mimg(104, 0, 3));  // box32, grow=4
+    code.extend(mimg(108, 20, 2)); // box16, grow=0
+    code.extend(mimg(112, 20, 3)); // box16, grow=4
+    code.extend(mimg(116, 40, 2)); // tri, mode 0
+    code.extend(mimg(120, 40, 3)); // tri, mode 1
+    code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+
+    let mut st = KernelState::default();
+    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 1 << 31, u32::MAX, 0]);
+    st.sgpr[12..16].copy_from_slice(&[(base >> 8) as u32, (1 << 31) | (4 << 23), u32::MAX, 1 << 24]);
+
+    let x_miss_3ulp = f32::from_bits(1.0f32.to_bits() - 3);
+    let x_miss_6ulp = f32::from_bits(1.0f32.to_bits() - 6);
+    let x_hi_3ulp = f32::from_bits(2.0f32.to_bits() + 3);
+    for (l, r) in st.vgpr.iter_mut().enumerate() {
+        let (box_ray, tri_node, tri_ray) = match l % 10 {
+            // 0: 3 ULPs below mn.x -> misses grow=0, hits grow=4
+            0 => ([100.0, x_miss_3ulp, 0.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0], tri0, [100.0, -0.25, -0.25, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0]),
+            // 1: 6 ULPs below mn.x -> misses both grow=0 and grow=4
+            1 => ([100.0, x_miss_6ulp, 0.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0], tri1, [100.0, 0.25, 0.25, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0]),
+            // 2: 3 ULPs above mx.x -> misses grow=0, hits grow=4
+            2 => ([100.0, x_hi_3ulp, 0.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0], tri0, [100.0, 5.0, 5.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0]),
+            // 3: NaN origin -> clean miss on both box and triangle
+            3 => ([100.0, f32::NAN, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], tri0, [100.0, f32::NAN, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]),
+            // 4: +Inf origin -> clean miss
+            4 => ([100.0, f32::INFINITY, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], tri0, [100.0, f32::INFINITY, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]),
+            // 5: -Inf origin -> clean miss
+            5 => ([100.0, f32::NEG_INFINITY, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], tri0, [100.0, f32::NEG_INFINITY, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]),
+            // 6: NaN dir -> clean miss
+            6 => ([100.0, 1.5, 0.0, 0.0, f32::NAN, 0.0, 1.0, 1.0, 1.0, 1.0], tri0, [100.0, 0.0, 0.0, 0.0, f32::NAN, 0.0, 1.0, 1.0, 1.0, 1.0]),
+            // 7: NaN inv_dir -> clean miss
+            7 => ([100.0, 1.5, 0.0, 0.0, 0.0, 0.0, 1.0, f32::NAN, f32::INFINITY, 1.0], tri0, [100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, f32::NAN, f32::INFINITY, 1.0]),
+            // 8: NaN tmax -> clean miss
+            8 => ([f32::NAN, 1.5, 0.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0], tri0, [f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0]),
+            // 9: normal hit with finite origin and +inf inv on zero-dir axes
+            _ => ([100.0, 1.5, 0.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0], tri0, [100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0]),
+        };
+        let put = |r: &mut Vec<u32>, at: usize, node: u32, ray: [f32; 10]| {
+            r[at] = node;
+            for (k, x) in ray.into_iter().enumerate() {
+                r[at + 1 + k] = x.to_bits();
+            }
+        };
+        put(r, 0, root32, box_ray);
+        put(r, 20, root16, box_ray);
+        put(r, 40, tri_node, tri_ray);
+    }
+
+    let opt = on_gpu(Options::default());
+    let hlsl = translate(&code, &opt).unwrap();
+    let hlsl_dxil = super::dxc::compile(&hlsl.hlsl, "main", "cs_6_6", &[]).map_err(|e| format!("{e}\n{}", hlsl.hlsl)).unwrap();
+    let direct_dxil = crate::gpu::dxil::kernel::translate(
+        &code,
+        crate::gpu::dxil::kernel::KernelOptions { wave64: true, split: opt.split_wave64, mem_windows: 1, sampler_base: 0 },
+    )
+    .unwrap();
+
+    const F: u32 = u32::MAX;
+    const TRI_MISS: [u32; 4] = [0x7F80_0000, 0x3F80_0000, 0, 0];
+    for (backend, dxil) in [("hlsl", hlsl_dxil), ("direct-dxil", direct_dxil)] {
+        let res = runner::run(&dxil, &st, &mem).unwrap();
+        for l in 0..64usize {
+            let v = &res.vgpr[l];
+            let q = |at: usize| [v[at], v[at + 1], v[at + 2], v[at + 3]];
+            match l % 10 {
+                0 | 2 => {
+                    assert_eq!(q(100), [F, F, F, F], "{backend} lane {l}: box32 grow=0 misses by 3 ULPs");
+                    assert_eq!(q(104), [c0, F, F, F], "{backend} lane {l}: box32 grow=4 hits c0 only (inverted/NaN stay invalid)");
+                    assert_eq!(q(108), [F, F, F, F], "{backend} lane {l}: box16 grow=0 misses by 3 ULPs");
+                    assert_eq!(q(112), [c0, F, F, F], "{backend} lane {l}: box16 grow=4 hits c0");
+                }
+                1 => {
+                    assert_eq!(q(100), [F, F, F, F], "{backend} lane {l}: box32 grow=0 misses by 6 ULPs");
+                    assert_eq!(q(104), [F, F, F, F], "{backend} lane {l}: box32 grow=4 still misses by 6 ULPs");
+                    assert_eq!(q(108), [F, F, F, F], "{backend} lane {l}: box16 grow=0 misses by 6 ULPs");
+                    assert_eq!(q(112), [F, F, F, F], "{backend} lane {l}: box16 grow=4 still misses by 6 ULPs");
+                }
+                3..=8 => {
+                    assert_eq!(q(100), [F, F, F, F], "{backend} lane {l}: invalid ray misses box32 (grow=0)");
+                    assert_eq!(q(104), [F, F, F, F], "{backend} lane {l}: invalid ray misses box32 (grow=4)");
+                    assert_eq!(q(108), [F, F, F, F], "{backend} lane {l}: invalid ray misses box16 (grow=0)");
+                    assert_eq!(q(112), [F, F, F, F], "{backend} lane {l}: invalid ray misses box16 (grow=4)");
+                    assert_eq!(q(116), TRI_MISS, "{backend} lane {l}: invalid ray misses triangle (mode 0)");
+                    assert_eq!(q(120), TRI_MISS, "{backend} lane {l}: invalid ray misses triangle (mode 1)");
+                }
+                _ => {
+                    assert_eq!(q(100), [c0, F, F, F], "{backend} lane {l}: valid ray hits box32");
+                    assert_eq!(q(108), [c0, F, F, F], "{backend} lane {l}: valid ray hits box16");
+                }
+            }
+            match l % 10 {
+                0 | 9 => {
+                    let m0 = q(116);
+                    let m1 = q(120);
+                    assert_eq!(m0[0], m1[0], "{backend} lane {l}: mode 0 & 1 share t_num");
+                    assert_eq!(m0[1], m1[1], "{backend} lane {l}: mode 0 & 1 share t_denom");
+                    assert!(((f32::from_bits(m0[0]) / f32::from_bits(m0[1])) - 5.0).abs() < 1e-4);
+                    assert_eq!(m0[2], tri_id_word, "{backend} lane {l}: mode 0 type 0 returns triangle_id + 0");
+                    assert_eq!(m0[3], 1, "{backend} lane {l}: mode 0 hit_status == 1");
+                }
+                1 => {
+                    let m0 = q(116);
+                    let m1 = q(120);
+                    assert_eq!(m0[0], m1[0], "{backend} lane {l}: mode 0 & 1 share t_num (tri1)");
+                    assert_eq!(m0[1], m1[1], "{backend} lane {l}: mode 0 & 1 share t_denom (tri1)");
+                    assert_eq!(m0[2], tri_id_word + 1, "{backend} lane {l}: mode 0 type 1 returns triangle_id + 1");
+                    assert_eq!(m0[3], 1, "{backend} lane {l}: mode 0 tri1 hit_status == 1");
+                }
+                2 => {
+                    assert_eq!(q(116), TRI_MISS, "{backend} lane {l}: mode 0 geometric miss");
+                    assert_eq!(q(120), TRI_MISS, "{backend} lane {l}: mode 1 geometric miss");
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Instructions first met in XboxBvhBuilder.dll's shaders: global atomics (float min / max by
 /// a CAS loop), 8 / 16-bit buffer loads / stores and 8 / 16-bit LDS accesses – neighbouring
 /// lanes share dwords, so a non-atomic read-modify-write would lose writes.
@@ -6183,6 +6684,51 @@ fn gpu_global_atomics_and_sub_dword_access() {
         let (sn, bn) = (0xAB00 + n as u32, 0x90 + n as u32);
         assert_eq!((v[49], v[50]), (sn, sn | 0xFFFF_0000), "lane {l}: ds_read_u16 / i16 of the neighbour");
         assert_eq!((v[51], v[52]), (bn, bn | 0xFFFF_FF00), "lane {l}: ds_read_u8 / i8 of the neighbour");
+    }
+}
+
+/// LDS subtracts of a register: one slot per lane without and with the old value returned, and
+/// one slot all lanes subtract from. NVIDIA's Blackwell drivers refuse a pipeline (E_OUTOFMEMORY)
+/// with a group-shared subtract or an add of a negated value.
+#[test]
+fn gpu_ds_sub_u32_of_a_register() {
+    if !gpu_ready() {
+        return;
+    }
+    let ds = |n: &'static str, f: &[(&str, u64)]| encode(n, "ENC_DS", f, None).unwrap_or_else(|x| panic!("{n}: {x}"));
+    let barrier = encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap();
+    let mut code = Vec::new();
+    for (a, d) in [(1, 2), (3, 4), (5, 6)] {
+        code.extend(ds("DS_WRITE_B32", &[("ADDR", a), ("DATA0", d)]));
+    }
+    code.extend(&barrier);
+    code.extend(ds("DS_SUB_U32", &[("ADDR", 1), ("DATA0", 7)]));
+    code.extend(ds("DS_SUB_RTN_U32", &[("VDST", 10), ("ADDR", 3), ("DATA0", 7)]));
+    code.extend(ds("DS_SUB_U32", &[("ADDR", 5), ("DATA0", 7)]));
+    code.extend(&barrier);
+    for (d, a) in [(11, 1), (12, 3), (13, 5)] {
+        code.extend(ds("DS_READ_B32", &[("VDST", d), ("ADDR", a)]));
+    }
+    code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+    let mut st = KernelState::default();
+    for (l, r) in st.vgpr.iter_mut().enumerate() {
+        let l = l as u32;
+        r[1] = 4 * l;
+        r[2] = 10 * l; // below the subtrahend of some lanes: wraps
+        r[3] = 512 + 4 * l;
+        r[4] = 5000 + l;
+        r[5] = 1024;
+        r[6] = 1_000_000;
+        r[7] = 3 * l + 100;
+    }
+    let total: u32 = (0..64).map(|l| 3 * l + 100).sum();
+    let r = runner::run_code(&code, &st, &[]).unwrap();
+    for (l, v) in r.vgpr.iter().enumerate() {
+        let l = l as u32;
+        let x = 3 * l + 100;
+        assert_eq!(v[11], (10 * l).wrapping_sub(x), "lane {l}: ds_sub_u32");
+        assert_eq!((v[10], v[12]), (5000 + l, 5000 + l - x), "lane {l}: ds_sub_rtn_u32 (old, new)");
+        assert_eq!(v[13], 1_000_000 - total, "lane {l}: the shared slot");
     }
 }
 
@@ -9970,6 +10516,113 @@ fn gpu_ds_swizzle_and_bpermute_zero_inactive_lanes() {
     }
 }
 
+/// `ds_permute_b32` as RDNA2 hardware runs it (measured in native wave64 and wave32 on an RDNA2
+/// gfx1036, and in #925): each active lane sends DATA0 to lane `((ADDR + offset) >> 2) & 31` of
+/// its own 32-lane half; of several senders the highest lane wins, an active lane no one sends
+/// to gets 0, inactive lanes neither send nor receive.
+fn ds_permute_reference(lanes: usize, exec: u64, addr: &[u32], offset: u32, data: &[u32], old: u32) -> Vec<u32> {
+    let mut tmp = vec![0u32; lanes];
+    for i in 0..lanes {
+        if exec >> i & 1 == 1 {
+            tmp[(i & 32) | (addr[i].wrapping_add(offset) >> 2) as usize & 31] = data[i];
+        }
+    }
+    (0..lanes).map(|i| if exec >> i & 1 == 1 { tmp[i] } else { old }).collect()
+}
+
+/// The reference model itself, on values read from RDNA2 hardware (gfx1036, native wave64):
+/// a reversal and a cross-half address stay in each 32-lane half, and `ADDR = 4 * lane + 2`
+/// with offset 2 moves each lane on by one (an address and offset shifted apart would give
+/// the identity).
+#[test]
+fn ds_permute_reference_matches_rdna2_values() {
+    let data: Vec<u32> = (0..64).map(|l| 0x1000 + l).collect();
+    let rev: Vec<u32> = (0..64).map(|l| 4 * (63 - l)).collect();
+    let r = ds_permute_reference(64, u64::MAX, &rev, 0, &data, 0);
+    assert_eq!((r[0], r[31], r[32], r[63]), (0x101F, 0x1000, 0x103F, 0x1020));
+    let cross: Vec<u32> = (0..64).map(|l| 4 * ((l + 32) % 64)).collect();
+    assert_eq!(ds_permute_reference(64, u64::MAX, &cross, 0, &data, 0), data);
+    let a: Vec<u32> = (0..64).map(|l| 4 * l + 2).collect();
+    let r = ds_permute_reference(64, u64::MAX, &a, 2, &data, 0);
+    assert_eq!((r[0], r[31], r[32], r[63]), (0x101F, 0x101E, 0x103F, 0x103E));
+}
+
+#[test]
+fn gpu_ds_permute_b32() {
+    let run_case = |wave64: bool, split_wave64: bool| {
+        let lanes = if wave64 { 64 } else { 32 };
+        let exec: u64 = if wave64 { 0xF0F0_FF0F_7777_FFFE } else { 0x7777_FFFE };
+        let mut insns: Vec<(&str, &str, &[(&str, u64)], Option<u32>)> = vec![("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 255)], Some(exec as u32))];
+        if wave64 {
+            insns.push(("S_MOV_B32", "ENC_SOP1", &[("SDST", 127), ("SSRC0", 255)], Some((exec >> 32) as u32)));
+        }
+        insns.extend_from_slice(&[
+            // reversal: within each 32-lane half in wave64, not across them
+            ("DS_PERMUTE_B32", "ENC_DS", &[("VDST", 10), ("ADDR", 1), ("DATA0", 0)], None),
+            // two senders per lane (the higher wins), the upper lanes get nothing; high address bits ignored
+            ("DS_PERMUTE_B32", "ENC_DS", &[("VDST", 11), ("ADDR", 2), ("DATA0", 0)], None),
+            // the offset field moves every lane on by two, wrapping in its half
+            ("DS_PERMUTE_B32", "ENC_DS", &[("VDST", 12), ("ADDR", 3), ("DATA0", 0), ("OFFSET0", 8)], None),
+            // offset 128 = 32 lanes: the identity, it does not move a lane to the other half
+            ("DS_PERMUTE_B32", "ENC_DS", &[("VDST", 13), ("ADDR", 3), ("DATA0", 0), ("OFFSET0", 128)], None),
+            // address and offset are added before the shift: 4 * lane + 2 with offset 2 moves on by one
+            ("DS_PERMUTE_B32", "ENC_DS", &[("VDST", 14), ("ADDR", 4), ("DATA0", 0), ("OFFSET0", 2)], None),
+        ]);
+        let code = prog(&insns);
+        let t = translate(&code, &Options { wave64, split_wave64, ..Default::default() }).unwrap();
+        assert!(t.complete(), "{:?}\n{}", t.unsupported_why, t.hlsl);
+        let dxil = super::dxc::compile(&t.hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{}", t.hlsl));
+        let mut st = KernelState::default();
+        let (mut data, mut a1, mut a2, mut a3, mut a4) = (vec![], vec![], vec![], vec![], vec![]);
+        for l in 0..lanes {
+            data.push(0x1000 + l as u32);
+            a1.push(4 * (lanes - 1 - l) as u32);
+            a2.push(4 * (l / 2) as u32 + 0x0001_0000);
+            a3.push(4 * l as u32);
+            a4.push(4 * l as u32 + 2);
+        }
+        for (l, r) in st.vgpr.iter_mut().take(lanes).enumerate() {
+            (r[0], r[1], r[2], r[3], r[4]) = (data[l], a1[l], a2[l], a3[l], a4[l]);
+            for dst in 10..=14 {
+                r[dst] = 0xCAFE_BABE;
+            }
+        }
+        let r = runner::run(&dxil, &st, &[]).unwrap();
+        let want = [
+            ds_permute_reference(lanes, exec, &a1, 0, &data, 0xCAFE_BABE),
+            ds_permute_reference(lanes, exec, &a2, 0, &data, 0xCAFE_BABE),
+            ds_permute_reference(lanes, exec, &a3, 8, &data, 0xCAFE_BABE),
+            ds_permute_reference(lanes, exec, &a3, 128, &data, 0xCAFE_BABE),
+            ds_permute_reference(lanes, exec, &a4, 2, &data, 0xCAFE_BABE),
+        ];
+        for l in 0..lanes {
+            for (k, w) in want.iter().enumerate() {
+                assert_eq!(r.vgpr[l][10 + k], w[l], "wave{lanes} split={split_wave64} lane {l}: v{}", 10 + k);
+            }
+        }
+    };
+    for wave64 in gpu_waves() {
+        run_case(wave64, false);
+    }
+    if gpu_ready() {
+        run_case(true, true);
+    }
+}
+
+/// `ds_permute_b32` is refused in a wave64 VS / PS that may run in 32-lane waves (lanes 32..63
+/// of the console wave do not exist there), and translated in compute.
+#[test]
+fn ds_permute_b32_refused_where_upper_lanes_do_not_exist() {
+    let code = prog(&[("DS_PERMUTE_B32", "ENC_DS", &[("VDST", 10), ("ADDR", 1), ("DATA0", 0)], None)]);
+    let ps = Mode::Pixel(super::PsInterface { inputs: vec![], outputs: vec![], input_ena: 0x7F, attrs: None });
+    let t = translate(&code, &Options { mode: ps.clone(), wave64: true, split_wave64: true, ..Default::default() }).unwrap();
+    assert_eq!(t.unsupported.get("ds_permute_b32"), Some(&1), "{:?}", t.unsupported);
+    let t = translate(&code, &Options { mode: ps, wave64: true, split_wave64: false, ..Default::default() }).unwrap();
+    assert!(t.complete(), "{:?}", t.unsupported_why);
+    let t = translate(&code, &Options { wave64: true, split_wave64: true, ..Default::default() }).unwrap();
+    assert!(t.complete(), "{:?}", t.unsupported_why);
+}
+
 #[test]
 fn gpu_ldexp_f32() {
     for wave64 in gpu_waves() {
@@ -10213,6 +10866,51 @@ fn gpu_fmt_encode_direct_dxil_int_sat_and_f16_rtz() {
         assert_eq!(r.mem[0x228 / 4], 0x8000_0000, "{backend}: 16_16_FLOAT subnormal RTZ / -0.0");
         assert_eq!(r.mem[0x22C / 4], 0x3DF | (0x7C0 << 10) | (0x7BF << 21), "{backend}: 11_11_10_FLOAT overflow + inf");
         assert_eq!(r.mem[0x230 / 4], 0x3F0 | (0x3C0 << 21), "{backend}: 11_11_10_FLOAT NaN / neg / RTZ");
+    }
+}
+
+/// The 2-bit component of a 2_10_10_10_SNORM format store is ±1 from a magnitude of 0.5 up and 0
+/// below; RDNA2 does not round it to nearest even (AnyPS5#25877, a store sweep of 75 formats on
+/// gfx1036: only this component differs). 12 lanes store x = 0.5, y = 0.25, z = -0.75 and their own w;
+/// the f32 neighbours just below ±0.5 (0x3effffff, 0xbeffffff) store 0, which `floor(|x| + 0.5)`
+/// misses: 0.49999997 + 0.5 rounds to 1.0 in f32.
+#[test]
+fn gpu_buffer_store_two_bit_snorm_rounds_half_away() {
+    if !gpu_ready() {
+        return;
+    }
+    let ident = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+    let code = prog(&[
+        ("BUFFER_STORE_FORMAT_XYZW", "ENC_MUBUF", &[("VDATA", 4), ("VADDR", 1), ("SRSRC", 3), ("SOFFSET", 128), ("OFFEN", 1)], None),
+    ]);
+    // (w, packed word): x, y, z are 10-bit at 0 / 10 / 20, w 2-bit at 30
+    let cases: [(f32, u32); 12] = [
+        (0.5, 0x6812_0100),
+        (-0.5, 0xE812_0100),
+        (0.49, 0x2812_0100),
+        (-0.75, 0xE812_0100),
+        (1.0, 0x6812_0100),
+        (-1.0, 0xE812_0100),
+        (0.499_999_9, 0x2812_0100),
+        (0.500_000_1, 0x6812_0100),
+        (f32::from_bits(0x3EFF_FFFF), 0x2812_0100),
+        (f32::from_bits(0xBEFF_FFFF), 0x2812_0100),
+        (f32::from_bits(0x3F00_0000), 0x6812_0100),
+        (f32::from_bits(0xBF00_0000), 0xE812_0100),
+    ];
+    let mut st = KernelState::default();
+    st.sgpr[12..16].copy_from_slice(&[0x100, 0, 0x100, ident | 51 << 12]); // 2_10_10_10_SNORM
+    for (l, r) in st.vgpr.iter_mut().enumerate() {
+        r[1] = 4 * (l % cases.len()) as u32;
+        r[4] = f(0.5);
+        r[5] = f(0.25);
+        r[6] = f(-0.75);
+        r[7] = f(cases[l % cases.len()].0);
+    }
+    let mem = vec![0u32; 512];
+    let r = runner::run_code(&code, &st, &mem).unwrap();
+    for (k, &(w, want)) in cases.iter().enumerate() {
+        assert_eq!(r.mem[0x100 / 4 + k], want, "w = {w}: {:#010x}, want {want:#010x}", r.mem[0x100 / 4 + k]);
     }
 }
 
@@ -11185,7 +11883,7 @@ fn gpu_bvh_triangle_types_2_and_3() {
     code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
 
     let mut st = KernelState::default();
-    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 0, u32::MAX, 0]);
+    st.sgpr[8..12].copy_from_slice(&[(base >> 8) as u32, 0, u32::MAX, 1 << 24]);
     let set_ray = |r: &mut Vec<u32>, at: usize, node: u32, ox: f32, oy: f32| {
         r[at] = node;
         let v = [100.0f32, ox, oy, 0.0, 0.0, 0.0, 1.0, f32::INFINITY, f32::INFINITY, 1.0];

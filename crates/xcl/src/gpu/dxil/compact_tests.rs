@@ -61,7 +61,11 @@ fn a_large_program_that_repeats_itself_takes_the_compact_form() {
         return;
     }
     let o = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
-    for (copies, compact) in [(2500, true), (2000, false)] {
+    // `repeated(copies)` has 4 basic blocks and 9 non-terminator instructions per copy:
+    // - 2500 copies (10k blocks, 22.5k insts) and 500 copies (2k blocks, 4.5k insts) cross
+    //   the compact threshold and take the compact form;
+    // - 400 copies (1.6k blocks, 3.6k insts) stay below both thresholds and keep plain form.
+    for (copies, compact) in [(2500, true), (500, true), (400, false)] {
         assert_eq!(translate_full(&repeated(copies), o).unwrap().dxil.len(), size(copies, o, compact), "{copies} copies");
     }
 }
@@ -125,6 +129,60 @@ fn early_outs(copies: usize) -> Vec<u8> {
     v.extend(i("S_MOV_B32", "ENC_SOP1", &[("SDST", 3), ("SSRC0", 129)]));
     v.extend(i("S_ENDPGM", "ENC_SOPP", &[]));
     v
+}
+
+/// Copies of one block that differ only in a literal, each after the same scalar load and a
+/// no-op, each with an early out to the end: the load becomes a micro-block of its own, the
+/// no-op goes, and the literal is read from a table.
+fn loads_and_literals(copies: usize) -> Vec<u8> {
+    let i = |n: &str, e: &str, f: &[(&str, u64)], lit: Option<u32>| encode(n, e, f, lit).unwrap_or_else(|x| panic!("{n}: {x}"));
+    let mut v = Vec::new();
+    for k in 0..copies {
+        v.extend(i("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 8), ("SBASE", 1), ("OFFSET", 0), ("SOFFSET", 125)], None));
+        v.extend(i("S_WAITCNT", "ENC_SOPP", &[("SIMM16", 0)], None));
+        v.extend(i("S_ADD_U32", "ENC_SOP2", &[("SDST", 0), ("SSRC0", 0), ("SSRC1", 8)], None));
+        v.extend(i("S_ADD_U32", "ENC_SOP2", &[("SDST", 1), ("SSRC0", 1), ("SSRC1", 255)], Some(1000 + k as u32)));
+        v.extend(i("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 0), ("SSRC1", 4)], None));
+        // to the s_mov after the last copy: 8 dwords per copy (the load and the literal take 2)
+        v.extend(i("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", ((copies - 1 - k) * 8) as u64)], None));
+    }
+    v.extend(i("S_MOV_B32", "ENC_SOP1", &[("SDST", 5), ("SSRC0", 129)], None));
+    v.extend(i("S_ENDPGM", "ENC_SOPP", &[], None));
+    v
+}
+
+#[test]
+fn repeated_loads_split_into_micro_blocks_and_literals_into_a_table() {
+    let code = loads_and_literals(200);
+    let cfg = super::cfg::Cfg::build(&code).unwrap();
+    let leaders = cfg.blocks.iter().filter_map(|b| b.insts.first().map(|&i| cfg.insts[i].pc)).collect();
+    let o = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+    let lw = super::lower::Lw::new(&cfg.insts, &leaders, o, &super::kernel::Entry::Kernel);
+    let p = super::compact::plan(&cfg, &lw).unwrap();
+    assert!(p.mblocks.len() > cfg.rpo.len(), "{} micro-blocks of {} blocks", p.mblocks.len(), cfg.rpo.len());
+    assert!(p.mblocks.iter().all(|b| b.insts.iter().all(|&i| cfg.insts[i].inst.name != "S_WAITCNT")));
+    assert!(p.use_lit && p.inline, "literal table {}, inline successors {}", p.use_lit, p.inline);
+    assert!(p.rep.len() < 8, "{} classes", p.rep.len());
+}
+
+#[test]
+fn gpu_compact_form_with_micro_blocks_and_literal_table_runs_as_the_plain_form() {
+    match (runner::adapter(), runner::wave64_programs_supported(), crate::gpu::recomp::dxc::location()) {
+        (Ok(_), Ok(true), Ok(_)) => {}
+        (a, _, d) => return runner::skip_test(if a.is_err() { "no GPU" } else if d.is_err() { "no DXC" } else { "no wave64" }),
+    }
+    let mut st = KernelState::default();
+    // s[2:3] = 0: the loads read mem[0]; the early out is taken in the 10th copy
+    st.sgpr[4] = 50;
+    let code = loads_and_literals(200);
+    let o = KernelOptions { wave64: true, split: runner::split_wave64(), mem_windows: 1, sampler_base: 0 };
+    let run = |compact: bool| {
+        let k = translate_full_as(&code, o, compact).unwrap_or_else(|e| panic!("compact {compact}: {e}"));
+        runner::run_with_statics(&k.dxil, &st, &[5, 0, 0, 0], &[], &[], &k.static_samplers).expect("GPU run")
+    };
+    let (c, p) = (run(true), run(false));
+    assert_eq!((c.sgpr[0], c.sgpr[1], c.sgpr[5], c.sgpr[8]), (50, (1000..1010).sum::<u32>(), 1, 5));
+    assert_eq!((c.sgpr, c.vgpr, c.scc), (p.sgpr, p.vgpr, p.scc));
 }
 
 #[test]
@@ -213,7 +271,7 @@ fn gpu_compact_inline_table_above_old_cap_checks_late_entries() {
     let leaders = cfg.blocks.iter().filter_map(|b| b.insts.first().map(|&i| cfg.insts[i].pc)).collect();
     let lw = super::lower::Lw::new(&cfg.insts, &leaders, o, &super::kernel::Entry::Kernel);
     let p = super::compact::automatic_plan(&cfg, &lw, false).unwrap();
-    assert!(p.inline && p.words() > 8192 && p.words() <= 12288);
+    assert!(p.inline && p.order.len() > 16384 && p.words() <= 12288);
     let k = translate_full(&code, o).unwrap();
     for initial in [0u32, u32::MAX - 1, 0u32.wrapping_sub(COPIES as u32), 0u32.wrapping_sub((2 * COPIES) as u32), 0u32.wrapping_sub(COPIES as u32 + 1)] {
         let mut st = KernelState::default();

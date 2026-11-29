@@ -5,7 +5,7 @@
 
 use super::lower::{err, Dst, LResult, Lw, VAR_VGPR};
 use super::module::{BinOp, Pred, RmwOp, Value};
-use super::ops::AtomicOp;
+use super::ops::{AtomicOp, WaveBit};
 use super::lower_window::Ea;
 use super::shader::RawUav;
 use crate::gpu::rdna2::{self, Decoded};
@@ -636,6 +636,89 @@ impl Lw {
         self.s.m.set_insert_before_term(prev_ins);
         r
     }
+    /// A D16 format load's non-integer channel `s` (decoded f32 bits) of DST_SEL `sel` as f16.
+    /// UNORM / SNORM data is `code / (2^w - 1)`, rounded once to nearest as RDNA2 does: its
+    /// binary expansion repeats the w-bit code, so its first 32 bits decide the rounding (a tie
+    /// cannot happen). Other channels truncate (`f16_rtz`), as RDNA2 does, whatever the host's
+    /// `legacyF32ToF16` rounds to.
+    fn d16_fmt(&mut self, s: Value, sel: Value, info: Value) -> Value {
+        let f = self.f(s);
+        let plain = self.f16_rtz(f);
+        let ty = self.lshrc(info, 3);
+        let ty = self.andc(ty, 7);
+        let four = self.c(4);
+        let k = self.sub(sel, four);
+        let k = self.andc(k, 3);
+        let six = self.c(6);
+        let k6 = self.mul(k, six);
+        let eight = self.c(8);
+        let shift = self.add(k6, eight);
+        let w = self.bin(BinOp::LShr, info, shift);
+        let w = self.andc(w, 63);
+        let snorm = self.cmpc(Pred::Eq, ty, 1);
+        let one = self.c(1);
+        let wm1 = self.sub(w, one);
+        let we = self.sel(snorm, wm1, w);
+        let dmax = self.bin(BinOp::Shl, one, we);
+        let dmax = self.sub(dmax, one);
+        // the code, back from the decoded value (within 2 ULP of exact)
+        let zf = self.fc(0.0);
+        let onef = self.fc(1.0);
+        let a = self.fabs(f);
+        let u = self.fmax(f, zf);
+        let a = self.sel(snorm, a, u);
+        let a = self.fmin(a, onef);
+        let df = self.uitof(dmax);
+        let y = self.fmul(a, df);
+        let y = self.un(crate::gpu::dxil::ops_core::op::ROUND_NE, y);
+        let y = self.ftoui(y);
+        // first 32 bits of y / dmax
+        let y64 = self.zext64(y);
+        let k32 = self.c64(32);
+        let y64 = self.bin(BinOp::Shl, y64, k32);
+        let d64 = self.zext64(dmax);
+        let p = self.bin(BinOp::UDiv, y64, d64);
+        let p = self.trunc32(p);
+        let lz = self.lzcnt(p);
+        let fourteen = self.c(14);
+        let e = self.sub(fourteen, lz);
+        // normal: 11 bits after the leading one and the round bit
+        let pn = self.bin(BinOp::Shl, p, lz);
+        let b = self.lshrc(pn, 20);
+        let half_ = self.lshrc(b, 1);
+        let rb = self.andc(b, 1);
+        let m = self.add(half_, rb);
+        let em1 = self.sub(e, one);
+        let eh = self.shlc(em1, 10);
+        let normal = self.add(eh, m);
+        // subnormal
+        let s8 = self.lshrc(p, 8);
+        let r7 = self.lshrc(p, 7);
+        let r7 = self.andc(r7, 1);
+        let sub = self.add(s8, r7);
+        let is_normal = self.cmp(Pred::SGe, e, one);
+        let h = self.sel(is_normal, normal, sub);
+        let zero = self.c(0);
+        let y0 = self.cmpc(Pred::Eq, y, 0);
+        let h = self.sel(y0, zero, h);
+        let full = self.cmp(Pred::UGe, y, dmax);
+        let h = self.selc(full, 0x3C00, h);
+        let neg = self.fcmp(Pred::FOLt, f, zf);
+        let sbit = self.c(0x8000);
+        let sgn = self.land(snorm, neg);
+        let sgn = self.sel(sgn, sbit, zero);
+        let h = self.or(h, sgn);
+        // which channels: UNORM / SNORM (ty 0 / 1) of 2..16 bits, a component (sel >= 4)
+        let is_norm = self.cmpc(Pred::ULe, ty, 1);
+        let comp = self.cmpc(Pred::UGe, sel, 4);
+        let w_lo = self.cmpc(Pred::UGe, w, 2);
+        let w_hi = self.cmpc(Pred::ULe, w, 16);
+        let use_n = self.land(is_norm, comp);
+        let use_n = self.land(use_n, w_lo);
+        let use_n = self.land(use_n, w_hi);
+        self.sel(use_n, h, plain)
+    }
+
     fn fmt_desc(&mut self, d3: Value, mtbuf_fmt: Option<u32>) -> FmtDesc {
         let key = (d3, mtbuf_fmt);
         if let Some(&cached) = self.fmt_desc_cache.get(&key) {
@@ -1027,7 +1110,18 @@ impl Lw {
         let cl = self.fmin(cl, p1);
         let cl = self.sel(n, z, cl);
         let s1 = self.fmul(cl, maxs);
-        let s1 = self.un(super::ops_core::op::ROUND_NE, s1);
+        let rne = self.un(super::ops_core::op::ROUND_NE, s1);
+        // a 2-bit component (+-1 / 0) rounds a half away from zero (RDNA2: 0.5 stores 1). Its
+        // magnitude is at most 1, so compare it with 0.5 directly: floor(|s1| + 0.5) would store 1
+        // for 0.49999997 (the f32 sum rounds to 1.0)
+        let half = self.fc(0.5);
+        let a1 = self.fabs(s1);
+        let ge = self.fcmp(Pred::FOGe, a1, half);
+        let neg = self.fcmp(Pred::FOLt, s1, z);
+        let pm1 = self.sel(neg, m1, p1);
+        let away = self.sel(ge, pm1, z);
+        let w2 = self.cmpc(Pred::Eq, w, 2);
+        let s1 = self.sel(w2, away, rne);
         let e1 = self.ftosi(s1);
         let e2 = self.ftoui(f);
         let e3 = self.ftosi(f);
@@ -1274,18 +1368,29 @@ impl Lw {
         let voff = if offen { self.vreg(vaddr + idxen as u64) } else { self.c(0) };
         let stride = self.lshrc(d1, 16);
         let stride = self.andc(stride, 0x3FFF);
-        let off = self.addc(voff, f("OFFSET") as u32);
+        let imm_off = f("OFFSET") as u32;
+        let off = self.addc(voff, imm_off);
+        // 32-bit unsigned add `voff + imm_off` wraps iff `off < voff`; catch wraparound so a
+        // huge `voff` cannot wrap below `d2` while 64-bit `buffer_window()` carries into the next
+        // 4 GiB UMA window (#1893).
+        let off_no_wrap = if imm_off != 0 { Some(self.cmp(Pred::UGe, off, voff)) } else { None };
         let a = self.add(d0, soff);
         let a = self.add(a, off);
         let si = self.mul(stride, index);
         let a = self.add(a, si);
-        self.buffer_window(d0, d1, &[Ea::U(soff), Ea::U(voff), Ea::K(f("OFFSET") as u32), Ea::Mul(stride, index)], name.contains("store"));
+        self.buffer_window(d0, d1, &[Ea::U(soff), Ea::U(voff), Ea::K(imm_off), Ea::Mul(stride, index)], name.contains("store"));
         let act = self.act();
         let szero = self.cmpc(Pred::Eq, stride, 0);
         let idx_ok = self.cmp(Pred::ULt, index, d2);
         let in_range = |lw: &mut Lw, bytes: Value| -> Value {
             let e = lw.add(off, bytes);
-            let ok = lw.cmp(Pred::ULe, e, d2);
+            let e_no_wrap = lw.cmp(Pred::UGe, e, off);
+            let in_bounds = lw.cmp(Pred::ULe, e, d2);
+            let ok = lw.land(e_no_wrap, in_bounds);
+            let ok = match off_no_wrap {
+                Some(nw) => lw.land(nw, ok),
+                None => ok,
+            };
             lw.sel(szero, ok, idx_ok)
         };
         if let Some((n, signed, store, half)) = d16s {
@@ -1408,8 +1513,8 @@ impl Lw {
                     if let Some((_, _, high)) = d16_format {
                         let cur0 = self.vreg(vdata);
                         let lo16 = self.andc(s_val, 0xFFFF);
-                        let sf = self.f(s_val);
-                        let h16 = self.s.f32_to_f16(sf);
+                        let sel0 = self.andc(d3, 7);
+                        let h16 = self.d16_fmt(s_val, sel0, c1.desc.info);
                         let h = self.sel(c1.desc.isint, lo16, h16);
                         if high {
                             let h = self.shlc(h, 16);
@@ -1453,8 +1558,9 @@ impl Lw {
                         let half = |lw: &mut Lw, comp: u64| -> Value {
                             let s = decode_sel(lw, comp);
                             let lo = lw.andc(s, 0xFFFF);
-                            let sf = lw.f(s);
-                            let h = lw.s.f32_to_f16(sf);
+                            let sel = lw.lshrc(d3, 3 * comp as u32);
+                            let sel = lw.andc(sel, 7);
+                            let h = lw.d16_fmt(s, sel, desc.info);
                             lw.sel(desc.isint, lo, h)
                         };
                         for i in 0..count {
@@ -1481,8 +1587,7 @@ impl Lw {
                         let sel = lw.andc(sel, 7);
                         let s = lw.dst_sel(&c, sel, desc.isint);
                         let lo = lw.andc(s, 0xFFFF);
-                        let sf = lw.f(s);
-                        let h = lw.s.f32_to_f16(sf);
+                        let h = lw.d16_fmt(s, sel, desc.info);
                         lw.sel(desc.isint, lo, h)
                     };
                     for i in 0..count {
@@ -1566,7 +1671,16 @@ impl Lw {
         let z = self.c(0);
         Ok(match op {
             "add" | "add_u32" => direct(self, AtomicOp::Add, RmwOp::Add, v),
-            "sub" | "sub_u32" => {
+            // LDS: NVIDIA's Blackwell drivers refuse a pipeline (E_OUTOFMEMORY) with a group-shared
+            // subtract or add of a negated value. The wave op is always 0; it hides the negation
+            // from the driver
+            "sub_u32" => {
+                let n = self.sub(z, v);
+                let o = self.s.wave_active_bit(z, WaveBit::Or);
+                let n = self.or(n, o);
+                direct(self, AtomicOp::Add, RmwOp::Add, n)
+            }
+            "sub" => {
                 let n = self.sub(z, v);
                 direct(self, AtomicOp::Add, RmwOp::Add, n)
             }
@@ -1933,16 +2047,24 @@ impl Lw {
         let bytes = if x2 { 8 } else { 4 };
         let stride = self.lshrc(d1, 16);
         let stride = self.andc(stride, 0x3FFF);
-        let off = self.addc(voff, f("OFFSET") as u32);
+        let imm_off = f("OFFSET") as u32;
+        let off = self.addc(voff, imm_off);
+        let off_no_wrap = if imm_off != 0 { Some(self.cmp(Pred::UGe, off, voff)) } else { None };
         let a = self.add(d0, soff);
         let a = self.add(a, off);
         let si = self.mul(stride, index);
         let a = self.add(a, si);
-        self.buffer_window(d0, d1, &[Ea::U(soff), Ea::U(voff), Ea::K(f("OFFSET") as u32), Ea::Mul(stride, index)], true);
+        self.buffer_window(d0, d1, &[Ea::U(soff), Ea::U(voff), Ea::K(imm_off), Ea::Mul(stride, index)], true);
         let a = self.andc(a, !(bytes - 1));
         let szero = self.cmpc(Pred::Eq, stride, 0);
         let e = self.addc(off, bytes);
-        let r1 = self.cmp(Pred::ULe, e, d2);
+        let e_no_wrap = self.cmp(Pred::UGe, e, off);
+        let in_bounds = self.cmp(Pred::ULe, e, d2);
+        let r1 = self.land(e_no_wrap, in_bounds);
+        let r1 = match off_no_wrap {
+            Some(nw) => self.land(nw, r1),
+            None => r1,
+        };
         let r2 = self.cmp(Pred::ULt, index, d2);
         let ok = self.sel(szero, r1, r2);
         let act = self.act();
@@ -2160,6 +2282,9 @@ impl Lw {
                 return Ok(());
             }
             _ => {}
+        }
+        if self.gfx.is_some() {
+            return err(d, "LDS outside compute");
         }
         if f("GDS") != 0 {
             return err(d, "GDS");
@@ -2617,6 +2742,9 @@ impl Lw {
         if self.gfx.is_some() {
             return self.export_gfx(d, en, tgt, compr, &srcs);
         }
+        if self.res.is_none() || self.geom.is_some() {
+            return err(d, "export target");
+        }
         let act = self.act();
         let mut st = Vec::new();
         for c in 0..4u64 {
@@ -2653,5 +2781,137 @@ impl Lw {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod stage_guard_tests {
+    use super::super::kernel::{self, KernelOptions};
+    use super::super::validate;
+    use crate::gpu::dxbc::SigElement;
+    use crate::gpu::rdna2::encode;
+    use crate::gpu::recomp::{CsInterface, GsInterface, PsInterface, VsInterface};
+
+    fn prog(list: &[(&str, &str, &[(&str, u64)])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, enc, fields) in list {
+            out.extend(encode(name, enc, fields, None).unwrap_or_else(|e| panic!("{name}: {e}")));
+        }
+        out.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+        out
+    }
+
+    fn sig(name: &str, sv: u32, reg: u32) -> SigElement {
+        SigElement { name: name.into(), index: 0, system_value: sv, component_type: 3, register: reg, mask: 0xF, rw_mask: 0xF, stream: 0 }
+    }
+
+    fn opts(wave64: bool, split: bool) -> KernelOptions {
+        KernelOptions { wave64, split, mem_windows: 1, sampler_base: 0 }
+    }
+
+    fn cs_iface() -> CsInterface {
+        CsInterface { threads: [64, 1, 1], user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 1 }
+    }
+
+    fn gs_iface(gs_start: Option<u64>) -> GsInterface {
+        GsInterface {
+            es_inputs: vec![],
+            es_outputs: vec![sig("SV_Position", 1, 0)],
+            outputs: vec![sig("SV_Position", 1, 0)],
+            max_vertex_count: 5,
+            gs_start,
+        }
+    }
+
+    fn vs_iface() -> VsInterface {
+        VsInterface { inputs: vec![sig("POSITION", 0, 0)], outputs: vec![sig("SV_Position", 1, 0)], attr_base: 4, params: None }
+    }
+
+    fn ps_iface() -> PsInterface {
+        PsInterface { inputs: vec![sig("SV_Position", 1, 0)], outputs: vec![sig("SV_Target", 64, 0)], input_ena: 0x302, attrs: None }
+    }
+
+    #[test]
+    fn compute_export_rejected() {
+        let cs = cs_iface();
+        for en in [0xFu64, 0] {
+            let code = prog(&[("EXP", "ENC_EXP", &[("TGT", 0), ("EN", en), ("VSRC0", 0), ("VSRC1", 1), ("VSRC2", 2), ("VSRC3", 3), ("DONE", 1)])]);
+            for wave64 in [false, true] {
+                let err = kernel::translate_compute(&code, opts(wave64, false), &cs).err().unwrap_or_else(|| panic!("compute EXP en={en:#x} wave64={wave64} unexpectedly succeeded"));
+                assert!(err.contains("export target"), "compute EXP en={en:#x} wave64={wave64}: {err:?}");
+                assert!(!err.contains("panicked"), "compute EXP en={en:#x} wave64={wave64} panicked: {err:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn geometry_export_rejected() {
+        let safe_barrier = crate::gpu::recomp::emit::safe_barrier_wanted();
+        for en in [0xFu64, 0] {
+            let code = prog(&[("EXP", "ENC_EXP", &[("TGT", 0), ("EN", en), ("VSRC0", 0), ("VSRC1", 1), ("VSRC2", 2), ("VSRC3", 3), ("DONE", 1)])]);
+            for gs_start in [Some(0), None] {
+                let gs = gs_iface(gs_start);
+                for split in [false, true] {
+                    let err = kernel::translate_geometry(&code, opts(true, split), &gs)
+                        .err()
+                        .unwrap_or_else(|| panic!("geometry EXP en={en:#x} gs_start={gs_start:?} split={split} unexpectedly succeeded"));
+                    let want = if split && gs_start != Some(0) && safe_barrier {
+                        "split wave64 geometry: the ES phase exchanges at group barriers"
+                    } else {
+                        "export target"
+                    };
+                    assert!(err.contains(want), "geometry EXP en={en:#x} gs_start={gs_start:?} split={split}: {err:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn graphics_lds_rejected() {
+        let vs = vs_iface();
+        let ps = ps_iface();
+        let cases: &[(&str, Vec<u8>)] = &[
+            ("ds_read_b32", prog(&[("DS_READ_B32", "ENC_DS", &[("ADDR", 0), ("VDST", 1)])])),
+            ("ds_write_b32", prog(&[("DS_WRITE_B32", "ENC_DS", &[("ADDR", 0), ("DATA0", 1)])])),
+            ("ds_read_b32_gds", prog(&[("DS_READ_B32", "ENC_DS", &[("ADDR", 0), ("VDST", 1), ("GDS", 1)])])),
+        ];
+        for (label, code) in cases {
+            let vs_err = kernel::translate_vertex(code, opts(true, false), &vs).err().unwrap_or_else(|| panic!("VS {label} unexpectedly succeeded"));
+            assert!(vs_err.contains("LDS outside compute"), "VS {label}: {vs_err:?}");
+            let ps_err = kernel::translate_pixel(code, opts(true, false), &ps).err().unwrap_or_else(|| panic!("PS {label} unexpectedly succeeded"));
+            assert!(ps_err.contains("LDS outside compute"), "PS {label}: {ps_err:?}");
+        }
+    }
+
+    #[test]
+    fn valid_stage_ops_still_translate_and_validate() {
+        let kernel_exp = prog(&[("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 0), ("VSRC1", 1), ("VSRC2", 2), ("VSRC3", 3), ("DONE", 1)])]);
+        let dxil = kernel::translate(&kernel_exp, opts(false, false)).expect("kernel EXP");
+        validate::validate(&dxil).expect("kernel EXP validate");
+
+        let compute_lds = prog(&[
+            ("DS_WRITE_B32", "ENC_DS", &[("ADDR", 0), ("DATA0", 1)]),
+            ("DS_READ_B32", "ENC_DS", &[("ADDR", 0), ("VDST", 2)]),
+        ]);
+        let cs = kernel::translate_compute(&compute_lds, opts(false, false), &cs_iface()).expect("compute LDS");
+        validate::validate(&cs.dxil).expect("compute LDS validate");
+
+        let vs_wave_ds = prog(&[
+            ("DS_SWIZZLE_B32", "ENC_DS", &[("VDST", 1), ("ADDR", 0), ("OFFSET0", 0x1F), ("OFFSET1", 0x04)]),
+            ("DS_BPERMUTE_B32", "ENC_DS", &[("VDST", 2), ("ADDR", 0), ("DATA0", 1)]),
+            ("DS_NOP", "ENC_DS", &[]),
+            ("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 0xF), ("VSRC0", 0), ("VSRC1", 1), ("VSRC2", 2), ("VSRC3", 3), ("DONE", 1)]),
+        ]);
+        let vs = kernel::translate_vertex(&vs_wave_ds, opts(true, false), &vs_iface()).expect("VS wave DS");
+        validate::validate(&vs.dxil).expect("VS wave DS validate");
+
+        let ps_wave_ds = prog(&[
+            ("DS_SWIZZLE_B32", "ENC_DS", &[("VDST", 1), ("ADDR", 0), ("OFFSET0", 0x1F), ("OFFSET1", 0x04)]),
+            ("DS_BPERMUTE_B32", "ENC_DS", &[("VDST", 2), ("ADDR", 0), ("DATA0", 1)]),
+            ("DS_NOP", "ENC_DS", &[]),
+            ("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 0), ("VSRC1", 1), ("VSRC2", 2), ("VSRC3", 3), ("DONE", 1), ("VM", 1)]),
+        ]);
+        let ps = kernel::translate_pixel(&ps_wave_ds, opts(true, false), &ps_iface()).expect("PS wave DS");
+        validate::validate(&ps.dxil).expect("PS wave DS validate");
     }
 }

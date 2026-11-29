@@ -179,10 +179,14 @@ impl Lw {
                             self.add(t, w)
                         }
                     };
-                    let (lo, hi) = (self.c(0xFFFF_8000), self.c(0x7FFF));
-                    let t = self.imin(t, hi);
-                    let t = self.imax(t, lo);
-                    self.andc(t, 0xFFFF)
+                    // Select between 16-bit patterns instead of masking `IMax(IMin(t, 0x7FFF), -32768)`:
+                    // NVIDIA Ampere drivers (610.88 / 616.56) drop the `& 0xFFFF` after `IMax(IMin(...))`,
+                    // leaving a sign-extended negative low half (`0xFFFF_xxxx`) that clobbers bits [31:16].
+                    let gt = self.cmpc(Pred::SGt, t, 0x7FFF);
+                    let lt = self.cmpc(Pred::SLt, t, 0xFFFF_8000);
+                    let low = self.andc(t, 0xFFFF);
+                    let r = self.selc(gt, 0x7FFF, low);
+                    self.selc(lt, 0x8000, r)
                 }
                 "v_pk_add_u16" | "v_pk_add_i16" => {
                     let t = self.add(a, b);
@@ -280,7 +284,8 @@ impl Lw {
 
     /// The highest VGPR the program names (relative moves index up to it).
     fn top_vgpr(&self) -> u64 {
-        self.init.touched.iter().filter(|&&v| (VAR_VGPR..VAR_VGPR + 256).contains(&v)).map(|&v| (v - VAR_VGPR) as u64).max().unwrap_or(0)
+        let touched = self.init.touched.iter().filter(|&&v| (VAR_VGPR..VAR_VGPR + 256).contains(&v)).map(|&v| (v - VAR_VGPR) as u64).max().unwrap_or(0);
+        touched.max(self.max_vgpr)
     }
 
     pub fn movrel(&mut self, d: &Decoded, name: &str) -> LResult<()> {
@@ -292,9 +297,12 @@ impl Lw {
         let m0 = self.sreg(124);
         let top = self.top_vgpr().max(vdst).max(src_code.saturating_sub(256));
         let (rd_idx, wr_idx) = match name {
-            "v_movrels_b32" => (Some(m0), None),
-            "v_movreld_b32" => (None, Some(m0)),
-            "v_movrelsd_b32" => (Some(m0), Some(m0)),
+            "v_movrels_b32" => (Some(self.andc(m0, 0xFF)), None),
+            "v_movreld_b32" => (None, Some(self.andc(m0, 0xFF))),
+            "v_movrelsd_b32" => {
+                let m = self.andc(m0, 0xFF);
+                (Some(m), Some(m))
+            }
             "v_movrelsd_2_b32" => {
                 let r = self.andc(m0, 0x3FF);
                 let w = self.lshrc(m0, 16);
@@ -374,7 +382,8 @@ impl Lw {
     pub fn valu16(&mut self, d: &Decoded, name: &str) -> LResult<()> {
         let (outs, ins) = Self::ops(d);
         let m = Self::mods(d);
-        let u: Vec<Value> = self.sources(d, &ins, name.contains("f16"))?.into_iter().map(Src::w).collect();
+        let src_f16 = name.contains("f16") && !matches!(name, "v_cvt_f16_u16" | "v_cvt_f16_i16");
+        let u: Vec<Value> = self.sources(d, &ins, src_f16)?.into_iter().map(Src::w).collect();
         let plain = d.variant == Variant::Plain;
         let z = self.c(0);
         let half = |s: &mut Self, i: usize| -> Value {
@@ -548,11 +557,10 @@ impl Lw {
                 fr(self, e)
             }
             "v_ldexp_f16" => {
+                // exact on the bits, like v_ldexp_f32: x * exp2(n) gives NaN for 0 * inf and inf * 0
                 let x = fh(self, 0);
                 let n = si(self, 1);
-                let nf = self.sitof(n);
-                let p = self.un(op::EXP, nf);
-                let e = self.fmul(x, p);
+                let e = self.ldexp_f(x, n);
                 fr(self, e)
             }
             "v_rcp_f16" => f1!(|s: &mut Self, x| {
@@ -606,6 +614,34 @@ impl Lw {
             "v_cvt_norm_i16_f16" => {
                 let x = hb(self, 0);
                 self.cvt_norm_i16_f16(x)
+            }
+            // clamp: saturate to the 16-bit range (computed exactly in 32 bits)
+            "v_add_nc_u16" | "v_add_u16" | "v_sub_nc_u16" | "v_sub_u16" | "v_subrev_nc_u16" | "v_subrev_u16" | "v_mad_u16" if m.clamp => {
+                match name {
+                    "v_sub_nc_u16" | "v_sub_u16" => { let (t, u) = (self.sub(a, b), self.cmp(Pred::ULt, a, b)); self.selc(u, 0, t) }
+                    "v_subrev_nc_u16" | "v_subrev_u16" => { let (t, u) = (self.sub(b, a), self.cmp(Pred::ULt, b, a)); self.selc(u, 0, t) }
+                    _ => {
+                        let t = if name == "v_mad_u16" { let p = self.mul(a, b); self.add(p, c) } else { self.add(a, b) };
+                        let k = self.c(0xFFFF);
+                        self.umin(t, k)
+                    }
+                }
+            }
+            "v_add_nc_i16" | "v_sub_nc_i16" | "v_mad_i16" if m.clamp => {
+                let (x, y) = (si(self, 0), si(self, 1));
+                let t = match name {
+                    "v_add_nc_i16" => self.add(x, y),
+                    "v_sub_nc_i16" => self.sub(x, y),
+                    _ => { let w = si(self, 2); let p = self.mul(x, y); self.add(p, w) }
+                };
+                // Avoid `IMax(IMin(t, 0x7FFF), -32768) & 0xFFFF`: older NVIDIA Ampere drivers
+                // miscompile the post-clamp mask and leak `0xFFFF` into bits [31:16] on negative
+                // results when OR'd into the preserved high half.
+                let hi = self.cmpc(Pred::SGt, t, 0x7FFF);
+                let lo = self.cmpc(Pred::SLt, t, 0xFFFF_8000);
+                let low = self.andc(t, 0xFFFF);
+                let r = self.selc(hi, 0x7FFF, low);
+                self.selc(lo, 0x8000, r)
             }
             "v_add_nc_u16" | "v_add_u16" | "v_add_nc_i16" => {
                 let t = self.add(a, b);
@@ -1454,6 +1490,183 @@ mod cmp64_tests {
 }
 
 #[cfg(test)]
+mod i16_clamp_mask_tests {
+    use crate::gpu::dxil::{kernel, validate};
+    use crate::gpu::rdna2;
+    use crate::gpu::recomp::runner;
+
+    fn sat16(v: i32) -> u32 {
+        v.clamp(-32768, 32767) as u32 & 0xFFFF
+    }
+
+    fn pk(lo: i16, hi: i16) -> u32 {
+        (lo as u16 as u32) | ((hi as u16 as u32) << 16)
+    }
+
+    /// Direct DXIL `v_pk_add_i16`, `v_pk_sub_i16`, and `v_pk_mad_i16` with `CLAMP=1` must saturate
+    /// via 32-bit signed comparisons and `select` over 16-bit masked values without `IMin`/`IMax`
+    /// or `Int64Ops`.
+    #[test]
+    fn v_pk_i16_clamp_uses_masked_select_without_imin_imax() {
+        const V: u64 = 256;
+        let pk2 = |dst: u64| [("VDST", dst), ("SRC0", V), ("SRC1", V + 1), ("OP_SEL_HI", 3), ("CLAMP", 1)];
+        let mut code = rdna2::encode("V_PK_ADD_I16", "ENC_VOP3P", &pk2(4), None).unwrap();
+        code.extend(rdna2::encode("V_PK_SUB_I16", "ENC_VOP3P", &pk2(5), None).unwrap());
+        code.extend(
+            rdna2::encode(
+                "V_PK_MAD_I16",
+                "ENC_VOP3P",
+                &[("VDST", 6), ("SRC0", V), ("SRC1", V + 1), ("SRC2", V + 2), ("OP_SEL_HI", 3), ("OP_SEL_HI_2", 1), ("CLAMP", 1)],
+                None,
+            )
+            .unwrap(),
+        );
+        code.extend(rdna2::encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+        let ko = kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+        let dxil = kernel::translate(&code, ko).expect("direct translate");
+        if !validate::validator_supported() {
+            validate::skip_validation();
+            return;
+        }
+        validate::validate(&dxil).expect("dxil validate");
+        let dis = validate::disassemble(&dxil).expect("dxil disassemble");
+        assert!(!dis.contains("64-bit integers"), "v_pk_*_i16 CLAMP must not require Int64Ops:\n{dis}");
+        assert!(!dis.contains("@dx.op.binary.i32(i32 37,"), "v_pk_*_i16 CLAMP must not emit IMax:\n{dis}");
+        assert!(!dis.contains("@dx.op.binary.i32(i32 38,"), "v_pk_*_i16 CLAMP must not emit IMin:\n{dis}");
+        assert!(dis.contains("icmp sgt i32"), "v_pk_*_i16 CLAMP must compare against upper i16 bound:\n{dis}");
+        assert!(dis.contains("icmp slt i32"), "v_pk_*_i16 CLAMP must compare against lower i16 bound:\n{dis}");
+        assert!(dis.contains("select i1"), "v_pk_*_i16 CLAMP must saturate via select:\n{dis}");
+    }
+
+    /// Direct DXIL `v_pk_add_i16` / `v_pk_sub_i16` / `v_pk_mad_i16` with `CLAMP=1` (distinct source
+    /// registers), plus `v_cvt_pk_i16_i32` and `v_cvt_i16_f16` controls across the saturation edges
+    /// on the GPU: a negative saturated low half must not spill into bits [31:16]. With
+    /// `IMax(IMin(t, 0x7FFF), -0x8000) & 0xFFFF`, NVIDIA Ampere (RTX 3070 616.56 / RTX 3060 610.88)
+    /// returned e.g. `0xFFFF_FFFE` for `[-1, 1] - [1, 1]` instead of `0x0000_FFFE`.
+    #[test]
+    fn gpu_i16_clamp_negative_low_half_keeps_high_half() {
+        match runner::wave32_supported() {
+            Ok(true) => {}
+            Ok(false) => return runner::skip_test("no wave32"),
+            Err(e) => return runner::skip_test(&e),
+        }
+        const V: u64 = 256;
+        let pk2 = |dst: u64| [("VDST", dst), ("SRC0", V), ("SRC1", V + 1), ("OP_SEL_HI", 3), ("CLAMP", 1)];
+        let mut code = rdna2::encode("V_PK_ADD_I16", "ENC_VOP3P", &pk2(4), None).unwrap();
+        code.extend(rdna2::encode("V_PK_SUB_I16", "ENC_VOP3P", &pk2(5), None).unwrap());
+        code.extend(
+            rdna2::encode(
+                "V_PK_MAD_I16",
+                "ENC_VOP3P",
+                &[("VDST", 6), ("SRC0", V), ("SRC1", V + 1), ("SRC2", V + 9), ("OP_SEL_HI", 3), ("OP_SEL_HI_2", 1), ("CLAMP", 1)],
+                None,
+            )
+            .unwrap(),
+        );
+        code.extend(rdna2::encode("V_CVT_PK_I16_I32", "ENC_VOP3", &[("VDST", 7), ("SRC0", V + 2), ("SRC1", V + 3)], None).unwrap());
+        code.extend(rdna2::encode("V_CVT_I16_F16", "ENC_VOP1", &[("VDST", 8), ("SRC0", V + 10)], None).unwrap());
+        code.extend(rdna2::encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+        let ko = kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+        let dxil = kernel::translate(&code, ko).expect("direct translate");
+
+        // [a_lo, a_hi] and [b_lo, b_hi]; the remaining lanes take pseudo-random halves
+        let pairs: [[i16; 4]; 16] = [
+            [-1, 1, 1, 1],
+            [-32768, 100, 1, -7],
+            [-2, 3, -32768, 4],
+            [5, 1, 1, 1],
+            [32767, -32768, 1, -1],
+            [-32768, 32767, -1, 1],
+            [-32768, -32768, -32768, -32768],
+            [32767, 32767, 32767, 32767],
+            [-23, 0, 0, 0],
+            [-100, 200, -100, 200],
+            [0, 0, 0, 0],
+            [-16384, 16384, -16385, 16384],
+            [-1, -1, -1, -1],
+            [100, -100, 200, 50],
+            [-32767, 5, 2, 6],
+            [1, -1, -32768, 32767],
+        ];
+        // [c_lo, c_hi] addends for `v_pk_mad_i16` (`sat16(a * b + c)`), exercising negative
+        // in-range low halves, positive/negative saturation, and 32-bit intermediate cancellation.
+        let mad_c: [[i16; 2]; 16] = [
+            [-1, 0],
+            [-1, 10],
+            [0, 1],
+            [-10, 0],
+            [1, -1],
+            [-32768, 1],
+            [-32768, 32767],
+            [32767, -32768],
+            [-23, 5],
+            [-20000, -32768],
+            [0, 0],
+            [0, 0],
+            [-32768, -32768],
+            [-32768, 1000],
+            [-10, 7],
+            [-1, 1],
+        ];
+        let cvt_pk: [(i32, i32); 8] =
+            [(-1, 1), (-40000, 1), (40000, -40000), (-32768, 32767), (-32769, 32768), (5, 7), (i32::MIN, i32::MAX), (-23, -23)];
+        // binary16 bits and the truncated, saturated result
+        let cvt_h: [(u32, i16); 8] = [
+            (0xBC00, -1),     // -1.0
+            (0xCDC0, -23),    // -23.0
+            (0xF8E2, -32768), // -40000.0
+            (0x78E2, 32767),  // 40000.0
+            (0xF800, -32768), // -32768.0
+            (0xFBFF, -32768), // -65504.0
+            (0x3C00, 1),      // 1.0
+            (0x0000, 0),      // +0.0
+        ];
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+        let mut st = runner::KernelState::default();
+        let mut want = Vec::new();
+        for (lane, r) in st.vgpr.iter_mut().take(32).enumerate() {
+            let (p, mc) = if lane < pairs.len() {
+                (pairs[lane], mad_c[lane])
+            } else {
+                let (x, y, z) = (rnd(), rnd(), rnd());
+                ([x as i16, (x >> 16) as i16, y as i16, (y >> 16) as i16], [z as i16, (z >> 16) as i16])
+            };
+            let (c0, c1) = if lane < cvt_pk.len() {
+                cvt_pk[lane]
+            } else {
+                (rnd() as i32 >> (lane % 16), rnd() as i32 >> (lane % 13))
+            };
+            let (h, hv) = cvt_h[lane % cvt_h.len()];
+            (r[0], r[1], r[2], r[3], r[9], r[10]) = (pk(p[0], p[1]), pk(p[2], p[3]), c0 as u32, c1 as u32, pk(mc[0], mc[1]), h);
+            let (a, b, c) = ([p[0] as i32, p[1] as i32], [p[2] as i32, p[3] as i32], [mc[0] as i32, mc[1] as i32]);
+            want.push([
+                sat16(a[0] + b[0]) | (sat16(a[1] + b[1]) << 16),
+                sat16(a[0] - b[0]) | (sat16(a[1] - b[1]) << 16),
+                sat16(a[0] * b[0] + c[0]) | (sat16(a[1] * b[1] + c[1]) << 16),
+                sat16(c0) | (sat16(c1) << 16),
+                hv as u16 as u32,
+            ]);
+        }
+        let res = runner::run(&dxil, &st, &[]).expect("GPU run");
+        let names = ["v_pk_add_i16 clamp", "v_pk_sub_i16 clamp", "v_pk_mad_i16 clamp", "v_cvt_pk_i16_i32", "v_cvt_i16_f16"];
+        let mut bad = Vec::new();
+        for (lane, w) in want.iter().enumerate() {
+            for (k, &e) in w.iter().enumerate() {
+                let got = res.vgpr[lane][4 + k];
+                if got != e {
+                    bad.push(format!("lane {lane} {}: got {got:#010X}, want {e:#010X}", names[k]));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} mismatches:\n{}", bad.len(), bad.join("\n"));
+    }
+}
+
+#[cfg(test)]
 mod rcp_d_tests {
     use crate::gpu::dxil::{kernel, validate};
     use crate::gpu::rdna2;
@@ -1577,5 +1790,105 @@ mod rcp_d_tests {
             }
         }
         assert!(bad.is_empty(), "direct DXIL rcp_d edge failures:\n{}", bad.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod valu16_clamp_tests {
+    use crate::gpu::dxil::{kernel, validate};
+    use crate::gpu::rdna2;
+    use crate::gpu::recomp::runner;
+
+    fn build_program(clamp: u64, opsel: u64) -> Vec<u8> {
+        const V: u64 = 256;
+        let ops: [(&str, u64, bool); 6] = [
+            ("V_ADD_NC_U16", 4, false), ("V_SUB_NC_U16", 5, false),
+            ("V_ADD_NC_I16", 6, false), ("V_SUB_NC_I16", 7, false),
+            ("V_MAD_U16", 8, true), ("V_MAD_I16", 9, true),
+        ];
+        let mut code = Vec::new();
+        for (name, dst, has_src2) in ops {
+            let mut f = vec![("VDST", dst), ("SRC0", V), ("SRC1", V + 1), ("CLAMP", clamp), ("OP_SEL", opsel)];
+            if has_src2 { f.push(("SRC2", V + 2)); }
+            code.extend(rdna2::encode(name, "ENC_VOP3", &f, None).unwrap_or_else(|e| panic!("encode {name}: {e}")));
+        }
+        code.extend(rdna2::encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+        code
+    }
+
+    /// Direct DXIL `valu16` integer `CLAMP=1` must lower to 32-bit saturating clamps without
+    /// `Int64Ops` and emit no clamps when `CLAMP=0`.
+    #[test]
+    fn valu16_int_clamp_emits_32bit_saturation_without_i64() {
+        let ko = kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+        let unclamped = kernel::translate(&build_program(0, 0), ko).expect("translate CLAMP=0");
+        let clamped = kernel::translate(&build_program(1, 0b1011), ko).expect("translate CLAMP=1");
+        if !validate::validator_supported() { return validate::skip_validation(); }
+        validate::validate(&unclamped).expect("validate CLAMP=0");
+        validate::validate(&clamped).expect("validate CLAMP=1");
+        let dis0 = validate::disassemble(&unclamped).expect("disassemble CLAMP=0");
+        let dis1 = validate::disassemble(&clamped).expect("disassemble CLAMP=1");
+        for (tag, dis) in [("CLAMP=0", &dis0), ("CLAMP=1", &dis1)] {
+            assert!(!dis.contains("64-bit integers"), "{tag} must not require Int64Ops:\n{dis}");
+            let body = dis.split("define void @main()").nth(1).unwrap_or(dis).split("\n}\n").next().unwrap_or(dis);
+            assert!(!body.contains(" i64 "), "{tag} must not emit i64 ops in @main:\n{body}");
+        }
+        for pat in ["@dx.op.binary.i32(i32 40,", "icmp ult i32", "icmp sgt i32", "icmp slt i32"] {
+            assert!(!dis0.contains(pat), "CLAMP=0 should not emit {pat}:\n{dis0}");
+            assert!(dis1.contains(pat), "CLAMP=1 must emit {pat}:\n{dis1}");
+        }
+        for pat in ["@dx.op.binary.i32(i32 37,", "@dx.op.binary.i32(i32 38,"] {
+            assert!(!dis1.contains(pat), "CLAMP=1 should use icmp+select instead of IMax/IMin:\n{dis1}");
+        }
+    }
+
+    /// GPU execution check across overflow/underflow/boundary inputs and `OP_SEL` half
+    /// preservation for all 6 VOP3 16-bit integer ops (`CLAMP=0` and `CLAMP=1`).
+    #[test]
+    fn gpu_valu16_int_clamp_matches_reference() {
+        match runner::wave32_supported() {
+            Ok(true) => {}
+            Ok(false) => return runner::skip_test("no wave32"),
+            Err(e) => return runner::skip_test(&e),
+        }
+        const CASES: [(u16, u16, u16); 8] = [
+            (0xFFFF, 1, 0), (0, 1, 0xFFFF), (0xFFFF, 0xFFFF, 0xFFFF), (0x7FFF, 1, 0x7FFF),
+            (0x8000, 0xFFFF, 0x8000), (0x8000, 1, 0x8000), (0x8000, 0x8000, 0x7FFF), (200, 200, (-8000i16) as u16),
+        ];
+        let ko = kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+        for (clamp, opsel) in [(0u64, 0u64), (1, 0), (1, 0b1011)] {
+            let dxil = kernel::translate(&build_program(clamp, opsel), ko).expect("translate");
+            let mut st = runner::KernelState::default();
+            for (l, &(a, b, c)) in CASES.iter().enumerate() {
+                let (v0, v1, v2) = if opsel == 0 {
+                    (0x1111_0000 | a as u32, 0x2222_0000 | b as u32, 0x3333_0000 | c as u32)
+                } else {
+                    ((a as u32) << 16 | 0x1111, (b as u32) << 16 | 0x2222, 0x3333_0000 | c as u32)
+                };
+                (st.vgpr[l][0], st.vgpr[l][1], st.vgpr[l][2]) = (v0, v1, v2);
+                for d in 4..10 { st.vgpr[l][d] = 0xBEEF_A55A; }
+            }
+            let res = runner::run(&dxil, &st, &[]).expect("GPU run");
+            for (l, &(a, b, c)) in CASES.iter().enumerate() {
+                let (ai, bi, ci) = (a as i16 as i32, b as i16 as i32, c as i16 as i32);
+                let (au, bu, cu) = (a as u32, b as u32, c as u32);
+                let want_h: [u16; 6] = if clamp == 1 {
+                    [
+                        a.saturating_add(b), a.saturating_sub(b),
+                        (ai + bi).clamp(-32768, 32767) as i16 as u16, (ai - bi).clamp(-32768, 32767) as i16 as u16,
+                        (au * bu + cu).min(0xFFFF) as u16, (ai * bi + ci).clamp(-32768, 32767) as i16 as u16,
+                    ]
+                } else {
+                    [
+                        a.wrapping_add(b), a.wrapping_sub(b), a.wrapping_add(b), a.wrapping_sub(b),
+                        a.wrapping_mul(b).wrapping_add(c), a.wrapping_mul(b).wrapping_add(c),
+                    ]
+                };
+                for (i, w) in want_h.into_iter().enumerate() {
+                    let want = if opsel >> 3 & 1 == 1 { (w as u32) << 16 | 0xA55A } else { 0xBEEF_0000 | w as u32 };
+                    assert_eq!(res.vgpr[l][4 + i], want, "clamp={clamp} opsel={opsel:#b} lane={l} op={i}");
+                }
+            }
+        }
     }
 }

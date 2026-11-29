@@ -1302,6 +1302,40 @@ pub(super) fn bound_pso(this: *mut c_void) -> usize {
     with(this, |s| s.pso)
 }
 
+/// Remap any superseded targets named in the first 256 slots of each descriptor table in `layout`
+/// / `args`. Only called when `placements::any_superseded()` is true.
+unsafe fn note_superseded_in_tables(u: &crate::gpu::uma::Uma, layout: Option<&Layout>, args: &[u8]) {
+    let Some(layout) = layout else { return };
+    const TABLE_SLOTS: usize = 256;
+    let mut table = [0u8; TABLE_SLOTS * 32];
+    for p in &layout.params {
+        let Param::Table { at } = *p else { continue };
+        let at = at as usize;
+        let Some(word) = args.get(at..at + 4) else { continue };
+        let offset = u32::from_le_bytes(word.try_into().unwrap()) as usize;
+        if offset == 0 {
+            continue;
+        }
+        let addr = u.base() + offset;
+        if u.in_committed_window(addr, table.len()) {
+            std::ptr::copy_nonoverlapping(addr as *const u8, table.as_mut_ptr(), table.len());
+        } else {
+            table.fill(0);
+            super::title_textures::read_committed_into(addr, &mut table);
+        }
+        for slot in table.chunks_exact(32) {
+            let index = u32::from_le_bytes(slot[..4].try_into().unwrap());
+            if slot[15] >> 4 < 8 || index == 0 {
+                continue;
+            }
+            let res = super::console_heap::named_by_index(index);
+            if res != 0 && res != super::console_heap::GONE {
+                super::placements::note_use(res);
+            }
+        }
+    }
+}
+
 /// `XCL_DUMP_TARGETS`: the resources the first 16 slots of each descriptor table of `this`'s
 /// graphics arguments name, each once (as `trace_reads_of_watched` reads them).
 pub(super) fn table_resources(this: *mut c_void) -> Vec<usize> {
@@ -1451,7 +1485,11 @@ pub(super) unsafe extern "system" fn set_graphics_root_signature(this: *mut c_vo
     let _c = super::capture::op(this, || Some(super::capture::Op::RootSig { gfx: true, rs: rs as usize }));
     let layout = console_list::layout_of(rs as usize);
     with(this, |s| {
-        s.args_gfx = vec![0u8; layout.as_ref().map_or(0, |l| l.size as usize)];
+        // the same root signature again keeps the bound arguments (D3D12: only a different
+        // one invalidates them)
+        if !console_list::same_layout(&s.layout_gfx, &layout) {
+            s.args_gfx = vec![0u8; layout.as_ref().map_or(0, |l| l.size as usize)];
+        }
         s.layout_gfx = layout;
         s.rs_gfx = rs as usize;
     });
@@ -4549,7 +4587,9 @@ pub(super) unsafe extern "system" fn set_compute_root_signature(this: *mut c_voi
     let _c = super::capture::op(this, || Some(super::capture::Op::RootSig { gfx: false, rs: rs as usize }));
     let layout = console_list::layout_of(rs as usize);
     with(this, |s| {
-        s.args = vec![0u8; layout.as_ref().map_or(0, |l| l.size as usize)];
+        if !console_list::same_layout(&s.layout, &layout) {
+            s.args = vec![0u8; layout.as_ref().map_or(0, |l| l.size as usize)];
+        }
         s.layout = layout;
     });
 }
@@ -5242,6 +5282,9 @@ unsafe fn bind_abi_with_root_resolved(
     let prepared = prepare_abi_state(this, u, gfx, user_sgprs)?;
     let PreparedAbiState { layout, args, inline, table_at, io_at, res_at, allocator, heaps } = prepared;
     want_root_views(layout.as_deref(), &args, super::view_want::Path::RootView);
+    if super::placements::any_superseded() {
+        note_superseded_in_tables(u, layout.as_deref(), &args);
+    }
     std::ptr::copy_nonoverlapping(args[inline..].as_ptr(), table_at as *mut u8, args.len() - inline);
     let io = prepared_abi_io(layout.as_deref(), &args, table_at, gfx, user_sgprs, u.base(), heaps, limits, groups, group_limit);
     let io_bytes = io.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>();
@@ -6542,6 +6585,50 @@ void main(uint t : SV_GroupIndex) {
         assert_eq!(console_list::take_pending_for_test(old_alloc), vec![0x7102_5000]);
         assert_eq!(reset_state_for_test(from).0, 0x7102_0200, "the active producer must remain untouched");
         remove_state_for_test(from);
+    }
+
+    #[test]
+    fn the_same_root_signature_again_keeps_the_root_arguments() {
+        let list = 0x7100_0301usize as *mut c_void;
+        let (rs_a, rs_b) = (0x7100_0310usize, 0x7100_0320usize);
+        console_list::note_root_signature(rs_a, &test_rts0_blob());
+        console_list::note_root_signature(rs_b, &test_rts0_blob());
+        let set = |gfx: bool, rs: usize| unsafe {
+            if gfx { set_graphics_root_signature(list, rs as *mut c_void) } else { set_compute_root_signature(list, rs as *mut c_void) }
+        };
+        let args = |gfx: bool| with(list, |s| if gfx { s.args_gfx.clone() } else { s.args.clone() });
+        reset(list, 0x7100_0330, 0);
+        set(false, rs_a);
+        set(true, rs_a);
+        unsafe { set_compute_root_constant(list, 0, 0xABCD, 0) };
+        assert!(args(false).iter().any(|b| *b != 0));
+        assert!(args(true).iter().all(|b| *b == 0), "compute and graphics arguments are separate");
+        // the same signature again: the arguments stay
+        set(false, rs_a);
+        assert_eq!(&args(false)[..4], &0xABCDu32.to_le_bytes());
+        // graphics is independent: a different one there leaves compute alone
+        unsafe { set_graphics_root_constant(list, 0, 0x1234, 0) };
+        set(true, rs_b);
+        assert!(args(true).iter().all(|b| *b == 0));
+        assert_eq!(&args(false)[..4], &0xABCDu32.to_le_bytes());
+        // a different signature clears
+        set(false, rs_b);
+        assert!(args(false).iter().all(|b| *b == 0));
+        // a signature re-made at the same address is a different one
+        unsafe { set_compute_root_constant(list, 0, 0xABCD, 0) };
+        console_list::note_root_signature(rs_b, &test_rts0_blob());
+        set(false, rs_b);
+        assert!(args(false).iter().all(|b| *b == 0));
+        // Reset and ClearState clear, so the signature set again afterwards starts empty
+        unsafe { set_compute_root_constant(list, 0, 0xABCD, 0) };
+        clear_state(list, 0);
+        set(false, rs_b);
+        assert!(args(false).iter().all(|b| *b == 0));
+        unsafe { set_compute_root_constant(list, 0, 0xABCD, 0) };
+        reset(list, 0x7100_0330, 0);
+        set(false, rs_b);
+        assert!(args(false).iter().all(|b| *b == 0));
+        forget(list);
     }
 
     #[repr(C)]

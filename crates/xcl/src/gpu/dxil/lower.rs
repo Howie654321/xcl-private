@@ -29,6 +29,8 @@ pub const VAR_WIN: u32 = VAR_BUDGET + 2;
 /// never arrived" flag (`xcl_xk`, `xcl_x_dead`)
 pub const VAR_XK: u32 = VAR_BUDGET + 3;
 pub const VAR_XDEAD: u32 = VAR_BUDGET + 4;
+/// multi-wave safe barrier: whether this hardware wave is still counted in `XCL_BAR_ALIVE`
+pub const VAR_BAR_ALIVE: u32 = VAR_BUDGET + 7;
 /// split form: LDS written since the halves last met (the recompiler's `xcl_x_lw`, `Lw::lds_in_order`)
 pub const VAR_XLW: u32 = VAR_BUDGET + 6;
 /// `tw0 + 1` of the last image store / atomic through the k-th T# of `Lw::img_writes` (16
@@ -131,6 +133,9 @@ impl Init {
         }
         if var == super::lower_round::VAR_F32_MODE {
             return s.m.i32c(super::lower_round::MODE_INIT);
+        }
+        if var == VAR_BAR_ALIVE {
+            return s.m.i32c(1);
         }
         if var == VAR_FP16_RM || var == VAR_WIN || var == VAR_XK || var == VAR_XDEAD || var == VAR_XLW || (VAR_IMG_WRITE..VAR_IMG_WRITE + 16).contains(&var) {
             return s.m.i32c(0);
@@ -281,10 +286,16 @@ pub struct Lw {
     pub has_f64_round_op: bool,
     /// the T# SGPRs of the program's image stores and atomics (`recomp::emit::image_write_srsrcs`)
     pub img_writes: Vec<u64>,
+    /// highest VGPR index referenced by the program (for `v_movrel*` outside `Entry::Kernel`)
+    pub max_vgpr: u64,
     /// static samplers bound so far: (S#, comparison, handle) at `s<i>, space1`
     pub static_used: Vec<([u32; 4], bool, super::ops::Sampler)>,
     pub sampler_base: u32,
     pub exec_cache: HashMap<(Block, Value, Value), Value>,
+    /// dynamic block-start PC `(blk_pc_val, rep_blk_pc)` when lowering compact `S_GETPC_B64` blocks
+    pub compact_blk_pc: Option<(Value, u64)>,
+    /// dynamic 32-bit literal value when lowering a single-literal parameterized compact block
+    pub compact_lit: Option<Value>,
     /// groupshared exchange words of the split form
     /// split form: the halves' exchange words (storage, first index) and the lane counter
     pub xs: Option<(super::ops::GroupShared, u32)>,
@@ -294,6 +305,9 @@ pub struct Lw {
     /// hardware waves of a compute or mesh thread group (None: another kind of entry), as the
     /// HLSL emitter's `compute_or_mesh_hw_waves`
     pub barrier_waves: Option<u32>,
+    /// multi-wave early-exit-safe `s_barrier` counters: `(groupshared, base)` where `base` is
+    /// `XCL_BAR_ALIVE` and `base + 1` is `XCL_BAR_STATE` (`(gen: 20, arrived: 12)`).
+    pub safe_bar: Option<(super::ops::GroupShared, u32)>,
     /// console waves per group, this thread's console wave and its partner half's lanes
     pub waves: u32,
     pub cw: Value,
@@ -759,6 +773,10 @@ impl Lw {
     }
 
     /// 32-bit value of a scalar source code (0..255) or VALU source (256+ = VGPR).
+    fn lit_c(&mut self, lit: u32) -> Value {
+        self.compact_lit.unwrap_or_else(|| self.c(lit))
+    }
+
     pub fn code32(&mut self, code: u64, lit: Option<u32>, f16: bool) -> Option<Value> {
         Some(match code {
             0..=124 | 126 | 127 => self.sreg(code),
@@ -782,7 +800,7 @@ impl Lw {
                 self.u(z)
             }
             253 => self.scc(),
-            255 => self.c(lit?),
+            255 => self.lit_c(lit?),
             256..=511 => self.vreg(code - 256),
             235..=238 => self.c(0),
             239 => self.c(0x7FFF_FFFF),
@@ -806,9 +824,9 @@ impl Lw {
             251 | 252 | 253 => (self.code32(code, None, false)?, self.c(0)),
             255 => {
                 if f64 {
-                    (self.c(0), self.c(lit?))
+                    (self.c(0), self.lit_c(lit?))
                 } else {
-                    (self.c(lit?), self.c(0))
+                    (self.lit_c(lit?), self.c(0))
                 }
             }
             256..=510 => (self.vreg(code - 256), self.vreg(code - 255)),
@@ -825,7 +843,7 @@ impl Lw {
 
     pub fn read(&mut self, d: &Decoded, o: &Operand, f16: bool) -> Option<Value> {
         match o.field {
-            Some("LITERAL") => Some(self.c(d.literal?)),
+            Some("LITERAL") => Some(self.lit_c(d.literal?)),
             Some(f) => {
                 let v = Self::field(d, f);
                 let width = d.enc.field_width(f);
@@ -834,7 +852,7 @@ impl Lw {
                 }
                 match o.ty {
                     "OPR_SIMM16" => Some(self.c(v as u32)),
-                    "OPR_SIMM32" => Some(self.c(d.literal?)),
+                    "OPR_SIMM32" => Some(self.lit_c(d.literal?)),
                     _ => self.code32(v, d.literal, f16),
                 }
             }
@@ -1090,19 +1108,15 @@ impl Lw {
     fn sopp(&mut self, d: &Decoded, name: &str) -> LResult<()> {
         match name {
             "s_barrier" => {
-                // A compute or mesh group of several hardware waves: this barrier waits for
-                // every one of them at a barrier, and a console wave that has left – s_endpgm
-                // behind a branch around the barrier, the loop budget – or that ran one barrier
-                // fewer never arrives. On the console the waves left go on; on NVIDIA they wait
-                // for ever and the GPU hangs (`recomp::emit::PRELUDE_SAFE_BARRIER`). A retail
-                // title's mesh programs all have it: the first wave of a group whose vertex or
-                // primitive count is 0 runs a barrier the other waves branch around, then the
-                // one they all run. The HLSL path counts the waves still there
-                // (`xcl_s_barrier`): such a program is left to it.
-                if self.barrier_waves.is_some_and(|w| w > 1) && crate::gpu::recomp::emit::safe_barrier_wanted() {
-                    return err(d, "s_barrier in a group of several hardware waves");
+                // A compute or mesh group of several hardware waves uses the early-exit-safe,
+                // bounded LDS arrival barrier (`safe_barrier_sync`, matching `PRELUDE_SAFE_BARRIER`),
+                // so a console wave that left early (`s_endpgm` / loop budget) or skipped a barrier
+                // never hangs the remaining waves on PC hardware.
+                if self.safe_bar.is_some() {
+                    self.safe_barrier_sync();
+                } else {
+                    self.s.barrier(super::ops::barrier::GROUP_SYNC);
                 }
-                self.s.barrier(super::ops::barrier::GROUP_SYNC);
                 // (split form: both halves made their LDS writes before it)
                 self.lds_met();
                 Ok(())
@@ -1395,9 +1409,15 @@ impl Lw {
         if name == "s_getpc_b64" {
             // the code region is addressed from 0 – with constant data after the program and
             // several memory windows, above them all (`rodata_loads`), as the HLSL kernel
-            let pc = d.pc + d.len as u64;
+            let lo = match self.compact_blk_pc {
+                Some((blk_pc, rep_blk_pc)) => {
+                    let rel = (d.pc + d.len as u64).wrapping_sub(rep_blk_pc) as u32;
+                    if rel == 0 { blk_pc } else { self.addc(blk_pc, rel) }
+                }
+                None => self.c((d.pc + d.len as u64) as u32),
+            };
             let code_hi = if self.rodata.is_empty() || !self.windowed() { 0 } else { crate::gpu::recomp::CODE_ADDRESS_HI };
-            let (lo, hi) = (self.c(pc as u32), self.c(code_hi));
+            let hi = self.c(code_hi);
             self.write64(&dst, lo, hi);
             return Ok(());
         }
@@ -1629,13 +1649,28 @@ impl Lw {
         match scc {
             Scc::No => {}
             Scc::Nz => {
-                let c = self.nz(res);
+                let v = if self.ps_mask_live_scc(d, name) {
+                    let (lv, _) = self.live_lanes();
+                    self.and(res, lv)
+                } else {
+                    res
+                };
+                let c = self.nz(v);
                 self.set_scc(c);
             }
             Scc::Is(c) => self.set_scc(c),
         }
         self.write32(&dst, res);
         Ok(())
+    }
+
+    /// Whether a pixel-shader `s_and*` / `s_andn2*` operates on a lane mask (`VCC` / `EXEC`),
+    /// so its `SCC` should test live lanes only (parity with HLSL `mask_live` in `recomp/emit.rs`).
+    fn ps_mask_live_scc(&self, d: &Decoded, name: &str) -> bool {
+        self.is_pixel()
+            && d.enc.name == "ENC_SOP2"
+            && matches!(name, "s_and_b32" | "s_andn2_b32" | "s_and_b64" | "s_andn2_b64")
+            && ["SSRC0", "SSRC1", "SDST"].iter().any(|f| matches!(Self::field(d, f), 106 | 126))
     }
 
     fn smovrel(&mut self, d: &Decoded, name: &str) -> LResult<()> {
@@ -1871,6 +1906,12 @@ impl Lw {
         if nz {
             let c = if one_word {
                 self.nz(lo)
+            } else if self.ps_mask_live_scc(d, name) {
+                let (lv_lo, lv_hi) = self.live_lanes();
+                let ml = self.and(lo, lv_lo);
+                let mh = self.and(hi, lv_hi);
+                let o = self.or(ml, mh);
+                self.nz(o)
             } else {
                 let o = self.or(lo, hi);
                 self.nz(o)
