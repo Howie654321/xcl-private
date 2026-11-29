@@ -26,6 +26,7 @@ from typing import Any
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"})
 SPAM_LABEL = "spam"
 SPAM_THRESHOLD = 6
+ORG_BLOCK_SCORE_THRESHOLD = 10
 
 NEUTRALIZED_BODY = (
     "Removed automatically (suspected spam/malware).\n\n"
@@ -191,6 +192,7 @@ class SpamVerdict:
     is_spam: bool
     score: int
     reasons: tuple[str, ...]
+    hard_trigger: bool = False
 
 
 def normalize_title(title: str) -> str:
@@ -382,7 +384,44 @@ def analyze_issue(
         reasons.append("xcl_technical_signal_discount")
 
     is_spam = hard_trigger or score >= SPAM_THRESHOLD
-    return SpamVerdict(is_spam=is_spam, score=score, reasons=tuple(reasons))
+    return SpamVerdict(
+        is_spam=is_spam,
+        score=score,
+        reasons=tuple(reasons),
+        hard_trigger=hard_trigger,
+    )
+
+
+def should_org_block(issue: dict[str, Any], verdict: SpamVerdict) -> bool:
+    """Return True only when an issue is high-confidence spam from a non-bot untrusted account."""
+    if not verdict.is_spam:
+        return False
+    if not (verdict.hard_trigger or verdict.score >= ORG_BLOCK_SCORE_THRESHOLD):
+        return False
+    assoc = (issue.get("author_association") or "NONE").upper()
+    if assoc in TRUSTED_ASSOCIATIONS:
+        return False
+    user = issue.get("user") or {}
+    login = (user.get("login") or "").strip()
+    if not login or login.lower().endswith("[bot]") or (user.get("type") or "").lower() == "bot":
+        return False
+    return True
+
+
+def _is_already_neutralized(issue: dict[str, Any]) -> bool:
+    return (
+        issue.get("state") == "closed"
+        and bool(issue.get("locked"))
+        and (issue.get("body") or "").strip() == NEUTRALIZED_BODY.strip()
+    )
+
+
+def _has_spam_label(issue: dict[str, Any]) -> bool:
+    for lbl in issue.get("labels") or []:
+        name = lbl.get("name") if isinstance(lbl, dict) else str(lbl)
+        if (name or "").lower() == SPAM_LABEL:
+            return True
+    return False
 
 
 class GitHubClient:
@@ -399,14 +438,19 @@ class GitHubClient:
         payload: dict[str, Any] | None = None,
     ) -> Any:
         url = f"{self.api_base}{path}"
-        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        if payload is not None:
+            data: bytes | None = json.dumps(payload).encode("utf-8")
+        elif method.upper() in ("PUT", "POST", "PATCH"):
+            data = b""
+        else:
+            data = None
         req = urllib.request.Request(url, data=data, method=method)
         req.add_header("Accept", "application/vnd.github+json")
         req.add_header("X-GitHub-Api-Version", "2022-11-28")
         req.add_header("User-Agent", "xcl-issue-spam-filter")
         if self.token:
             req.add_header("Authorization", f"Bearer {self.token}")
-        if data is not None:
+        if payload is not None:
             req.add_header("Content-Type", "application/json")
         with urllib.request.urlopen(req, timeout=30) as resp:
             raw = resp.read()
@@ -417,17 +461,31 @@ class GitHubClient:
     def get_issue(self, repo: str, number: int) -> dict[str, Any]:
         return self.request("GET", f"/repos/{repo}/issues/{number}")
 
-    def list_recent_issues(self, repo: str, since: datetime, per_page: int = 50) -> list[dict[str, Any]]:
+    def list_recent_issues(
+        self,
+        repo: str,
+        since: datetime,
+        per_page: int = 50,
+        max_pages: int = 1,
+    ) -> list[dict[str, Any]]:
         since_iso = since.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        qs = urllib.parse.urlencode({
-            "state": "all",
-            "sort": "created",
-            "direction": "desc",
-            "since": since_iso,
-            "per_page": per_page,
-        })
-        result = self.request("GET", f"/repos/{repo}/issues?{qs}")
-        return result if isinstance(result, list) else []
+        items: list[dict[str, Any]] = []
+        for page in range(1, max_pages + 1):
+            qs = urllib.parse.urlencode({
+                "state": "all",
+                "sort": "created",
+                "direction": "desc",
+                "since": since_iso,
+                "per_page": per_page,
+                "page": page,
+            })
+            result = self.request("GET", f"/repos/{repo}/issues?{qs}")
+            if not isinstance(result, list) or not result:
+                break
+            items.extend(result)
+            if len(result) < per_page:
+                break
+        return items
 
     def neutralize_and_close_issue(
         self,
@@ -459,25 +517,70 @@ class GitHubClient:
             {"labels": [SPAM_LABEL]},
         )
 
+    def block_org_user(self, org: str, username: str) -> bool:
+        encoded_user = urllib.parse.quote(username, safe="")
+        try:
+            self.request("PUT", f"/orgs/{org}/blocks/{encoded_user}")
+            return True
+        except urllib.error.HTTPError as exc:
+            if exc.code == 422:
+                # Already blocked or cannot be blocked (e.g. org member).
+                return True
+            raise
+
+
+def _neutralize_issue(client: GitHubClient, repo: str, issue: dict[str, Any]) -> None:
+    number = int(issue["number"])
+    if _is_already_neutralized(issue):
+        return
+    title_has_url = bool(URL_RE.search(issue.get("title") or ""))
+    client.neutralize_and_close_issue(repo, number, clear_title=title_has_url)
+    try:
+        client.lock_issue_as_spam(repo, number)
+    except urllib.error.HTTPError as exc:
+        print(f"#{number}: warning: failed to lock issue ({exc.code})", file=sys.stderr)
+    try:
+        client.add_spam_label(repo, number)
+    except urllib.error.HTTPError as exc:
+        print(f"#{number}: warning: failed to add label ({exc.code})", file=sys.stderr)
+
+
+def _try_org_block(
+    org_block_client: GitHubClient | None,
+    repo: str,
+    username: str,
+    context: str,
+) -> bool:
+    if org_block_client is None:
+        return False
+    org = repo.split("/", 1)[0]
+    try:
+        org_block_client.block_org_user(org, username)
+        print(f"{context}: blocked @{username} from org {org}")
+        return True
+    except urllib.error.HTTPError as exc:
+        print(
+            f"{context}: warning: failed to block @{username} from org {org} ({exc.code})",
+            file=sys.stderr,
+        )
+        return False
+
 
 def process_issue(
     client: GitHubClient,
     repo: str,
     number: int,
     *,
+    org_block_client: GitHubClient | None = None,
     dry_run: bool = False,
 ) -> SpamVerdict:
-    """Fetch, evaluate, and (if spam) neutralize, close, lock, and label an issue."""
+    """Fetch, evaluate, and (if spam) neutralize, close, lock, label, and optionally org-block."""
     issue = client.get_issue(repo, number)
     if issue.get("pull_request"):
         print(f"#{number}: skipping pull request")
         return SpamVerdict(False, 0, ("is_pull_request",))
 
-    if (
-        issue.get("state") == "closed"
-        and issue.get("locked")
-        and (issue.get("body") or "").strip() == NEUTRALIZED_BODY.strip()
-    ):
+    if _is_already_neutralized(issue):
         print(f"#{number}: already neutralized and locked")
         return SpamVerdict(False, 0, ("already_neutralized",))
 
@@ -489,32 +592,81 @@ def process_issue(
 
     print(
         f"#{number}: is_spam={verdict.is_spam} score={verdict.score} "
-        f"reasons={list(verdict.reasons)}"
+        f"hard_trigger={verdict.hard_trigger} reasons={list(verdict.reasons)}"
     )
     if not verdict.is_spam or dry_run:
         return verdict
 
-    title_has_url = bool(URL_RE.search(issue.get("title") or ""))
-    client.neutralize_and_close_issue(repo, number, clear_title=title_has_url)
-    try:
-        client.lock_issue_as_spam(repo, number)
-    except urllib.error.HTTPError as exc:
-        print(f"#{number}: warning: failed to lock issue ({exc.code})", file=sys.stderr)
-    try:
-        client.add_spam_label(repo, number)
-    except urllib.error.HTTPError as exc:
-        print(f"#{number}: warning: failed to add label ({exc.code})", file=sys.stderr)
+    _neutralize_issue(client, repo, issue)
+    if should_org_block(issue, verdict):
+        username = (issue.get("user") or {}).get("login") or ""
+        _try_org_block(org_block_client, repo, username, f"#{number}")
     return verdict
+
+
+def backfill_recent_spam(
+    client: GitHubClient,
+    repo: str,
+    hours: int,
+    *,
+    org_block_client: GitHubClient | None = None,
+    dry_run: bool = False,
+) -> list[str]:
+    """Scan recent issues, neutralize any missed spam, and org-block high-confidence spammers."""
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(hours=max(1, hours))
+    recent = client.list_recent_issues(repo, since=since, per_page=100, max_pages=3)
+    issues_only = [i for i in recent if not i.get("pull_request")]
+    print(f"backfill: scanning {len(issues_only)} issues from the last {hours}h")
+
+    to_block: set[str] = set()
+    for issue in issues_only:
+        number = int(issue["number"])
+        assoc = (issue.get("author_association") or "NONE").upper()
+        if assoc in TRUSTED_ASSOCIATIONS:
+            continue
+
+        verdict = analyze_issue(issue, issues_only, now=now)
+        if not verdict.is_spam and _has_spam_label(issue):
+            verdict = SpamVerdict(True, ORG_BLOCK_SCORE_THRESHOLD, ("existing_spam_label",), True)
+        if not verdict.is_spam:
+            continue
+
+        username = ((issue.get("user") or {}).get("login") or "").strip()
+        print(
+            f"backfill #{number} (@{username}): score={verdict.score} "
+            f"hard_trigger={verdict.hard_trigger} reasons={list(verdict.reasons)}"
+        )
+        if not dry_run:
+            _neutralize_issue(client, repo, issue)
+        if should_org_block(issue, verdict):
+            to_block.add(username)
+
+    blocked: list[str] = []
+    for username in sorted(to_block, key=str.lower):
+        if dry_run:
+            print(f"backfill: [dry-run] would block @{username}")
+            blocked.append(username)
+        elif _try_org_block(org_block_client, repo, username, "backfill"):
+            blocked.append(username)
+    print(f"backfill: done ({len(blocked)} accounts blocked)")
+    return blocked
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Filter spam and malware GitHub issues.")
     parser.add_argument("--repo", required=True, help="owner/repo")
-    parser.add_argument("--issue", type=int, required=True, help="Issue number")
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--issue", type=int, help="Issue number")
+    target.add_argument(
+        "--backfill-hours",
+        type=int,
+        help="Scan recent issues from the last N hours and org-block spammers",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Evaluate and log verdict without modifying the issue",
+        help="Evaluate and log verdict without modifying issues or blocking users",
     )
     args = parser.parse_args(argv)
 
@@ -523,8 +675,26 @@ def main(argv: list[str] | None = None) -> int:
         print("GITHUB_TOKEN is required unless --dry-run is set", file=sys.stderr)
         return 2
 
+    org_block_token = os.environ.get("SPAM_ORG_BLOCK_TOKEN", "").strip()
     client = GitHubClient(token)
-    process_issue(client, args.repo, args.issue, dry_run=args.dry_run)
+    org_block_client = GitHubClient(org_block_token) if org_block_token else None
+
+    if args.backfill_hours is not None:
+        backfill_recent_spam(
+            client,
+            args.repo,
+            args.backfill_hours,
+            org_block_client=org_block_client,
+            dry_run=args.dry_run,
+        )
+    else:
+        process_issue(
+            client,
+            args.repo,
+            args.issue,
+            org_block_client=org_block_client,
+            dry_run=args.dry_run,
+        )
     return 0
 
 
