@@ -3081,19 +3081,34 @@ fn prepare_history_graphics(
     Ok(())
 }
 
+/// Keep the first-use journal in order. Related captured variants only use time left after it.
+fn append_unused_graphics_variants(local: &mut Vec<Vec<u8>>, variants: Vec<Vec<u8>>) -> usize {
+    let known: HashSet<_> = local.iter().map(Vec::as_slice).collect();
+    let extra: Vec<_> = variants.into_iter().filter(|recipe| !known.contains(recipe.as_slice())).collect();
+    let count = extra.len();
+    local.extend(extra);
+    count
+}
+
+#[cfg(test)]
+#[test]
+fn graphics_variants_follow_first_use_instead_of_sorting_by_dump_bytes() {
+    let mut history = vec![vec![9], vec![4]];
+    let extra = append_unused_graphics_variants(&mut history, vec![vec![1], vec![9], vec![6]]);
+    assert_eq!(extra, 2);
+    assert_eq!(history, [vec![9], vec![4], vec![1], vec![6]]);
+}
+
 fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress: &LaunchPreparation, staged_graphics: Option<&Path>, history: bool) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let path = progress.graphics_history.clone().unwrap_or_else(gfx_records::path);
     let legacy = progress.shared_history("used-graphics-pipelines", "bin");
     let mut local = if path.try_exists().map_err(|e| e.to_string())? { gfx_records::read_history_payloads(&path)? } else { Vec::new() };
     if staged_graphics.is_none() && path != legacy && gfx_records::variant_preload_enabled() {
-        let known: HashSet<_> = local.iter().map(Vec::as_slice).collect();
-        let variants: Vec<_> = gfx_records::read(&gfx_records::variant_history_path(&path))
-            .into_iter().filter(|recipe| !known.contains(recipe.as_slice())).collect();
-        crate::xlog_info!("Shader preparation: {} additional captured graphics variants to replay before the title", variants.len());
-        local.extend(variants);
-        // A variant moving into first-use history must keep its place in the replay.
-        local.sort_unstable();
+        let variants = gfx_records::read(&gfx_records::variant_history_path(&path));
+        let used = local.len();
+        let appended = append_unused_graphics_variants(&mut local, variants);
+        crate::xlog_info!("Shader preparation: {appended} captured graphics variants follow {used} first-use history records");
     }
     let mut records = Vec::new();
     let mut embedded = std::collections::HashMap::new();
