@@ -824,6 +824,7 @@ impl RecordedWrites {
         self.ranges.clear();
     }
 
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.ranges.is_empty()
     }
@@ -877,6 +878,7 @@ impl RecordedWriteProducers {
         self.cpu_after_segment.clear();
     }
 
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.in_segment_gpu.is_empty() && self.cpu_after_segment.is_empty()
     }
@@ -1233,12 +1235,6 @@ pub(super) fn any_recording_poisoned(lists: &[*mut c_void]) -> bool {
 
 pub(super) fn resolve_and_record_pipeline(list: usize, pso: usize) -> usize {
     let (resolved, generation) = super::pso_async::resolve_and_pin_if_enabled(pso);
-    record_native_generation(list, generation);
-    resolved
-}
-
-pub(super) fn resolve_and_record_pipeline_lazy(list: usize, pso: usize) -> usize {
-    let (resolved, generation) = super::pso_async::resolve_and_pin_if_enabled_lazy(pso);
     record_native_generation(list, generation);
     resolved
 }
@@ -1625,6 +1621,7 @@ impl<'a> SubmissionChunk<'a> {
         }).collect()
     }
 
+    #[cfg(test)]
     pub(super) fn needs_cpu_completion(self) -> bool {
         self.needs_cpu_completion
     }
@@ -3557,6 +3554,7 @@ unsafe fn signal_write64_pairs(queue: *mut c_void, pairs: &[(u64, u64)]) {
 
 /// After `queue.ExecuteCommandLists(lists)`: signal per-address GPU fences for any
 /// `Write64BitValue{Bottom,Top}OfPipeX` commands recorded on `lists`.
+#[cfg(test)]
 pub(super) unsafe fn signal_write64_fences(queue: *mut c_void, lists: &[*mut c_void]) {
     if WRITE64_SIGNAL_LISTS.load(Ordering::Acquire) == 0 || queue.is_null() || lists.is_empty() {
         return;
@@ -3824,33 +3822,8 @@ unsafe fn wait_all_on(queue: *mut c_void, waits: &[PendingWait], list_writes: &[
     on_cpu
 }
 
-/// Copy any GPU memory writes into sparse VRAM windows recorded by `lists` back into their
-/// CPU view after `queue.ExecuteCommandLists` so CPU reads and `Wait32/64BitValueX` see them.
-pub(super) unsafe fn readback_sparse_writes(queue: *mut c_void, lists: &[*mut c_void]) {
-    if SPARSE_WRITE_LISTS.load(Ordering::Acquire) == 0 || queue.is_null() || lists.is_empty() {
-        return;
-    }
-    let (ranges, imms): (Vec<(usize, usize)>, Vec<(usize, u64, u8)>) = {
-        let (mut out, mut imm) = (Vec::new(), Vec::new());
-        for &l in lists {
-            if let Some(s) = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(l as usize))) {
-                out.extend_from_slice(&s.sparse_writes);
-                imm.extend_from_slice(&s.sparse_imm);
-            }
-        }
-        (out, imm)
-    };
-    if ranges.is_empty() && imms.is_empty() {
-        return;
-    }
-    if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) {
-        // (lock order: the queue's submit lease, then the copy back's submit lock; the lease is
-        // re-entrant, so a caller already inside it keeps its turn)
-        super::queue_submit::with(queue as usize, || super::sparse::readback_after_execute(q, &ranges, &imms));
-    }
-}
-
 /// After `lists` went to `queue`: their writes into memory the GPU does not see (`cpu_writes`).
+#[cfg(test)]
 pub(super) unsafe fn cpu_writes_after(queue: *mut c_void, lists: &[*mut c_void]) {
     let writes: Vec<super::cpu_writes::Write> = {
         let of = |&l: &*mut c_void| LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(l as usize))).map(|s| s.cpu_writes.clone());
@@ -4003,16 +3976,8 @@ pub(super) unsafe fn execute_submission_plan_until_failure_on(
     execute_submission_plan_with_completions(queue, plan, &[], submit)
 }
 
-/// Execute a plan for an ordinary queue submission, retaining deferred CPU-write receipts.
-pub(super) unsafe fn execute_submission_plan_with_completions_on(
-    queue: *mut c_void,
-    plan: &SubmissionPlan,
-    mut submit: impl FnMut(SubmissionChunk<'_>) -> Option<super::cpu_writes::Completion>,
-) -> Vec<super::cpu_writes::Completion> {
-    execute_submission_plan_with_completions(queue, plan, &[], |chunk| (true, submit(chunk))).0
-}
-
 /// Execute an immutable submission plan, splitting before an unsatisfied memory wait.
+#[cfg(test)]
 pub(super) unsafe fn execute_submission_plan_on(queue: *mut c_void, plan: &SubmissionPlan, mut submit: impl FnMut(SubmissionChunk<'_>)) {
     let _ = execute_submission_plan_with_completions(queue, plan, &[], |chunk| {
         submit(chunk);
@@ -4024,6 +3989,7 @@ pub(super) unsafe fn execute_submission_plan_on(queue: *mut c_void, plan: &Submi
 /// condition is not yet satisfied so earlier lists in the same batch can run on the GPU first.
 /// When `queue` is non-null, monotonic 64-bit waits backed by a recorded `Write64BitValue*` are
 /// bridged to GPU-side `queue.Wait` without blocking the submitter thread on the CPU.
+#[cfg(test)]
 pub(super) unsafe fn execute_with_waits_on(queue: *mut c_void, lists: &[*mut c_void], mut submit: impl FnMut(&[*mut c_void])) {
     let plan = submission_plan(lists);
     execute_submission_plan_on(queue, &plan, |chunk| submit(chunk.lists()));

@@ -488,11 +488,6 @@ pub(super) fn forget(pso: usize) {
     drop(gone); // releasing a tail PSO also goes through forget_pso
 }
 
-pub(in crate::hle::d3d12x) unsafe fn whole(pso: usize) -> Result<Option<ID3D12PipelineState>, String> {
-    let chain = CHAINS.lock().unwrap().get(&pso).cloned();
-    chain.map(|c| c.whole(true).map(|(pipeline, _)| pipeline)).transpose()
-}
-
 /// The whole form of a split program for an indirect dispatch, which runs no chain (its group
 /// counts are the GPU's).
 pub(in crate::hle::d3d12x) enum Whole {

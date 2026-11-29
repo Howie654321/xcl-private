@@ -1975,6 +1975,8 @@ impl CoordinatedSparseUploadPlan {
 
 enum LegacyParityUpload {
     Lease { lease: SparseBatchLease, state_generation: u64, mapping_epoch: u64 },
+    // (made by tests only so far: the coordinated upload plan is not wired to submits yet)
+    #[cfg_attr(not(test), allow(dead_code))]
     Planned(CoordinatedSparseUploadPlan),
 }
 
@@ -2460,7 +2462,6 @@ struct State {
     /// this one, from the same thread: waiting here for its lists stopped that submission – and,
     /// on `queue`, every upload behind it (`before_execute` waiting for ring room).
     rbq: Option<(ID3D12CommandQueue, ID3D12Fence)>,
-    rbq_value: u64,
     /// async readback job queues and reusable staging pool (leaf lock separate from `STATE`)
     readbacks: Arc<SharedReadbacks>,
     /// async readback recorder and per-queue fence map (locked outside `STATE`)
@@ -2836,6 +2837,7 @@ struct HashUpdate {
     hash: u64,
 }
 
+#[cfg(test)]
 const MAX_BATCH_HASH_UPDATES: usize = STAGING / CHUNK;
 
 /// One synchronously-recorded dirty upload batch. The slot, ring rollback point, and unpublished
@@ -2858,10 +2860,12 @@ impl PreparedDirtyBatch {
         self
     }
 
+    #[cfg(test)]
     fn hash_plan_would_overflow(&self, bytes: usize) -> bool {
         batch_hash_plan_would_overflow(self.updates.len(), bytes)
     }
 
+    #[cfg(test)]
     fn append_hashes(&mut self, at: usize, bytes: &[u8]) {
         append_hash_updates(at, bytes, &mut self.updates);
     }
@@ -2871,6 +2875,7 @@ impl PreparedDirtyBatch {
     }
 }
 
+#[cfg(test)]
 fn batch_hash_plan_would_overflow(current: usize, bytes: usize) -> bool {
     bytes / CHUNK > MAX_BATCH_HASH_UPDATES.saturating_sub(current)
 }
@@ -2919,6 +2924,7 @@ fn scan_page(
     }
 }
 
+#[cfg(test)]
 fn append_hash_updates(at: usize, bytes: &[u8], updates: &mut Vec<HashUpdate>) {
     debug_assert_eq!(at % CHUNK, 0);
     debug_assert_eq!(bytes.len() % CHUNK, 0);
@@ -3310,9 +3316,7 @@ unsafe fn new_state(dev: &ID3D12Device, windows: Vec<(usize, ID3D12Resource)>) -
         event,
         rb_fence,
         rb_value: 0,
-        rbq,
-        rbq_value: 0,
-        readbacks,
+        rbq,        readbacks,
         rb_submit,
         windows,
         pools: Vec::new(),
@@ -8742,9 +8746,7 @@ mod tests {
                 event,
                 rb_fence,
                 rb_value: 0,
-                rbq: Some((rbq_queue, rbq_fence)),
-                rbq_value: 0,
-                readbacks: rb_readbacks,
+                rbq: Some((rbq_queue, rbq_fence)),                readbacks: rb_readbacks,
                 rb_submit,
                 windows: vec![(base, reserved.clone())],
                 pools: Vec::new(),
@@ -10242,9 +10244,7 @@ mod tests {
                 event,
                 rb_fence,
                 rb_value: 0,
-                rbq: None,
-                rbq_value: 0,
-                readbacks,
+                rbq: None,                readbacks,
                 rb_submit,
                 windows: Vec::new(),
                 pools: Vec::new(),
@@ -10661,9 +10661,7 @@ mod tests {
                 event,
                 rb_fence,
                 rb_value: 0,
-                rbq: None,
-                rbq_value: 0,
-                readbacks,
+                rbq: None,                readbacks,
                 rb_submit,
                 windows: vec![(base, reserved)],
                 pools: Vec::new(),
@@ -10795,9 +10793,7 @@ mod tests {
                 event,
                 rb_fence,
                 rb_value: 0,
-                rbq: None,
-                rbq_value: 0,
-                readbacks,
+                rbq: None,                readbacks,
                 rb_submit,
                 windows: vec![(base, reserved)],
                 pools: Vec::new(),

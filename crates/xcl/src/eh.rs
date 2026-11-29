@@ -200,7 +200,7 @@ pub fn find_gs_check(code: &[u8]) -> Option<usize> {
 /// The CPU has CLZERO (CPUID 8000_0008h, EBX bit 0): AMD's since Zen, no Intel CPU.
 pub fn cpu_has_clzero() -> bool {
     static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *HAS.get_or_init(|| unsafe {
+    *HAS.get_or_init(|| {
         std::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0008 && std::arch::x86_64::__cpuid(0x8000_0008).ebx & 1 != 0
     })
 }

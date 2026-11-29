@@ -319,6 +319,7 @@ pub(super) fn wrapper_of(pc: *mut c_void) -> Option<*mut c_void> {
 }
 
 /// Whether `wrapper` may allocate/activate `n` more split segments for this recording.
+#[cfg(test)]
 pub(super) fn can_split(wrapper: *mut c_void, n: usize) -> bool {
     let sg = SEGMENTS.lock().unwrap();
     sg.as_ref()

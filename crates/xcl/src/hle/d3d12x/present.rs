@@ -378,6 +378,7 @@ impl<T: Clone, M> OwnedQueues<T, M> {
             .collect()
     }
 
+    #[cfg(test)]
     fn begin_retiring(&mut self, id: QueueId) -> bool {
         let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) else { return false };
         if !matches!(&entry.state, QueueState::Active) {

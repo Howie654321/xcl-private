@@ -1241,7 +1241,8 @@ pub(super) fn is_own_work() -> bool {
 }
 
 /// Before the title's GPU work: textures whose memory the CPU wrote since the last look are
-/// uploaded again.
+/// uploaded again. (Submits go through `refresh_for`; this is the form the tests drive.)
+#[cfg(test)]
 pub(super) unsafe fn refresh(queue: *mut c_void) -> super::sparse::PreparationOutcome {
     // the uploads' own ExecuteCommandLists come back here
     if BUSY.with(|b| b.get()) {

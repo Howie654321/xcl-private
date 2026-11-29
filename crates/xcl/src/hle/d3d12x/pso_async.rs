@@ -1739,6 +1739,8 @@ struct PressureObserver {
 }
 
 enum PressureAttempt {
+    // (made by the shadow observation only, which runs in tests: `observe_on_with_preflight`)
+    #[cfg_attr(not(test), allow(dead_code))]
     Skipped(SelectedEvictionCandidate),
     Aborted(EvictionPreflight, EvictionCandidate),
     Detached(DetachedExactEviction),
@@ -1754,6 +1756,7 @@ impl PressureObserver {
 
     /// Observe and immediately requeue every actionable candidate. This deliberately cannot evict:
     /// the diagnostic validates pressure admission and candidate flow without changing residency.
+    #[cfg(test)]
     fn observe_on<const N: usize>(
         &mut self,
         candidates: &CandidateQueue<Build, N>,
@@ -1800,6 +1803,7 @@ impl PressureObserver {
             })
     }
 
+    #[cfg(test)]
     fn observe_on_after_drain<const N: usize>(
         &mut self,
         candidates: &CandidateQueue<Build, N>,
@@ -1811,6 +1815,7 @@ impl PressureObserver {
         self.observe_on_with_preflight(candidates, turn, frame, sample, after_drain, |_| None)
     }
 
+    #[cfg(test)]
     fn observe_on_with_preflight<const N: usize>(
         &mut self,
         candidates: &CandidateQueue<Build, N>,
@@ -4343,16 +4348,6 @@ pub fn submit(standin: usize, compute: bool, job: Job) {
     submit_eager_with(standin, compute, job, 0, None, 0);
 }
 
-pub(super) fn submit_eager(
-    standin: usize,
-    compute: bool,
-    job: Job,
-    key: u64,
-    compute_key: Option<super::real::compute_build_key::ComputeBuildKey>,
-) {
-    submit_eager_with(standin, compute, job, key, compute_key, 0);
-}
-
 /// `submit_eager`, with a compute pipeline's console program for the log (`record`; 0: not known).
 pub(super) fn submit_eager_with(
     standin: usize,
@@ -4383,6 +4378,7 @@ pub fn submit_lazy(standin: usize, compute: bool, job: Job, key: u64) {
     submit_lazy_keyed_with(standin, compute, job, key, None, None, 0);
 }
 
+#[cfg(test)]
 pub(super) fn submit_lazy_keyed(
     standin: usize,
     compute: bool,
@@ -4408,6 +4404,7 @@ pub(super) fn submit_lazy_keyed_with(
     submit_as(standin, compute, job, None, false, key, compute_key, warm, record);
 }
 
+#[cfg(test)]
 pub(super) fn submit_recipe_keyed(
     standin: usize,
     compute: bool,
@@ -11215,7 +11212,13 @@ pub(super) fn resolve_and_pin_for_bind(pso: usize) -> (usize, Option<NativeGener
 }
 
 #[derive(Clone, Copy)]
-enum ResolveMode { Lazy, Wait, ForBind }
+enum ResolveMode {
+    // (made by tests only: a bind resolves `ForBind`, and nothing else asks for a lazy pin)
+    #[cfg_attr(not(test), allow(dead_code))]
+    Lazy,
+    Wait,
+    ForBind,
+}
 
 /// One retained resolver decision. Bind state snapshots it without waiting; a later emission
 /// stage can consume it without looking up a possibly reused title address.
@@ -12340,10 +12343,6 @@ fn pin_resolved(pso: usize, p: &Pending, resolved: usize, bound_unbuilt: bool) -
 /// Preserve the ordinary resolver exactly unless recipe rebuilding was explicitly enabled.
 pub(super) fn resolve_and_pin_if_enabled(pso: usize) -> (usize, Option<NativeGeneration>) {
     if rebuild_recipes_enabled() { resolve_and_pin_for_bind(pso) } else { (resolve_for_bind(pso), None) }
-}
-
-pub(super) fn resolve_and_pin_if_enabled_lazy(pso: usize) -> (usize, Option<NativeGeneration>) {
-    if rebuild_recipes_enabled() { resolve_and_pin_mode(pso, ResolveMode::Lazy) } else { (resolve(pso), None) }
 }
 
 pub(super) fn resolve_and_pin_if_enabled_wait(pso: usize) -> (usize, Option<NativeGeneration>) {

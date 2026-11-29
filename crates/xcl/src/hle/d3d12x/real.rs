@@ -530,22 +530,10 @@ fn set_uma_windows(bufs: Vec<(usize, u64)>) {
     *UMA_BUFFER.lock().unwrap() = bufs;
 }
 
-/// The window buffer holding `len` bytes at UMA address `p`, and their offset in it. Not for a
-/// view window: what the lists' memory operations write is read back to the CPU at its own
-/// address (`sparse::readback_after_execute`), and a GPU view has no CPU memory there.
-pub(super) fn uma_window_buffer(p: usize, len: usize) -> Option<(usize, u64)> {
-    let u = crate::gpu::uma::get()?;
-    let k = u.window_of(p).filter(|&k| !u.is_view_window(k))?;
-    let (base, size) = u.window(k);
-    if p - base + len > size {
-        return None;
-    }
-    Some((UMA_BUFFER.lock().ok()?.get(k)?.0, (p - base) as u64))
-}
-
-/// `uma_window_buffer`, and a view window's buffer too: for a caller that hands the range to
-/// the GPU only, or reads and writes it on the CPU at `view_want::cpu` of the address (the CPU
-/// cannot touch a GPU view), and that has asked for its tiles (`view_want::want`).
+/// The window buffer holding `len` bytes at UMA address `p`, and their offset in it, a view
+/// window's buffer too: for a caller that hands the range to the GPU only, or reads and writes it
+/// on the CPU at `view_want::cpu` of the address (the CPU cannot touch a GPU view), and that has
+/// asked for its tiles (`view_want::want`).
 pub(super) fn uma_window_buffer_gpu(p: usize, len: usize) -> Option<(usize, u64)> {
     let u = crate::gpu::uma::get()?;
     let k = u.window_of(p)?;
@@ -11930,12 +11918,15 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
         crate::xlog_warn!("D3D12.X: ExecuteCommandLists rejected a poisoned physical recording");
         return;
     }
+    // (the lists made ready for the PC above; the refresh's call below)
+    let t_lists = std::time::Instant::now();
+    super::submit_cost::lists(t_lists - submit_t0);
     // textures in title memory the CPU wrote since: uploaded again first
     prepare_title_submission(this, title_lists);
     super::list_x::note_queue_for_lists(this as usize, &mapped);
     super::gpu_profile::note_queue(this);
     let t_exec = std::time::Instant::now();
-    super::submit_cost::call(t_exec - submit_t0);
+    super::submit_cost::call(t_exec - t_lists);
     let plan = super::list_x::submission_plan(&mapped);
     drop(preparation_stall);
     let mut chunks = 0usize;
@@ -11945,6 +11936,8 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
     let _ = super::list_x::execute_submission_plan_until_failure_on(this, &plan, |chunk| {
         super::queue_submit::with(this as usize, || {
             let lists = chunk.lists();
+            // (from the driver's return to the end of this chunk: `submit_cost::after`)
+            let driver_done = std::cell::Cell::new(None::<std::time::Instant>);
             if !super::list_x::submit_title_chunk(
                 &mut gate,
                 this,
@@ -11971,6 +11964,7 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
                         f(this, lists.len() as u32, lists.as_ptr());
                     }
                     let took = started.elapsed();
+                    driver_done.set(Some(std::time::Instant::now()));
                     super::list_x::note_native_execute_returned(this, lists);
                     super::submit_cost::driver(took);
                     if gpu_timing_on() {
@@ -11986,6 +11980,9 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
             super::list_x::copy_scratch_submitted(this, lists);
             let effects = chunk.submit_effects(this);
             super::list_x::note_submitted(this);
+            if let Some(t) = driver_done.get() {
+                super::submit_cost::after(t.elapsed());
+            }
             (true, effects)
         })
     });

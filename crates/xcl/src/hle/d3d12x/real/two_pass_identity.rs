@@ -278,6 +278,7 @@ pub(super) unsafe fn graphics_stream_key(stream: &[u8], samplers: &[crate::gpu::
     stream_key(stream, samplers, GRAPHICS_STREAM_CACHE_SCHEMA, 3, 0, mem_windows)
 }
 
+#[cfg(test)]
 pub(super) fn two_pass_cs_key(cs: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], driver_id: u64, mem_windows: u32) -> u64 {
     let mut h = Fnv64::new();
     h.u32(TWO_PASS_CACHE_SCHEMA);

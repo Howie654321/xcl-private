@@ -290,7 +290,6 @@ struct TrackedSrv {
     pc_srv: u64,
     shared_srv: u64,
     index: u32,
-    desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
     /// Exact XCL ABI descriptor bytes written for this logical generation. Only shared-heap slots
     /// are tracked: their global word-0 index makes an unhooked raw overwrite observable.
     words: [u32; 8],
@@ -398,7 +397,6 @@ pub(super) fn track_srv(
         pc_srv: slot.pc_srv,
         shared_srv: slot.shared_srv,
         index: slot.index,
-        desc,
         words,
     });
     TRACKED_SRVS.lock().unwrap().get_or_insert_with(Default::default).write(SrvSlot::of(slot), entry);
@@ -3603,7 +3601,7 @@ mod tests {
         words[3] = 9 << 28;
         TrackedSrv {
             generation: 0, device: 7, resource, pc_srv, shared_srv: pc_srv + 1,
-            index: pc_srv as u32, desc: Some(D3D12_SHADER_RESOURCE_VIEW_DESC::default()), words,
+            index: pc_srv as u32, words,
         }
     }
 
