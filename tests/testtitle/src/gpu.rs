@@ -310,6 +310,13 @@ pub fn pso_capture_and_fallback() -> Result<(), String> {
 /// origin wait that hands out the frame token (#80), a cleared 640×360 back buffer handed to
 /// `PresentX` (queue #30) with that token, then the frame's statistics (#81).
 pub fn present_x_frame() -> Result<(), String> {
+    present_frames(None).map(|_| ())
+}
+
+/// `present_x_frame`'s frames, one per frame-clock origin, until `until` (None: one frame), each
+/// cleared to a colour of its own: a load that presents for as long as a run is timed
+/// (`scripts/smoke.ps1`, PresentMon). Returns how many were presented.
+pub fn present_frames(until: Option<std::time::Instant>) -> Result<u64, String> {
     unsafe {
         let dev = device()?;
         let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).map_err(e)?;
@@ -330,11 +337,8 @@ pub fn present_x_frame() -> Result<(), String> {
         let output = adapter.EnumOutputs(0).ok();
         let output_raw = output.as_ref().map_or(std::ptr::null_mut(), |o| o.as_raw());
         ensure!(set_interval(d, output_raw, 16667, 1, 0) >= 0, "SetFrameIntervalX");
-        let res = (|| -> Result<(), String> {
+        let res = (|| -> Result<u64, String> {
             ensure!(schedule(d, 0, 0, std::ptr::null(), 0) >= 0, "ScheduleFrameEventX (origin)");
-            let mut token = 0u64;
-            let hr = wait_event(d, 0, 500, std::ptr::null(), 0, &mut token);
-            ensure!(hr == 0 && token != 0, "WaitFrameEventX hr={hr:#x} token={token}");
 
             let (w, h) = (640u32, 360u32);
             let tex = D3D12_RESOURCE_DESC {
@@ -360,43 +364,64 @@ pub fn present_x_frame() -> Result<(), String> {
             dev.CreateRenderTargetView(&bb, None, rtv);
             let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(e)?;
             let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(e)?;
-            xslot::<ClearRtv>(&list, X_CLEAR_RENDER_TARGET_VIEW)(list.as_raw(), rtv, &[0.1, 0.5, 0.9, 1.0], 0, std::ptr::null());
-            // consoles want the back buffer in COMMON / PRESENT for PresentX
-            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                        pResource: transmute_copy(&bb),
-                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        StateBefore: D3D12_RESOURCE_STATE_RENDER_TARGET,
-                        StateAfter: D3D12_RESOURCE_STATE_PRESENT,
-                    }),
-                },
-            }]);
-            list.Close().map_err(e)?;
-            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().map_err(e)?)]);
-
-            // plane 0: { u64 frame token; u32 resource count @8; ID3D12Resource** @0x10 }
-            let resources = [bb.as_raw()];
-            let mut plane = [0u8; 0x40];
-            plane[..8].copy_from_slice(&token.to_le_bytes());
-            plane[8..12].copy_from_slice(&1u32.to_le_bytes());
-            plane[0x10..0x18].copy_from_slice(&(resources.as_ptr() as u64).to_le_bytes());
-            let present: unsafe extern "system" fn(*mut c_void, u32, *const u8, *const u8) -> HRESULT = std::mem::transmute(slot(queue.as_raw(), 30));
-            let hr = present(queue.as_raw(), 1, plane.as_ptr(), std::ptr::null());
-            ensure!(hr == 0, "PresentX hr={hr:#x}");
-            let (mut n, mut stats) = (1u32, [0u8; 0x40]);
-            let hr = statistics(d, token, 0, &mut n, stats.as_mut_ptr());
-            ensure!(hr == 0 && n == 1, "GetFrameStatisticsX hr={hr:#x} count={n}");
             let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(e)?;
-            wait(&queue, &fence, 1)?;
-            Ok(())
+            let present: unsafe extern "system" fn(*mut c_void, u32, *const u8, *const u8) -> HRESULT = std::mem::transmute(slot(queue.as_raw(), 30));
+            let transition = |before, after| {
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: transmute_copy(&bb),
+                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: before,
+                            StateAfter: after,
+                        }),
+                    },
+                }]);
+            };
+            let mut presented = 0u64;
+            loop {
+                let mut token = 0u64;
+                let hr = wait_event(d, 0, 500, std::ptr::null(), 0, &mut token);
+                ensure!(hr == 0 && token != 0, "WaitFrameEventX hr={hr:#x} token={token}");
+                if presented > 0 {
+                    // (the fence below: the GPU is done with the last frame's list)
+                    alloc.Reset().map_err(e)?;
+                    list.Reset(&alloc, None).map_err(e)?;
+                    transition(D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                }
+                let phase = (presented % 120) as f32 / 120.0;
+                xslot::<ClearRtv>(&list, X_CLEAR_RENDER_TARGET_VIEW)(list.as_raw(), rtv, &[0.1, 0.5 * (1.0 - phase), 0.9 * phase.max(0.1), 1.0], 0, std::ptr::null());
+                // consoles want the back buffer in COMMON / PRESENT for PresentX
+                transition(D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+                list.Close().map_err(e)?;
+                queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().map_err(e)?)]);
+
+                // plane 0: { u64 frame token; u32 resource count @8; ID3D12Resource** @0x10 }
+                let resources = [bb.as_raw()];
+                let mut plane = [0u8; 0x40];
+                plane[..8].copy_from_slice(&token.to_le_bytes());
+                plane[8..12].copy_from_slice(&1u32.to_le_bytes());
+                plane[0x10..0x18].copy_from_slice(&(resources.as_ptr() as u64).to_le_bytes());
+                let hr = present(queue.as_raw(), 1, plane.as_ptr(), std::ptr::null());
+                ensure!(hr == 0, "PresentX hr={hr:#x}");
+                if presented == 0 {
+                    let (mut n, mut stats) = (1u32, [0u8; 0x40]);
+                    let hr = statistics(d, token, 0, &mut n, stats.as_mut_ptr());
+                    ensure!(hr == 0 && n == 1, "GetFrameStatisticsX hr={hr:#x} count={n}");
+                }
+                presented += 1;
+                wait(&queue, &fence, presented)?;
+                if until.is_none_or(|t| std::time::Instant::now() >= t) {
+                    return Ok(presented);
+                }
+            }
         })();
         let stop = set_interval(d, std::ptr::null_mut(), 0, 0, 0);
-        res?;
+        let presented = res?;
         ensure!(stop >= 0, "stopping the frame clock");
-        Ok(())
+        Ok(presented)
     }
 }
 

@@ -360,3 +360,38 @@ fn title_under_the_debug_layer(dred: bool) {
     let bad: Vec<&str> = log.lines().filter(|l| l.contains("is invalid for use as a source buffer")).collect();
     assert!(bad.is_empty(), "{} copies from a buffer that is not in COPY_SOURCE, first: {}", bad.len(), bad[0]);
 }
+
+/// `XCL_TESTTITLE_FRAME_SECONDS`: the title's PresentX check presents a frame per frame-clock
+/// origin for that long (a load for `scripts/smoke.ps1`), and the title still ends on its own.
+#[test]
+fn test_title_presents_frames_for_the_seconds_asked() {
+    let xcl = PathBuf::from(env!("CARGO_BIN_EXE_xcl"));
+    let bin_dir = xcl.parent().unwrap();
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = temp_dir("e2e-frames");
+    let (game, data) = (root.join("game"), root.join("data"));
+    copy_dir(&manifest.join("..").join("..").join("tests").join("data").join("testgame"), &game);
+    for f in ["xcl_testtitle.exe", "testgame_mw.dll"] {
+        std::fs::copy(bin_dir.join(f), game.join(f)).unwrap_or_else(|e| panic!("{f}: {e} – build first: cargo build --workspace"));
+    }
+    let out = Command::new(&xcl)
+        .arg("run")
+        .arg(&game)
+        .arg("--")
+        .arg("--hello")
+        .env("XCL_DATA_ROOT", &data)
+        .env("XCL_TESTTITLE_FRAME_SECONDS", "2")
+        .output()
+        .expect("spawn xcl");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "exit code {:?}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}", out.status.code());
+    assert!(stdout.contains("[PASS] D3D12.X: frame clock + PresentX of the title's back buffer, frames for 2 s"), "{stdout}");
+    let n: u64 = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("xcl_testtitle: ")?.split_once(" frames presented in ")?.0.parse().ok())
+        .unwrap_or_else(|| panic!("no frame count:\n{stdout}"));
+    // a 60 Hz clock for 2 s: 120; a loaded machine may miss origins, but not most of them
+    assert!((30..=130).contains(&n), "{n} frames in 2 s:\n{stdout}");
+    assert!(stdout.contains("xcl_testtitle: done, failures: 0"), "{stdout}");
+}

@@ -682,7 +682,20 @@ fn main() {
     check("D3D12.X: shaders captured; console shader gets a fallback PSO", gpu::pso_capture_and_fallback);
     check("D3D12.X: retail-format console shader (XDAT/XBCH/FSSM) captured + fallback PSO", gpu::xbox_native_pso);
     check("D3D12.X: triangle rendered on the real GPU and read back (console + derived pipeline)", gpu::render_triangle);
-    check("D3D12.X: frame clock + PresentX of the title's back buffer", gpu::present_x_frame);
+    // `XCL_TESTTITLE_FRAME_SECONDS=n`: the PresentX check goes on presenting, a frame per
+    // frame-clock origin, for n s – a load for `scripts/smoke.ps1` and PresentMon (a timed run,
+    // `XCL_RUN_SECONDS`, may end the title before they are over). On the one queue, as a title
+    // presents: presenting again from a second queue after the first one went hangs in XCL.
+    match std::env::var("XCL_TESTTITLE_FRAME_SECONDS").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&s| s > 0) {
+        None => check("D3D12.X: frame clock + PresentX of the title's back buffer", gpu::present_x_frame),
+        Some(secs) => check(&format!("D3D12.X: frame clock + PresentX of the title's back buffer, frames for {secs} s"), || {
+            let start = Instant::now();
+            let n = gpu::present_frames(Some(start + Duration::from_secs(secs)))?;
+            println!("xcl_testtitle: {n} frames presented in {:.1} s", start.elapsed().as_secs_f64());
+            ensure!(n > 1, "{n} frames");
+            Ok(())
+        }),
+    }
     check("D3D12.X: console device methods (placed title memory, DMA queue + list, page pools)", gpu::console_device_methods);
     check("D3D12.X: console command list memory methods (writes, timestamp, fill, copy, KickoffX, Wait32/64)", gpu::console_list_methods);
     check("D3D12.X: sparse VRAM buffer heaps (placed aliasing, persistent Map coherence, readback)", gpu::sparse_buffer_heap_coherence);
