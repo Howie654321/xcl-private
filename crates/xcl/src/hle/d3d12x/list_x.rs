@@ -921,6 +921,7 @@ struct ListState {
     /// Ordered state transitions of tracked textures in this physical segment.
     texture_transitions: Vec<super::title_textures::Transition>,
     split_code: Vec<super::shader_code_probe::Tag>,
+    barrier_payloads: Option<super::barrier_payload_probe::Recording>,
     /// A translated draw/dispatch in this physical segment successfully bound the shared view heap.
     uses_shared_view_heap: bool,
     /// Bottom-of-pipe immediates into a window the GPU has a copy of: (address, value, bytes).
@@ -1317,6 +1318,16 @@ pub(super) fn note_split_code(list: *mut c_void, tags: impl Iterator<Item = supe
     }
 }
 
+fn note_barrier_payloads(list: *mut c_void, events: Vec<super::barrier_payload_probe::Event>) {
+    if events.is_empty() { return; }
+    let mut lists = LISTS.lock().unwrap();
+    if let Some(state) = lists.as_mut().and_then(|lists| lists.get_mut(&(list as usize))) {
+        super::barrier_payload_probe::Recording::add(&mut state.barrier_payloads, events);
+    } else {
+        super::barrier_payload_probe::dropped(events.len());
+    }
+}
+
 struct KickoffEffects {
     waits: Vec<PendingWait>,
     /// GPU writes and immediates into windows read back after the submit (`ListState::clear_sparse_writes`)
@@ -1328,6 +1339,7 @@ struct KickoffEffects {
     cpu_writes: Vec<super::cpu_writes::Write>,
     native_generations: Vec<super::pso_async::NativeGeneration>,
     split_code: Vec<super::shader_code_probe::Tag>,
+    barrier_payloads: Option<super::barrier_payload_probe::Recording>,
 }
 
 fn take_kickoff_effects(state: &mut ListState) -> KickoffEffects {
@@ -1341,6 +1353,7 @@ fn take_kickoff_effects(state: &mut ListState) -> KickoffEffects {
         cpu_writes: std::mem::take(&mut state.cpu_writes),
         native_generations: state.take_native_generations(),
         split_code: std::mem::take(&mut state.split_code),
+        barrier_payloads: state.barrier_payloads.take(),
     };
     state.written_ranges.clear();
     state.segment_write_producers.clear();
@@ -1496,6 +1509,7 @@ pub(super) struct SegmentEffects {
     cpu_writes: Vec<super::cpu_writes::Write>,
     native_generations: Vec<super::pso_async::NativeGeneration>,
     split_code: Vec<super::shader_code_probe::Tag>,
+    barrier_payloads: Option<super::barrier_payload_probe::Recording>,
     wait_split_trace: [u64; 2],
 }
 
@@ -1539,6 +1553,7 @@ impl SubmissionPlan {
                         cpu_writes: s.cpu_writes.clone(),
                         native_generations: s.native_generations.clone(),
                         split_code: s.split_code.clone(),
+                        barrier_payloads: s.barrier_payloads.clone(),
                         wait_split_trace: s.wait_split_trace,
                     })
                     .unwrap_or_default()
@@ -1630,6 +1645,12 @@ impl<'a> SubmissionChunk<'a> {
         self.effects.iter().flat_map(|effects| effects.split_code.iter())
     }
 
+    pub(super) fn barrier_payloads(self) -> impl Iterator<Item = (usize, usize, &'a super::barrier_payload_probe::Recording)> {
+        self.lists.iter().zip(self.effects).enumerate().filter_map(|(order, (&list, effects))| {
+            effects.barrier_payloads.as_ref().map(|recording| (order, list as usize, recording))
+        })
+    }
+
     pub(super) unsafe fn submit_effects(self, queue: *mut c_void) -> Option<super::cpu_writes::Completion> {
         // The immutable submission plan is now the production path, so record execution here
         // after its caller has successfully submitted this exact chunk. The legacy
@@ -1654,6 +1675,7 @@ pub(super) unsafe fn submit_title_chunk<'a>(
     protect_native_generations: bool,
     native_generations: impl Iterator<Item = &'a super::pso_async::NativeGeneration>,
     split_code: impl Clone + Iterator<Item = &'a super::shader_code_probe::Tag>,
+    barrier_payloads: impl Iterator<Item = (usize, usize, &'a super::barrier_payload_probe::Recording)>,
     prepare: impl FnOnce(),
     execute: impl FnOnce(),
 ) -> bool {
@@ -1671,6 +1693,9 @@ pub(super) unsafe fn submit_title_chunk<'a>(
         }
         if super::shader_code_probe::enabled() {
             super::shader_code_probe::note(split_code.clone(), false);
+        }
+        if super::barrier_payload_probe::enabled() {
+            super::barrier_payload_probe::enter(queue as usize, barrier_payloads);
         }
         execute();
         if super::shader_code_probe::enabled() {
@@ -2369,8 +2394,10 @@ enum ListEvent {
 /// or a Release ends the recording: what comes to the list (or its address) after is another's.
 fn trace_list(list: usize, event: ListEvent) {
     let trace_sync = sync_state_tracing();
-    let reset_code = matches!(event, ListEvent::Reset | ListEvent::Released) && super::shader_code_probe::enabled();
-    if !trace_sync && !reset_code {
+    let reset = matches!(event, ListEvent::Reset | ListEvent::Released);
+    let reset_code = reset && super::shader_code_probe::enabled();
+    let reset_barriers = reset && super::barrier_payload_probe::enabled();
+    if !trace_sync && !reset_code && !reset_barriers {
         return;
     }
     let t = {
@@ -2378,6 +2405,9 @@ fn trace_list(list: usize, event: ListEvent) {
         let Some(state) = g.as_mut().and_then(|m| m.get_mut(&list)) else { return };
         if reset_code {
             state.split_code.clear();
+        }
+        if reset_barriers {
+            state.barrier_payloads = None;
         }
         if !trace_sync {
             return;
@@ -5199,8 +5229,11 @@ unsafe fn emit_uav_barrier_pc(this: *mut c_void) {
 
 /// command list #146 console compute/UAV barrier (used by `XboxBvhBuilder.dll` between BVH
 /// build passes): emits a global UAV barrier so UMA writes become visible to the next pass
-pub(super) unsafe extern "system" fn uav_barrier_x(this: *mut c_void, _n: u32, _barriers: *const c_void) {
+pub(super) unsafe extern "system" fn uav_barrier_x(this: *mut c_void, n: u32, barriers: *const c_void) {
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
+    if super::barrier_payload_probe::enabled() {
+        note_barrier_payloads(this, super::barrier_payload_probe::guest(n, barriers));
+    }
     emit_uav_barrier_pc(this);
 }
 
@@ -5505,6 +5538,11 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
         if let Some(effects) = preclose_effects {
             restore_kickoff_native_generations(this as usize, effects.native_generations);
             note_split_code(this, effects.split_code.into_iter());
+            if let Some(recording) = effects.barrier_payloads {
+                if let Some(state) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(this as usize))) {
+                    state.barrier_payloads = Some(recording);
+                }
+            }
         }
         if let Some((wrapper, standby)) = standby {
             super::title_list::fail_closed(wrapper, this, standby, true);
@@ -5514,12 +5552,12 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     let effects = match preclose_effects {
         Some(effects) => effects,
         None => LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(this as usize))).map(take_kickoff_effects).unwrap_or(KickoffEffects {
-            waits: Vec::new(), sparse_writes: (Vec::new(), Vec::new()), texture_writes: Vec::new(), texture_transitions: Vec::new(), uses_shared_view_heap: false, write64_signals: Vec::new(), cpu_writes: Vec::new(), native_generations: Vec::new(), split_code: Vec::new(),
+            waits: Vec::new(), sparse_writes: (Vec::new(), Vec::new()), texture_writes: Vec::new(), texture_transitions: Vec::new(), uses_shared_view_heap: false, write64_signals: Vec::new(), cpu_writes: Vec::new(), native_generations: Vec::new(), split_code: Vec::new(), barrier_payloads: None,
         }),
     };
     let KickoffEffects {
         waits, sparse_writes, texture_writes, texture_transitions, uses_shared_view_heap,
-        write64_signals, cpu_writes, native_generations, split_code,
+        write64_signals, cpu_writes, native_generations, split_code, barrier_payloads,
     } = effects;
     let kickoff_wrapper = super::title_list::wrapper_of(this);
     if let Some(wrapper) = kickoff_wrapper {
@@ -5557,6 +5595,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
                         chunk.has_native_generations(),
                         chunk.native_generations(),
                         chunk.split_code(),
+                        chunk.barrier_payloads(),
                         || {},
                         || {
                             exec(q_raw, lists.len() as u32, lists.as_ptr());
@@ -5606,6 +5645,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
             !native_generations.is_empty(),
             native_generations.iter(),
             split_code.iter(),
+            barrier_payloads.iter().map(|recording| (0, this as usize, recording)),
             || {},
             || {
                 exec(q_raw, 1, one.as_ptr());
@@ -6639,6 +6679,9 @@ pub(super) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u3
         }
         plan
     });
+    if super::barrier_payload_probe::enabled() {
+        note_barrier_payloads(this, super::barrier_payload_probe::legacy(&out));
+    }
     // the states uploads into textures kept in step start from once this list has run
     if super::title_textures::any() || super::lut3d::on() {
         let t: Vec<(usize, u32, D3D12_RESOURCE_STATES)> =
@@ -7288,6 +7331,7 @@ mod tests {
                 false,
                 std::iter::empty::<&super::super::pso_async::NativeGeneration>(),
                 std::iter::empty::<&super::super::shader_code_probe::Tag>(),
+                std::iter::empty::<(usize, usize, &super::super::barrier_payload_probe::Recording)>(),
                 || prepared.store(true, Ordering::Release),
                 || executed.store(true, Ordering::Release),
             )

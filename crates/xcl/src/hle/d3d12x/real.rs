@@ -1040,6 +1040,7 @@ struct RecentDebugError {
     id: i32,
     occurrence: u64,
     message: Arc<str>,
+    clear: Option<super::barrier_payload_probe::Clear>,
 }
 
 #[derive(Clone, Default)]
@@ -1096,6 +1097,7 @@ fn report_recent_debug_errors(at: u64) {
     for (_, error) in last_by_id {
         log_error("last by ID", error);
     }
+    super::barrier_payload_probe::report(errors.recent.iter().rev().filter_map(|e| e.clear.map(|clear| (clear, e.at))));
 }
 
 /// A debug layer message: errors and warnings into the log – the first 8 of each message id
@@ -1120,6 +1122,9 @@ unsafe extern "system" fn debug_message(_category: D3D12_MESSAGE_CATEGORY, sever
                 id: id.0,
                 occurrence: errors.observed,
                 message: Arc::from(message.as_ref()),
+                clear: if id.0 == 538 && super::barrier_payload_probe::enabled() {
+                    super::barrier_payload_probe::clear(message.as_ref())
+                } else { None },
             };
             if let Some((count, last)) = errors.by_id.get_mut(&id.0) {
                 *count += 1;
@@ -2621,6 +2626,7 @@ unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
             super::small_tex::gone(this as usize);
         }
         super::depth_uav::forget(this as usize);
+        super::barrier_payload_probe::forget(this as usize);
         let final_state = super::title_textures::forget(this as usize);
         super::lut3d::forget(this as usize);
         if !had_private_data {
@@ -11936,6 +11942,7 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
                 chunk.has_native_generations(),
                 chunk.native_generations(),
                 chunk.split_code(),
+                chunk.barrier_payloads(),
                 || {
                     // a list still on the GPU from its previous submit: that one first (the PC does
                     // not take a list again before then)
