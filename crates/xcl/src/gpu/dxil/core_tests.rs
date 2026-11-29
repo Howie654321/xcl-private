@@ -1550,3 +1550,21 @@ fn raw_loads_in_root_windows_respect_exec_and_bounds() {
         }
     }
 }
+
+#[test]
+fn raw_buffer_oob_check_guards_32bit_wraparound() {
+    let ko = KernelOptions { wave64: false, split: false, mem_windows: 2, sampler_base: 0 };
+    // Non-zero OFFSET + OFFEN on a raw buffer load/atomic must emit unsigned wraparound checks
+    // (`icmp uge`) for both `voff + OFFSET` and `off + bytes` (#1893).
+    let code = prog(&[
+        ("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 3), ("VADDR", 0), ("SRSRC", 0), ("SOFFSET", 128), ("OFFEN", 1), ("OFFSET", 16)], None),
+        // another offset than the load's: with the same one, CSE shares the load's checks
+        ("BUFFER_ATOMIC_ADD", "ENC_MUBUF", &[("VDATA", 4), ("VADDR", 0), ("SRSRC", 0), ("SOFFSET", 128), ("OFFEN", 1), ("OFFSET", 20)], None),
+    ]);
+    let dxil = translate(&code, ko).expect("mubuf + atomic translates");
+    super::validate::validate(&dxil).expect("validates");
+    if let Ok(dis) = super::validate::disassemble(&dxil) {
+        let uge = dis.matches("icmp uge i32").count();
+        assert!(uge >= 4, "expected wraparound icmp uge checks for load and atomic (got {uge}):\n{dis}");
+    }
+}
