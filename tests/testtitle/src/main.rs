@@ -681,6 +681,7 @@ fn main() {
     check("D3D12.X: queue + fence signal on the GPU", gpu::queue_fence);
     check("D3D12.X: shaders captured; console shader gets a fallback PSO", gpu::pso_capture_and_fallback);
     check("D3D12.X: retail-format console shader (XDAT/XBCH/FSSM) captured + fallback PSO", gpu::xbox_native_pso);
+    check("D3D12.X: graphics pipeline of a console VS and PS (a stand-in, built at first use)", gpu::console_graphics_pso);
     check("D3D12.X: triangle rendered on the real GPU and read back (console + derived pipeline)", gpu::render_triangle);
     // `XCL_TESTTITLE_FRAME_SECONDS=n`: the PresentX check goes on presenting, a frame per
     // frame-clock origin, for n s – a load for `scripts/smoke.ps1` and PresentMon (a timed run,

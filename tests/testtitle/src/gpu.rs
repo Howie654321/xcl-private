@@ -223,15 +223,21 @@ fn le(v: &mut Vec<u8>, x: u32) {
 /// the console GPU has (removed in retail RDNA2):
 /// v_mac_f32 v6, s40, v21 ; s_endpgm
 fn xbox_native_container() -> Vec<u8> {
-    // FSSM: code pointer at +0xC0/+0xC8 (relative to +0x10), PS hardware-stage descriptor at +0x100
-    let code: [u8; 8] = [0x28, 0x2a, 0x0c, 0x3e, 0x00, 0x00, 0x81, 0xbf];
+    console_shader(0, 0x0000_00C0_0002_0105, &[0x28, 0x2a, 0x0c, 0x3e, 0x00, 0x00, 0x81, 0xbf])
+}
+
+/// The retail layout of `xbox_native_container` for a program of DXIL kind `kind` (0 PS, 1 VS)
+/// with the hardware-stage descriptor `stage` (`0xC0_0002` << 16 | API stage << 8 | hardware
+/// stage: PS 0x0105, VS 0x0004) and RDNA2 `code`.
+fn console_shader(kind: u32, stage: u64, code: &[u8]) -> Vec<u8> {
+    // FSSM: code pointer at +0xC0/+0xC8 (relative to +0x10), hardware-stage descriptor at +0x100
     let mut fssm = vec![0u8; 0x308];
     fssm[0..4].copy_from_slice(b"FSSM");
     fssm[4..8].copy_from_slice(&0x101u32.to_le_bytes());
     fssm[0xC0..0xC8].copy_from_slice(&0x2f8u64.to_le_bytes());
     fssm[0xC8..0xD0].copy_from_slice(&(code.len() as u64).to_le_bytes());
-    fssm[0x100..0x108].copy_from_slice(&0x0000_00C0_0002_0105u64.to_le_bytes());
-    fssm.extend_from_slice(&code);
+    fssm[0x100..0x108].copy_from_slice(&stage.to_le_bytes());
+    fssm.extend_from_slice(code);
     let size = (fssm.len() - 0x10) as u32;
     fssm[8..12].copy_from_slice(&size.to_le_bytes());
     let z = miniz_oxide::deflate::compress_to_vec_zlib(&fssm, 6);
@@ -245,7 +251,7 @@ fn xbox_native_container() -> Vec<u8> {
     let table = 0x18 + 12;
     let data_at = table + 2 * 12;
     let mut d = Vec::new();
-    for x in [0x66u32, 0, u32::from_le_bytes(*b"DXIL"), 0x106, 0, 4] {
+    for x in [kind << 16 | 0x66, 0, u32::from_le_bytes(*b"DXIL"), 0x106, 0, 4] {
         le(&mut d, x);
     }
     d.extend_from_slice(b"XDAT");
@@ -274,6 +280,23 @@ fn xbox_native_container() -> Vec<u8> {
     let total = v.len() as u32;
     v[24..28].copy_from_slice(&total.to_le_bytes());
     v
+}
+
+/// A graphics pipeline of console shaders only, VS and PS, as a title makes one: XCL hands the
+/// title a stand-in at once and builds the real pipeline at its first use (`pso_async::lazy`),
+/// keeping the pipeline's description for the next run (`gfx_records`).
+pub fn console_graphics_pso() -> Result<(), String> {
+    unsafe {
+        let dev = device()?;
+        let rs = root_signature(&dev)?;
+        let endpgm = [0x00, 0x00, 0x81, 0xbf];
+        let vs = console_shader(1, 0x0000_00C0_0002_0004, &endpgm);
+        let ps = console_shader(0, 0x0000_00C0_0002_0105, &endpgm);
+        let bytes = |b: &Vec<u8>| D3D12_SHADER_BYTECODE { pShaderBytecode: b.as_ptr() as *const c_void, BytecodeLength: b.len() };
+        let pso: Result<ID3D12PipelineState, _> = dev.CreateGraphicsPipelineState(&pso_desc(&rs, bytes(&vs), bytes(&ps)));
+        ensure!(pso.is_ok(), "CreateGraphicsPipelineState with a console VS and PS failed: {:?}", pso.err());
+        Ok(())
+    }
 }
 
 pub fn xbox_native_pso() -> Result<(), String> {

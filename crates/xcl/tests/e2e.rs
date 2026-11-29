@@ -245,22 +245,25 @@ fn test_title_runs_and_game_folder_is_untouched() {
         .collect();
     let blobs = dumps.iter().filter(|n| n.ends_with(".bin") && !n.contains(".fssm")).count() as u64;
     assert_eq!(blobs, sh["unique"].as_u64().unwrap(), "{dumps:?}");
-    // retail-format console shader: unpacked down to the FSSM, console-only v_mac_f32 decoded
-    assert_eq!(sh["by_kind"]["xbox-native"], 1, "shaders: {sh}");
-    assert_eq!(sh["xbox_hw_stages"]["PS"], 1, "shaders: {sh}");
+    // retail-format console shaders: unpacked down to the FSSM, console-only v_mac_f32 decoded
+    // (the PS of `xbox_native_pso`, and `console_graphics_pso`'s VS and PS)
+    assert_eq!(sh["by_kind"]["xbox-native"], 3, "shaders: {sh}");
+    assert_eq!(sh["xbox_hw_stages"]["PS"], 2, "shaders: {sh}");
+    assert_eq!(sh["xbox_hw_stages"]["VS"], 1, "shaders: {sh}");
     assert_eq!(sh["xbox_errors"], 0, "shaders: {sh}");
     assert_eq!(sh["rdna2_undecoded_dwords"], 0, "shaders: {sh}");
     let mnem: Vec<&str> = sh["rdna2_mnemonics"].as_array().unwrap().iter().filter_map(|m| m[0].as_str()).collect();
     assert!(mnem.contains(&"v_mac_f32") && mnem.contains(&"s_endpgm"), "rdna2_mnemonics: {mnem:?}");
-    assert_eq!(dumps.iter().filter(|n| n.ends_with(".fssm0.bin")).count(), 1, "{dumps:?}");
-    // recompiled at capture: PS mode from the container, HLSL next to the dumps
-    assert_eq!((sh["recomp_programs"].as_u64(), sh["recomp_complete"].as_u64()), (Some(1), Some(1)), "shaders: {sh}");
-    assert_eq!(sh["recomp_modes"]["PS"], 1, "shaders: {sh}");
+    assert_eq!(dumps.iter().filter(|n| n.ends_with(".fssm0.bin")).count(), 3, "{dumps:?}");
+    // recompiled at capture: PS and VS modes from the containers, HLSL next to the dumps
+    assert_eq!((sh["recomp_programs"].as_u64(), sh["recomp_complete"].as_u64()), (Some(3), Some(3)), "shaders: {sh}");
+    assert_eq!(sh["recomp_modes"]["PS"], 2, "shaders: {sh}");
+    assert_eq!(sh["recomp_modes"]["VS"], 1, "shaders: {sh}");
     // console unified memory opened as a GPU heap on the real device
     let d3 = &report["d3d12"];
     assert!(d3["uma_mb"].as_u64().unwrap_or(0) >= 1, "d3d12: {d3}");
     assert!(d3["uma_gpu_va"].as_str().is_some_and(|v| v.starts_with("0x")), "d3d12: {d3}");
-    assert_eq!(dumps.iter().filter(|n| n.ends_with(".fssm0.p0.hlsl")).count(), 1, "{dumps:?}");
+    assert_eq!(dumps.iter().filter(|n| n.ends_with(".fssm0.p0.hlsl")).count(), 3, "{dumps:?}");
 
     // (5b) XAudio2: genuine Windows engine; XMA2 and Opus voices decoded to PCM16, console flags dropped
     let a = &report["audio"];
@@ -359,6 +362,39 @@ fn title_under_the_debug_layer(dred: bool) {
     assert!(log.contains("CopyMemoryToMemoryX same-window scratch copies recorded: 1"), "the test title did not record a same-window scratch copy");
     let bad: Vec<&str> = log.lines().filter(|l| l.contains("is invalid for use as a source buffer")).collect();
     assert!(bad.is_empty(), "{} copies from a buffer that is not in COPY_SOURCE, first: {}", bad.len(), bad[0]);
+}
+
+/// `XCL_GFX_VARIANT_PRELOAD=1`: a graphics pipeline of console shaders, built at its first use
+/// behind a stand-in, goes through the variant capture for the next run's preparation (the
+/// merge of xcl-dev main had dropped its call: the capture never ran).
+#[test]
+fn a_console_graphics_pipeline_reaches_the_variant_capture() {
+    let xcl = PathBuf::from(env!("CARGO_BIN_EXE_xcl"));
+    let bin_dir = xcl.parent().unwrap();
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = temp_dir("e2e-variant-capture");
+    let (game, data) = (root.join("game"), root.join("data"));
+    copy_dir(&manifest.join("..").join("..").join("tests").join("data").join("testgame"), &game);
+    for f in ["xcl_testtitle.exe", "testgame_mw.dll"] {
+        std::fs::copy(bin_dir.join(f), game.join(f)).unwrap_or_else(|e| panic!("{f}: {e} – build first: cargo build --workspace"));
+    }
+    let out = Command::new(&xcl)
+        .arg("run")
+        .arg(&game)
+        .arg("--")
+        .arg("--hello")
+        .env("XCL_DATA_ROOT", &data)
+        .env("XCL_GFX_VARIANT_PRELOAD", "1")
+        .env_remove("XCL_LAZY_PSO")
+        .env_remove("XCL_ASYNC_PSO")
+        .output()
+        .expect("spawn xcl");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "exit code {:?}\n{stdout}", out.status.code());
+    assert!(stdout.contains("[PASS] D3D12.X: graphics pipeline of a console VS and PS"), "{stdout}");
+    let log = std::fs::read_to_string(data.join("XCL.TestTitle").join("logs").join("xcl.log")).unwrap();
+    assert!(log.contains("get a stand-in and are built in the background"), "the console pipeline was not built behind a stand-in:\n{log}");
+    assert!(log.contains("graphics variant preload learned"), "the variant capture did not run");
 }
 
 /// `XCL_TESTTITLE_FRAME_SECONDS`: the title's PresentX check presents a frame per frame-clock

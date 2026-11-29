@@ -8779,6 +8779,8 @@ unsafe fn go_background(
     }
     if lazy {
         if let Some(entry) = described {
+            // (`XCL_GFX_VARIANT_PRELOAD=1`: related variants the title makes, for the next run's preparation)
+            super::gfx_records::capture_variant_for_preparation(&entry);
             super::pso_async::on_first_use_graphics(*ppv as usize, entry);
         }
     }
