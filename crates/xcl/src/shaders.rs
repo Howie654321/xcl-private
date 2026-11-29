@@ -35,6 +35,7 @@ fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::O
             "XCL_PRECOMPILE_PARENT" | "XCL_PREPARATION_PARENT" | "XCL_PREPARATION_MENU" |
             "XCL_PRECOMPILE_SLICE" | "XCL_PRECOMPILE_COVERAGE_MAP" | "XCL_PRECOMPILE_COVERAGE_DIR" |
             "XCL_DXC_THREADS" | "XCL_PIPELINE_THREADS" | "XCL_PREPARE_WORKERS" | "XCL_PIPELINE_LIBRARY_OUT" | "XCL_PREPARE" |
+            "XCL_HUGE_PSO_CONCURRENCY" | "XCL_PSO_AHEAD" | "XCL_PSO_PRELOAD" |
             "XCL_PREPARE_HISTORY_PRESENT" | "XCL_PREPARE_HISTORY_SECONDS" |
             "XCL_PREPARE_GRAPHICS" | "XCL_PREPARE_ALL_LIVE" | "XCL_RUN_SECONDS" | "XCL_PRESS_AT" |
             "XCL_PRESS_AFTER_POLL" | "XCL_ACTIVITY" | "XCL_SKIP_BINK" | "XCL_FRAME_DUMP" |
@@ -52,7 +53,11 @@ fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::O
 fn warm_settings_ignore_worker_identity_but_keep_backend_changes() {
     let key = |entries: &[(&str, &str)]| warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())));
     let offline = key(&[("XCL_DIRECT_DXIL", "1")]);
-    let worker = key(&[("XCL_PRECOMPILE_PARENT", "812"), ("XCL_DXC_THREADS", "2"), ("xcl_direct_dxil", "1")]);
+    let worker = key(&[
+        ("XCL_PRECOMPILE_PARENT", "812"), ("XCL_DXC_THREADS", "2"),
+        ("XCL_HUGE_PSO_CONCURRENCY", "4"), ("XCL_PSO_AHEAD", "0"),
+        ("XCL_PSO_PRELOAD", "0"), ("xcl_direct_dxil", "1"),
+    ]);
     assert_eq!(offline, worker);
     assert_ne!(offline, key(&[("xcl_direct_dxil", "all")]));
 }
@@ -1548,6 +1553,10 @@ fn split_whole_roots(prewarm_indirect: bool) -> &'static [PipelineRoot] {
     }
 }
 
+fn required_piece_workers(piece_count: usize, root: PipelineRoot) -> usize {
+    if root == PipelineRoot::IndirectChain { piece_count.min(2) } else { 1 }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct PipelineCacheIdentity {
     dxil_len: usize,
@@ -1650,6 +1659,15 @@ mod inflight_build_tests {
             super::split_whole_roots(true),
             &[PipelineRoot::DirectChain, PipelineRoot::IndirectChain],
         );
+    }
+
+    #[test]
+    fn required_indirect_piece_preparation_is_capped_at_two_workers() {
+        assert_eq!(super::required_piece_workers(0, PipelineRoot::IndirectChain), 0);
+        assert_eq!(super::required_piece_workers(1, PipelineRoot::IndirectChain), 1);
+        assert_eq!(super::required_piece_workers(2, PipelineRoot::IndirectChain), 2);
+        assert_eq!(super::required_piece_workers(25, PipelineRoot::IndirectChain), 2);
+        assert_eq!(super::required_piece_workers(25, PipelineRoot::DirectChain), 1);
     }
 
     #[test]
@@ -2190,22 +2208,53 @@ impl Pipelines {
         self.make_one(&c.dxil, &c.samplers, PipelineRoot::Whole, path_override);
     }
 
-    fn prepare_compute(&self, blob: &[u8], windows: u32) -> Result<(), String> {
+    fn prepare_compute(&self, blob: &[u8], windows: u32, prewarm_indirect: bool) -> Result<(), String> {
         let split = recomp::pso::wave32_only_for_device(&self.dev);
         let program = recomp::pso::console_to_dxil_in(blob, recomp::pso::Stage::Compute, 0, split, windows)?;
-        self.prepare_compiled_compute(&program)
+        self.prepare_compiled_compute(&program, prewarm_indirect)
     }
 
-    fn prepare_compiled_compute(&self, program: &recomp::pso::Compiled) -> Result<(), String> {
+    fn prepare_compiled_compute(&self, program: &recomp::pso::Compiled, prewarm_indirect: bool) -> Result<(), String> {
         let make = |dxil: &[u8], root| {
             self.make_required(dxil, &program.samplers, root, None, true)
         };
         make(&program.dxil, PipelineRoot::Whole)?;
         if let Some(chain) = program.dispatch_chain.as_deref().filter(|c| c.pieces.len() >= 2) {
-            for piece in &chain.pieces { make(piece, PipelineRoot::DirectChain)?; }
-            make(&program.dxil, PipelineRoot::DirectChain)?;
+            for &root in split_piece_roots(prewarm_indirect) {
+                self.make_chain_pieces_required(&chain.pieces, &program.samplers, root)?;
+                make(&program.dxil, root)?;
+            }
         }
         Ok(())
+    }
+
+    fn make_chain_pieces_required(&self, pieces: &[Vec<u8>], samplers: &[recomp::pso::StaticSampler],
+                                  root: PipelineRoot) -> Result<(), String> {
+        let workers = required_piece_workers(pieces.len(), root);
+        if workers <= 1 {
+            for piece in pieces {
+                self.make_required(piece, samplers, root, None, true)?;
+            }
+            return Ok(());
+        }
+
+        let next = AtomicUsize::new(0);
+        let failure = Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    if failure.lock().unwrap_or_else(|e| e.into_inner()).is_some() { break }
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(piece) = pieces.get(i) else { break };
+                    if let Err(error) = self.make_required(piece, samplers, root, None, true) {
+                        let mut first = failure.lock().unwrap_or_else(|e| e.into_inner());
+                        if first.is_none() { *first = Some(error) }
+                        break;
+                    }
+                });
+            }
+        });
+        failure.into_inner().unwrap_or_else(|e| e.into_inner()).map_or(Ok(()), Err)
     }
 
     fn make_chain_pieces(&self, pieces: &[Vec<u8>], samplers: &[recomp::pso::StaticSampler], root: PipelineRoot) {
@@ -2648,7 +2697,7 @@ pub(crate) fn prepare_for_launch(root: &Path, progress: &LaunchPreparation) -> R
         let mut windows = crate::gpu::uma::configured_runtime_windows() as u32;
         if windows > 1 && recomp::pso::heap_windows() { windows |= recomp::HEAP_WINDOWS; }
         let manifest = crate::gpu::recomp::dxc::cache_dir().join("pso-manifest.txt");
-        let selected = milestone::history_selection(&manifest, options.cutoff)?;
+        let selected = milestone::launch_selection(&manifest, &options)?;
         progress.done.store(0, Ordering::Relaxed);
         progress.total.store(selected.compute.len() + selected.graphics.len(), Ordering::Relaxed);
         progress.workers.store(1, Ordering::Relaxed);
@@ -3511,8 +3560,9 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                     match recomp::pso::console_to_dxil_in(&blob, recomp::pso::Stage::Compute, 0, split, windows) {
                         Ok(c) => {
                             if let Some(p) = pipelines {
+                                let prewarm_indirect = indirect.is_some_and(|i| used_indirect_split(&blob, i));
                                 if mandatory {
-                                    if let Err(e) = p.prepare_compiled_compute(&c) {
+                                    if let Err(e) = p.prepare_compiled_compute(&c, prewarm_indirect) {
                                         failed.fetch_add(1, Ordering::Relaxed);
                                         let mut logs = errors.lock().unwrap();
                                         if logs.len() < 10 { logs.push(format!("{name}: {e}")); }
@@ -3521,7 +3571,6 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                                     }
                                 } else {
                                     let used = used_earlier.contains(&pipeline_key(&blob));
-                                    let prewarm_indirect = indirect.is_some_and(|i| used_indirect_split(&blob, i));
                                     pipeline_jobs.lock().unwrap().push(PipelineJob { used, prewarm_indirect, compiled: c });
                                 }
                             }

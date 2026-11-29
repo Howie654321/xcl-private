@@ -162,7 +162,7 @@ impl Corpus {
                         if crate::gpu::shader::fnv64(&code) != *key || !super::is_compute_container(&code) {
                             return Err("Compute shader identity or stage differs from the staged recipe".into());
                         }
-                        pipelines.prepare_compute(&code, self.windows)?;
+                        pipelines.prepare_compute(&code, self.windows, false)?;
                         let mut done = completed.lock().unwrap();
                         *done += 1;
                         progress.complete_corpus(*done)
