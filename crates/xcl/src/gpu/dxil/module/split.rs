@@ -133,9 +133,9 @@ impl Shader {
             if exchange != 0 { return None; }
         }
         let plan = self.m.dispatch_plan(limit)?;
-        // Slot zero is the tag. Every transported SSA value owns its payload slots
-        // until the chain finishes. An outgoing store can never overwrite a value
-        // restored by the same piece, even when the restore is sunk past a branch.
+        // Slot zero is the tag. Transported SSA values reuse slots across
+        // non-overlapping piece lifetimes (`end < start`), so an outgoing store
+        // can never overwrite a value restored by the same piece.
         let mut stride = 1u32;
         let mut slots = BTreeMap::new();
         for value in plan.edges.iter().flat_map(|e| e.live.iter().copied()).collect::<BTreeSet<_>>() {
@@ -145,9 +145,7 @@ impl Shader {
                 stride = stride.checked_add(words)?;
             }
         }
-        if cfg!(test) && std::env::var_os("XCL_SAMPLE_SLOT_REUSE").is_some() {
-            (stride, slots) = self.m.reuse_piece_slots(&plan, &slots)?;
-        }
+        (stride, slots) = self.m.reuse_piece_slots(&plan, &slots)?;
         stride.checked_mul(threads[0])?.checked_mul(4)?;
         let pieces = (0..plan.blocks.len()).map(|i| self.make_piece(&plan, i, stride, &slots, threads, &prefix)).collect::<Option<Vec<_>>>()?;
         Some(DispatchChain { pieces, dwords_per_group: stride.checked_mul(threads[0])? })
