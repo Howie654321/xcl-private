@@ -4889,16 +4889,17 @@ impl Backlog {
 }
 
 /// Lazy pipelines no earlier run used that the driver builds ahead of their first use
-/// (`XCL_PSO_AHEAD`, default 4096; 0: none, and none translated ahead either – only those of
-/// earlier runs are built ahead then). Each pipeline built keeps ~400 KB in the driver whether
-/// the title uses it or not: a retail game made ~51 000 and used few.
+/// (`XCL_PSO_AHEAD`, default zero in history-only mode, 4096 otherwise). Earlier runs'
+/// exact history still gets ranked preload, and a first bind can build an unrecorded pipeline.
 fn ahead_cap() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| ahead_cap_of(std::env::var("XCL_PSO_AHEAD").ok().as_deref()))
+    *V.get_or_init(|| ahead_cap_of(
+        std::env::var("XCL_PSO_AHEAD").ok().as_deref(), super::present::preparation::history_only(),
+    ))
 }
 
-fn ahead_cap_of(v: Option<&str>) -> usize {
-    v.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4096)
+fn ahead_cap_of(v: Option<&str>, history_only: bool) -> usize {
+    v.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(if history_only { 0 } else { 4096 })
 }
 
 /// Commit that must be free for building ahead pipelines no earlier run used: the 6 GB DXC's
@@ -12613,10 +12614,11 @@ mod backlog_tests {
         assert_eq!(drain(&mut b, true, false), [(1, "warm")]);
         assert_eq!(b.len(), 2);
         assert_eq!(drain(&mut b, true, true), [(2, "build ahead"), (1, "build ahead")]);
-        assert_eq!(ahead_cap_of(None), 4096);
-        assert_eq!(ahead_cap_of(Some(" 0 ")), 0, "XCL_PSO_AHEAD=0: off");
-        assert_eq!(ahead_cap_of(Some("100")), 100);
-        assert_eq!(ahead_cap_of(Some("lots")), 4096);
+        assert_eq!(ahead_cap_of(None, false), 4096);
+        assert_eq!(ahead_cap_of(None, true), 0);
+        assert_eq!(ahead_cap_of(Some(" 0 "), false), 0, "XCL_PSO_AHEAD=0: off");
+        assert_eq!(ahead_cap_of(Some("100"), true), 100, "explicit setting still applies");
+        assert_eq!(ahead_cap_of(Some("lots"), false), 4096);
     }
 
     /// Compute pipelines have a lane of their own, before the graphics ones; they are built only

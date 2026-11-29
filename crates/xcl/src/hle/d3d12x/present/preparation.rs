@@ -13,6 +13,7 @@ use crate::shaders::{LaunchPreparation, prepare_for_launch};
 use crate::util::wide;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static HISTORY_ONLY: AtomicBool = AtomicBool::new(false);
 static SCREEN: Mutex<Option<Screen>> = Mutex::new(None);
 const READY: u32 = WM_APP + 0x40;
 
@@ -51,6 +52,8 @@ impl Screen {
 
 pub(super) fn active() -> bool { ACTIVE.load(Ordering::Acquire) }
 
+pub(crate) fn history_only() -> bool { HISTORY_ONLY.load(Ordering::Acquire) }
+
 pub(crate) fn before_guest(boot: &Boot) -> Result<(), String> {
     // This handle was opened by the launcher on itself, then inherited by this host.
     let parent = std::env::var("XCL_PREPARATION_PARENT").ok()
@@ -73,9 +76,11 @@ pub(crate) fn before_guest(boot: &Boot) -> Result<(), String> {
         return Ok(());
     }
     let prepare_all = std::env::var("XCL_PREPARE_ALL").is_ok_and(|v| v.trim() == "1");
+    let history_only = !corpus && mode.eq_ignore_ascii_case("used") && !prepare_all;
+    HISTORY_ONLY.store(history_only, Ordering::Release);
     let progress = Arc::new(LaunchPreparation {
         adapter: boot.config.d3d12_adapter.clone(),
-        history_only: !corpus && mode.eq_ignore_ascii_case("used") && !prepare_all,
+        history_only,
         ..Default::default()
     });
     let hwnd = if super::enabled() {
