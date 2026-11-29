@@ -1,6 +1,8 @@
 //! A completed corpus's semantic receipt and validated native pipeline-library bytes.
 
-use super::{pipeline_library::NativeLibrary, pso_corpus::Corpus, Pipelines};
+use super::{pipeline_library::NativeLibrary, pso_corpus::Corpus};
+#[cfg(test)]
+use super::Pipelines;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -57,6 +59,8 @@ struct LegacyReceipt {
 pub(crate) struct Ready {
     pub(crate) graphics: Option<Arc<[u8]>>,
     pub(crate) compute: Option<Arc<[u8]>>,
+    pub(crate) driver: u64,
+    pub(crate) migration: Option<(PathBuf, Vec<u8>)>,
 }
 
 static READY: Mutex<Option<Ready>> = Mutex::new(None);
@@ -78,6 +82,13 @@ fn expected(corpus: &Corpus, device: &ID3D12Device) -> Option<([u8; 32], Compati
     Some((
         corpus.identity()?,
         compatibility(corpus.windows(), crate::hle::d3d12x::real::preparation_driver_identity(device)?),
+    ))
+}
+
+fn expected_for_adapter(corpus: &Corpus, adapter: &str) -> Option<([u8; 32], Compatibility)> {
+    Some((
+        corpus.identity()?,
+        compatibility(corpus.windows(), crate::hle::d3d12x::real::preparation_driver_identity_for_adapter(adapter)?),
     ))
 }
 
@@ -139,8 +150,7 @@ fn identity_migration(name: &str, saved: &Compatibility, expected: &Compatibilit
 }
 
 pub(crate) fn status(corpus: &Corpus, adapter: &str) -> Result<Vec<String>, String> {
-    let pipelines = Pipelines::for_adapter(adapter)?;
-    let (current_corpus, current) = expected(corpus, &pipelines.dev).ok_or("corpus or driver has no semantic identity")?;
+    let (current_corpus, current) = expected_for_adapter(corpus, adapter).ok_or("corpus or driver has no semantic identity")?;
     let (graphics, compute, _) = paths(corpus.directory());
     let (receipt, legacy) = read(corpus.directory()).ok_or("receipt missing or corrupt")?;
     let component = |name: &str, saved: &Option<Component>| match saved {
@@ -181,19 +191,19 @@ pub(crate) fn status(corpus: &Corpus, adapter: &str) -> Result<Vec<String>, Stri
 
 fn pending(path: &Path) -> PathBuf { path.with_extension("plib.pending") }
 
-fn validate(path: &Path, expected: u64, device: &ID3D12Device) -> Option<Arc<[u8]>> {
+fn validate(path: &Path, expected: u64) -> Option<Arc<[u8]>> {
     let bytes = std::fs::read(path).ok()?;
     if bytes.len() as u64 != expected { return None }
-    let bytes: Arc<[u8]> = bytes.into();
-    NativeLibrary::open_shared(device, bytes.clone()).ok()?;
-    Some(bytes)
+    Some(bytes.into())
 }
 
-fn validate_set(dir: &Path, receipt: &Receipt, device: &ID3D12Device) -> Option<Ready> {
+fn validate_set(dir: &Path, receipt: &Receipt, driver: u64) -> Option<Ready> {
     let (graphics, compute, _) = paths(dir);
     Some(Ready {
-        graphics: match &receipt.graphics { Some(c) => Some(validate(&graphics, c.bytes, device)?), None => None },
-        compute: match &receipt.compute { Some(c) => Some(validate(&compute, c.bytes, device)?), None => None },
+        graphics: match &receipt.graphics { Some(c) => Some(validate(&graphics, c.bytes)?), None => None },
+        compute: match &receipt.compute { Some(c) => Some(validate(&compute, c.bytes)?), None => None },
+        driver,
+        migration: None,
     })
 }
 
@@ -211,9 +221,7 @@ pub(crate) fn reuse(corpus: &Corpus, adapter: &str, strict_identity: bool) -> bo
 }
 
 fn reuse_inner(corpus: &Corpus, adapter: &str, strict_identity: bool) -> Result<Ready, String> {
-    let pipelines = Pipelines::for_adapter(adapter)?;
-    if !NativeLibrary::supported(&pipelines.dev) { return Err("driver does not support pipeline libraries".into()) }
-    let (expected_corpus, expected) = expected(corpus, &pipelines.dev).ok_or("corpus or driver has no semantic identity")?;
+    let (expected_corpus, expected) = expected_for_adapter(corpus, adapter).ok_or("corpus or driver has no semantic identity")?;
     let (_, _, path) = paths(corpus.directory());
     let (mut receipt, legacy) = read(corpus.directory()).ok_or("receipt missing or corrupt")?;
     if receipt.corpus != expected_corpus { return Err("receipt semantic identity changed (corpus)".into()) }
@@ -225,17 +233,18 @@ fn reuse_inner(corpus: &Corpus, adapter: &str, strict_identity: bool) -> Result<
     let migrate_compute = receipt.compute.as_ref().map(|c| identity_migration("compute", &c.compatibility, &expected, strict_identity)).transpose()?.unwrap_or(false);
     if migrate_graphics { receipt.graphics.as_mut().unwrap().compatibility = expected.clone(); }
     if migrate_compute { receipt.compute.as_mut().unwrap().compatibility = expected.clone(); }
-    let ready = validate_set(corpus.directory(), &receipt, &pipelines.dev)
-        .ok_or("serialized library missing, corrupt or incompatible")?;
+    let mut ready = validate_set(corpus.directory(), &receipt, expected.driver)
+        .ok_or("serialized library missing or wrong size")?;
     if legacy || migrate_graphics || migrate_compute {
         let encoded = super::warm_replay::receipt_bytes(&receipt).ok_or("encoding migrated pipeline library receipt")?;
-        super::pipeline_library::write_atomic(&path, &encoded).map_err(|e| format!("writing migrated pipeline library receipt: {e}"))?;
+        ready.migration = Some((path, encoded));
     }
     Ok(ready)
 }
 
 pub(crate) fn publish(corpus: &Corpus, device: &ID3D12Device) -> Result<(), String> {
     let Some((corpus_identity, compatibility)) = expected(corpus, device) else { return Ok(()) };
+    let driver = compatibility.driver;
     if !NativeLibrary::supported(device) { return Ok(()) }
     let (graphics, compute, receipt_path) = paths(corpus.directory());
     let counts = corpus.counts();
@@ -266,7 +275,12 @@ pub(crate) fn publish(corpus: &Corpus, device: &ID3D12Device) -> Result<(), Stri
     super::pipeline_library::write_atomic(&receipt_path, &encoded).map_err(|e| e.to_string())?;
     if graphics_ready.is_some() { let _ = std::fs::remove_file(graphics_pending); }
     if compute_ready.is_some() { let _ = std::fs::remove_file(compute_pending); }
-    *READY.lock().unwrap() = Some(Ready { graphics: graphics_ready, compute: compute_ready });
+    *READY.lock().unwrap() = Some(Ready {
+        graphics: graphics_ready,
+        compute: compute_ready,
+        driver,
+        migration: None,
+    });
     Ok(())
 }
 
@@ -368,6 +382,18 @@ mod tests {
     }
 
     #[test]
+    fn adapter_identity_matches_the_device_identity() {
+        let pipelines = match Pipelines::new() {
+            Ok(pipelines) => pipelines,
+            Err(reason) => { recomp::runner::skip_test(&reason); return; }
+        };
+        let from_device = crate::hle::d3d12x::real::preparation_driver_identity(&pipelines.dev);
+        let from_adapter = crate::hle::d3d12x::real::preparation_driver_identity_for_adapter("auto");
+        assert!(from_device.is_some());
+        assert_eq!(from_device, from_adapter);
+    }
+
+    #[test]
     fn incomplete_preparation_never_publishes_a_receipt() {
         let pipelines = match Pipelines::new() {
             Ok(pipelines) => pipelines,
@@ -436,13 +462,32 @@ mod tests {
         assert!(dir.join(RECEIPT).is_file() && dir.join(COMPUTE).is_file());
         assert!(!dir.join("compute.plib.pending").exists());
         assert!(take_ready().unwrap().compute.is_some());
+        let current = super::super::warm_replay::read_receipt::<Receipt>(&dir.join(RECEIPT)).unwrap();
+        let compute = current.compute.as_ref().unwrap();
+        let old = LegacyReceipt {
+            semantic: LegacySemantic {
+                version: 1,
+                corpus: current.corpus,
+                layout: compute.compatibility.layout,
+                translation: compute.compatibility.translation,
+                settings: compute.compatibility.settings,
+                windows: compute.compatibility.windows,
+                driver: compute.compatibility.driver,
+            },
+            graphics_bytes: None,
+            compute_bytes: Some(compute.bytes),
+        };
+        std::fs::write(dir.join(LEGACY_RECEIPT), super::super::warm_replay::receipt_bytes(&old).unwrap()).unwrap();
+        std::fs::remove_file(dir.join(RECEIPT)).unwrap();
         std::fs::remove_file(dir.join("compute/0000000000000001.dxbc")).unwrap();
         std::fs::write(root.join("shaders.rpf"), b"invalid pack that the fast path must not read").unwrap();
         let progress = super::super::LaunchPreparation { adapter: "auto".into(), ..Default::default() };
         super::super::prepare_for_launch(&root, &progress).unwrap();
         assert_eq!(progress.done.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(progress.total.load(std::sync::atomic::Ordering::Relaxed), 1);
-        super::super::pipeline_library::activate(&pipelines.dev);
+        assert!(!dir.join(RECEIPT).exists(), "migration waits for the runtime device to validate both libraries");
+        super::super::pipeline_library::activate(&pipelines.dev).unwrap();
+        assert!(dir.join(RECEIPT).exists(), "runtime validation commits the migrated receipt");
         assert!(super::super::pipeline_library::load_compute("fixture.pso", &desc).is_some());
         assert!(super::super::pipeline_library::load_compute("missing.pso", &desc).is_none());
         let final_path = dir.join(COMPUTE);
