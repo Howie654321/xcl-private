@@ -1,0 +1,37 @@
+# Deterministic issue spam/malware filter: neutralizes, closes (not_planned),
+# locks (spam), and labels suspected scam/malware/flood issues from untrusted
+# accounts using only the GitHub API (never checks out untrusted code).
+name: Issue spam filter
+
+on:
+  issues:
+    types: [opened, edited, reopened]
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  filter:
+    if: >-
+      github.actor != 'github-actions[bot]' &&
+      github.event.issue.pull_request == null &&
+      !contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"]'), github.event.issue.author_association)
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    concurrency:
+      group: issue-spam-filter-${{ github.event.issue.number }}
+      cancel-in-progress: true
+    steps:
+      - name: Checkout spam filter script only
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/filter_issue_spam.py
+
+      - name: Check and neutralize spam issue
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 scripts/filter_issue_spam.py --repo "$REPO" --issue "$ISSUE_NUMBER"
