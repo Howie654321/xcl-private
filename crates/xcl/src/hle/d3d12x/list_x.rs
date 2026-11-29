@@ -6482,6 +6482,7 @@ pub(super) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u3
         }
     });
     if let Some(p) = &plane_copies {
+        stencil_copies_on(this, &p.stencil_to_plane, false);
         plane_copies_on(this, &p.to_plane, false);
     }
     if !out.is_empty() {
@@ -6489,6 +6490,54 @@ pub(super) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u3
     }
     if let Some(p) = &plane_copies {
         plane_copies_on(this, &p.to_twin, true);
+        stencil_copies_on(this, &p.stencil_to_twin, true);
+    }
+}
+
+/// The copies between stencil planes and their twins around a title's barriers
+/// (`depth_uav::plan_barriers`) on `list`, through each twin's buffer: into the twins
+/// (`to_twin`) or into the planes. The depth buffer rests in `depth_uav::PARK` (COPY_SOURCE)
+/// before and after, the twin in UNORDERED_ACCESS, the buffer in COPY_DEST. Whole subresources
+/// (a D3D12 copy of a stencil plane takes the whole of it).
+unsafe fn stencil_copies_on(list: *mut c_void, copies: &[super::depth_uav::StencilCopy], to_twin: bool) {
+    let barriers = |b: &[[u32; 8]]| pc::<unsafe extern "system" fn(*mut c_void, u32, *const [u32; 8])>(list, PC_RESOURCE_BARRIER)(list, b.len() as u32, b.as_ptr());
+    let tr = |res: usize, sub: u32, before: u32, after: u32| [0, 0, res as u32, (res as u64 >> 32) as u32, sub, before, after, 0];
+    let all = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    let at = |res: usize, k: u32| D3D12_TEXTURE_COPY_LOCATION { pResource: transmute_copy(&res), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: k } };
+    let copy = pc::<unsafe extern "system" fn(*mut c_void, *const D3D12_TEXTURE_COPY_LOCATION, u32, u32, u32, *const D3D12_TEXTURE_COPY_LOCATION, *const D3D12_BOX)>(list, PC_COPY_TEXTURE_REGION);
+    let (copy_src, copy_dst) = (D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
+    for c in copies {
+        let (twin, through) = (c.twin.as_raw() as usize, c.through.as_raw() as usize);
+        let mips = c.mips.max(1) as u32;
+        for &k in &c.subs {
+            let m = k % mips;
+            let (w, h) = ((c.width >> m).max(1), (c.height >> m).max(1));
+            let placed = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: transmute_copy(&through),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8_TYPELESS, Width: w, Height: h, Depth: 1, RowPitch: super::depth_uav::stencil_pitch(w) },
+                    },
+                },
+            };
+            let plane = c.first + k;
+            if to_twin {
+                // plane → buffer → twin
+                copy(list, &placed, 0, 0, 0, &at(c.depth, plane), std::ptr::null());
+                barriers(&[tr(through, all, copy_dst, copy_src), tr(twin, k, UNORDERED_ACCESS, copy_dst)]);
+                copy(list, &at(twin, k), 0, 0, 0, &placed, std::ptr::null());
+                barriers(&[tr(twin, k, copy_dst, UNORDERED_ACCESS), tr(through, all, copy_src, copy_dst)]);
+            } else {
+                // twin → buffer → plane
+                barriers(&[tr(twin, k, UNORDERED_ACCESS, copy_src)]);
+                copy(list, &placed, 0, 0, 0, &at(twin, k), std::ptr::null());
+                barriers(&[tr(twin, k, copy_src, UNORDERED_ACCESS), tr(through, all, copy_dst, copy_src), tr(c.depth, plane, super::depth_uav::PARK, copy_dst)]);
+                copy(list, &at(c.depth, plane), 0, 0, 0, &placed, std::ptr::null());
+                barriers(&[tr(c.depth, plane, copy_dst, super::depth_uav::PARK), tr(through, all, copy_src, copy_dst)]);
+            }
+        }
     }
 }
 
