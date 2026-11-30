@@ -217,6 +217,10 @@ impl Lw {
         if let Some(&v) = self.exec_cache.get(&key) {
             return v;
         }
+        if let Some(v) = self.own_bit(lo, hi, 4) {
+            self.exec_cache.insert(key, v);
+            return v;
+        }
         let w = if self.wave64 {
             let u = self.upper;
             self.sel(u, hi, lo)
@@ -237,6 +241,67 @@ impl Lw {
         let v = self.nz(b);
         self.exec_cache.insert(key, v);
         v
+    }
+
+    /// Records that this lane's bit of the mask (lo, hi) is the predicate `p` (defined before
+    /// the mask): masks made by a ballot of `p`.
+    pub(super) fn note_own_bit(&mut self, lo: Value, hi: Value, p: Value) {
+        let hi = if self.wave64 { hi } else { self.c(0) };
+        self.own_bits.entry((lo, hi)).or_insert(p);
+    }
+
+    /// This lane's bit of (lo, hi) from what made the mask, when that is known without its
+    /// word: a ballot ([`Lw::own_bits`]), a constant, or an `and` / `or` / `xor` / `select` of
+    /// masks word by word (in wave64 the same in both words) whose bits are all known that way.
+    /// A lane's bit of such a mask is the same operation on its bits of the operands.
+    fn own_bit(&mut self, lo: Value, hi: Value, depth: u32) -> Option<Value> {
+        let z = self.c(0);
+        let hi = if self.wave64 { hi } else { z };
+        if let Some(&v) = self.own_bits.get(&(lo, hi)) {
+            return Some(v);
+        }
+        if self.live_exec == Some((lo, hi)) {
+            return Some(self.b(true));
+        }
+        if let Some(&v) = self.exec_cache.get(&(self.cur(), lo, hi)) {
+            return Some(v);
+        }
+        let (kl, kh) = (self.s.m.const_u64(lo), if self.wave64 { self.s.m.const_u64(hi) } else { None });
+        match (kl, kh, self.wave64) {
+            (Some(0xFFFF_FFFF), _, false) | (Some(0xFFFF_FFFF), Some(0xFFFF_FFFF), true) => return Some(self.b(true)),
+            (Some(0), _, false) | (Some(0), Some(0), true) => return Some(self.b(false)),
+            _ => {}
+        }
+        if depth == 0 {
+            return None;
+        }
+        if let Some((op, a, b)) = self.s.m.bin_of(lo).filter(|e| matches!(e.0, BinOp::And | BinOp::Or | BinOp::Xor)) {
+            let (ah, bh) = if self.wave64 {
+                match self.s.m.bin_of(hi) {
+                    Some((o, ah, bh)) if o == op => (ah, bh),
+                    _ => return None,
+                }
+            } else {
+                (z, z)
+            };
+            let x = self.own_bit(a, ah, depth - 1)?;
+            let y = self.own_bit(b, bh, depth - 1)?;
+            return Some(self.bin(op, x, y));
+        }
+        if let Some((c, t, f)) = self.s.m.select_of(lo) {
+            let (th, fh) = if self.wave64 {
+                match self.s.m.select_of(hi) {
+                    Some((c2, th, fh)) if c2 == c => (th, fh),
+                    _ => return None,
+                }
+            } else {
+                (z, z)
+            };
+            let x = self.own_bit(t, th, depth - 1)?;
+            let y = self.own_bit(f, fh, depth - 1)?;
+            return Some(self.sel(c, x, y));
+        }
+        None
     }
 
     /// The bit of lane `l` (uniform or per-lane i32) of the mask (lo, hi).
@@ -739,12 +804,12 @@ impl Lw {
         if !self.wave64 {
             let z = self.c(0);
             // a wave32 program in 64-lane hardware: each half is its own wave
-            if let Some(h) = self.gfx_half {
-                return (self.sel(h, w[1], w[0]), z);
-            }
-            return (w[0], z);
+            let lo = if let Some(h) = self.gfx_half { self.sel(h, w[1], w[0]) } else { w[0] };
+            self.note_own_bit(lo, z, cond);
+            return (lo, z);
         }
         if !self.split {
+            self.note_own_bit(w[0], w[1], cond);
             return (w[0], w[1]);
         }
         let m = w[0];
@@ -1088,6 +1153,29 @@ mod ps_ballot_tests {
         validate::validate(&k.dxil).expect("validate carry PS");
         let dis = validate::disassemble(&k.dxil).expect("disassemble carry PS");
         assert!(dis.contains("dx.op.quadOp.i32"), "non-VOPC PS carry ballot must preserve helper lanes via quadOp:\n{dis}");
+    }
+
+    /// This lane's bit of a mask made from its own predicate is that predicate (`Lw::own_bits`),
+    /// also through `s_and_saveexec` (an `and` of such masks): the masked `v_mov` tests no mask
+    /// word, so no shift of one by the lane index is left in the DXIL.
+    #[test]
+    fn direct_lane_bits_of_own_masks_skip_the_mask_word() {
+        let psi = ps_interface();
+        for wave64 in [false, true] {
+            let (saveexec, or) = if wave64 { ("S_AND_SAVEEXEC_B64", "S_OR_B64") } else { ("S_AND_SAVEEXEC_B32", "S_OR_B32") };
+            let mut code = Vec::new();
+            code.extend(encode("V_CMP_LT_F32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 2)], None).unwrap());
+            code.extend(encode(saveexec, "ENC_SOP1", &[("SDST", 0), ("SSRC0", 106)], None).unwrap());
+            code.extend(encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 242)], None).unwrap());
+            code.extend(encode(or, "ENC_SOP2", &[("SDST", 126), ("SSRC0", 126), ("SSRC1", 0)], None).unwrap());
+            code.extend(encode("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 3), ("VSRC2", 2), ("VSRC3", 3), ("DONE", 1), ("VM", 1)], None).unwrap());
+            code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+            let k = kernel::translate_pixel(&code, KernelOptions { wave64, split: false, mem_windows: 1, sampler_base: 0 }, &psi).expect("translate own-mask PS");
+            validate::validate(&k.dxil).expect("validate own-mask PS");
+            let dis = validate::disassemble(&k.dxil).expect("disassemble own-mask PS");
+            assert!(dis.contains("select i1"), "wave64 {wave64}: the masked v_mov keeps its lane guard:\n{dis}");
+            assert!(!dis.contains("lshr"), "wave64 {wave64}: lane bits of own-predicate masks must not test the mask word:\n{dis}");
+        }
     }
 
     #[test]

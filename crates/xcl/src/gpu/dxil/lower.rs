@@ -292,6 +292,9 @@ pub struct Lw {
     pub static_used: Vec<([u32; 4], bool, super::ops::Sampler)>,
     pub sampler_base: u32,
     pub exec_cache: HashMap<(Block, Value, Value), Value>,
+    /// masks (lo, hi; wave32: lo, lo) made from a lane predicate, with this lane's bit of
+    /// each: that predicate, defined before the mask ([`Lw::lanebit`] need not read the word)
+    pub own_bits: HashMap<(Value, Value), Value>,
     /// dynamic block-start PC `(blk_pc_val, rep_blk_pc)` when lowering compact `S_GETPC_B64` blocks
     pub compact_blk_pc: Option<(Value, u64)>,
     /// dynamic 32-bit literal value when lowering a single-literal parameterized compact block

@@ -129,6 +129,7 @@ impl Lw {
         self.partner = Partner::Missing;
         self.xn = self.c(0);
         self.exec_cache.clear();
+        self.own_bits.clear();
         for &v in vars {
             let x = {
                 let Lw { s, init, .. } = self;
