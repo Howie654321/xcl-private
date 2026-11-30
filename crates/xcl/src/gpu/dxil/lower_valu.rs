@@ -1342,6 +1342,10 @@ impl Lw {
                 q = self.or(q, sh);
             }
             let (lo, hi) = self.ballot_ps_quad(q);
+            let own_cond = self.vopc_cond(d, opn, ty, ua, ub, m)?;
+            let own_active = self.act();
+            let own_bit = self.land(own_active, own_cond);
+            self.note_own_bit(lo, hi, own_bit);
             if self.wave64 {
                 self.write64(&dst, lo, hi);
             } else {

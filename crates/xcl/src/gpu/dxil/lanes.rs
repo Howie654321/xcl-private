@@ -862,7 +862,9 @@ impl Lw {
         let q0 = self.or(own, qx);
         let q1 = self.or(qy, qd);
         let q = self.or(q0, q1);
-        self.ballot_ps_quad(q)
+        let (lo, hi) = self.ballot_ps_quad(q);
+        self.note_own_bit(lo, hi, cond);
+        (lo, hi)
     }
 
     /// The hardware lane of console lane `l` (`l + 32 · xcl_half` for a wave32 program in
@@ -1173,8 +1175,15 @@ mod ps_ballot_tests {
             let k = kernel::translate_pixel(&code, KernelOptions { wave64, split: false, mem_windows: 1, sampler_base: 0 }, &psi).expect("translate own-mask PS");
             validate::validate(&k.dxil).expect("validate own-mask PS");
             let dis = validate::disassemble(&k.dxil).expect("disassemble own-mask PS");
-            assert!(dis.contains("select i1"), "wave64 {wave64}: the masked v_mov keeps its lane guard:\n{dis}");
-            assert!(!dis.contains("lshr"), "wave64 {wave64}: lane bits of own-predicate masks must not test the mask word:\n{dis}");
+            let sel = dis.lines()
+                .find(|l| l.contains("select i1 ") && l.contains("1065353216"))
+                .unwrap_or_else(|| panic!("wave64 {wave64}: the masked v_mov keeps its lane guard:\n{dis}"));
+            let cond = sel.split("select i1 ").nth(1).unwrap().split(',').next().unwrap().trim();
+            let def = dis.lines().find(|l| l.trim_start().starts_with(&format!("{cond} ="))).unwrap_or("");
+            assert!(
+                !def.contains("icmp ne"),
+                "wave64 {wave64}: lane bits of own-predicate masks must not test the mask word (select cond {def}):\n{dis}"
+            );
         }
     }
 
