@@ -428,6 +428,9 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   `XCL_DUMP_TARGETS=<draws>[,<frames>]` logs, for the first frames with that many draws and dispatches,
   each render target and the depth buffer drawn into (draws ran / stand-in / PC / skipped) and dumps
   the eight drawn into most (`target<k>_<n>.bmp`); `XCL_DUMP_AFTER_S=<s>` waits `s` seconds first.
+  `XCL_DUMP_ON=<file>` waits for `file` instead: each time it appears (looked for every 15th present
+  and removed), the next frames are dumped, so `touch /tmp/dump` at a scene dumps that scene (under
+  Wine the path is the title's, `XCL_DUMP_ON=Z:\tmp\dump`).
   `XCL_CAPTURE_FRAME=<draws>[,<s>]` writes the command stream of the first frame with that many draws
   and dispatches (`s` seconds after the first present at the earliest) to `capture_<frame>/` next to
   the log: `frame.jsonl` (every submit, barrier, copy, clear, draw and dispatch in the order the GPU got
