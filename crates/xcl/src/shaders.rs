@@ -3996,6 +3996,43 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                     record_done();
                     continue;
                 }
+                // A console mesh shader's compute producer pass (`console_mesh_cs_in`) is independent
+                // of the linked PS and fixed-function state: translate it directly into `translated/v2`
+                // and (with `--pipelines`) precompile its driver compute PSO offline so `finish_two_pass`
+                // hits the cache at runtime.
+                if sh.fssm.iter().any(|f| {
+                    f.stages.first().is_some_and(|s| s.hw == 7)
+                        && matches!(recomp::interface(&blob, &sh, f), Some(recomp::Mode::Mesh(_)))
+                }) {
+                    match recomp::pso::console_mesh_cs_in(&blob, split, windows) {
+                        Ok(c) => {
+                            if let Some(p) = pipelines {
+                                if mandatory {
+                                    if let Err(e) = p.prepare_compiled_compute(&c, false) {
+                                        failed.fetch_add(1, Ordering::Relaxed);
+                                        let mut logs = errors.lock().unwrap();
+                                        if logs.len() < 10 { logs.push(format!("{name}: {e}")); }
+                                        record_done();
+                                        continue;
+                                    }
+                                } else {
+                                    let used = used_earlier.contains(&pipeline_key(&blob));
+                                    pipeline_jobs.lock().unwrap().push(PipelineJob { used, prewarm_indirect: false, compiled: c });
+                                }
+                            }
+                            compiled.fetch_add(1, Ordering::Relaxed)
+                        }
+                        Err(e) => {
+                            let mut g = errors.lock().unwrap();
+                            if g.len() < 10 {
+                                g.push(format!("{name}: {}", e.lines().find(|l| l.contains("error")).unwrap_or(e.lines().next().unwrap_or(""))));
+                            }
+                            failed.fetch_add(1, Ordering::Relaxed)
+                        }
+                    };
+                    record_done();
+                    continue;
+                }
                 for (stage, sampler_base, split, windows) in standalone_graphics_variants(&blob, &sh, graphics_split, windows) {
                     match recomp::pso::console_to_dxil_in(&blob, stage, sampler_base, split, windows) {
                         Ok(_) => compiled.fetch_add(1, Ordering::Relaxed),

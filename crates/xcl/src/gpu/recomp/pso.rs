@@ -1480,15 +1480,14 @@ fn compile_console_mesh(
     Ok(Compiled { dispatch_chain: None, dxil, samplers: t.static_samplers, dispatch_remap: None })
 }
 
-fn console_mesh_with(
+fn console_mesh_cs_with(
     blob: &[u8],
-    ps: Option<&[u8]>,
     split_wave64: bool,
     windows: u32,
     cache_dir: &std::path::Path,
     cache: &Mutex<ShaderCache>,
     compile: impl FnOnce(&[u8], Vec<(u32, Vec<u32>)>, &super::MsInterface, bool) -> Result<Compiled, String>,
-) -> Result<TwoPass, String> {
+) -> Result<(Compiled, super::MsInterface), String> {
     let sh = xbox::parse(blob).ok_or("not a console shader container")?;
     let f = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 7)).ok_or("no NGG hardware variant")?;
     let mode = interface(blob, &sh, f).ok_or("unknown MS interface (e.g. lines / points)")?;
@@ -1516,7 +1515,31 @@ fn console_mesh_with(
     } else {
         compile_one()?
     };
+    Ok((cs, record))
+}
+
+fn console_mesh_with(
+    blob: &[u8],
+    ps: Option<&[u8]>,
+    split_wave64: bool,
+    windows: u32,
+    cache_dir: &std::path::Path,
+    cache: &Mutex<ShaderCache>,
+    compile: impl FnOnce(&[u8], Vec<(u32, Vec<u32>)>, &super::MsInterface, bool) -> Result<Compiled, String>,
+) -> Result<TwoPass, String> {
+    let (cs, record) = console_mesh_cs_with(blob, split_wave64, windows, cache_dir, cache, compile)?;
     finish_two_pass_compiled(cs, record, ps)
+}
+
+/// The compute producer pass of a console MS container (independent of linked PS and fixed state),
+/// translated and cached under the exact same key `console_mesh` uses at runtime.
+pub fn console_mesh_cs_in(blob: &[u8], split_wave64: bool, windows: u32) -> Result<Compiled, String> {
+    let windows = windows_for_stage(windows, Stage::Mesh);
+    let dir = dxc::cache_dir();
+    console_mesh_cs_with(blob, split_wave64, windows, &dir, shader_cache(), |code, rodata, ms, wave64| {
+        compile_console_mesh(blob, code, rodata, ms, wave64, windows, split_wave64)
+    })
+    .map(|(cs, _)| cs)
 }
 
 /// The mesh-shader (NGG) program of a console MS container; the pass-through carries what
