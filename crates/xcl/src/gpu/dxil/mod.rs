@@ -37,6 +37,7 @@ pub mod reload;
 pub mod shader;
 pub mod ssa;
 pub mod validate;
+mod waterfall;
 
 #[cfg(test)]
 mod compact_tests;

@@ -35,6 +35,16 @@ impl Lw {
         self.land(ok, ok_idx)
     }
 
+    /// Sampler descriptor word 3 for `d.pc`: per-lane VGPR when a sampler waterfall loop was
+    /// collapsed, otherwise the wave-uniform SGPR `ssamp + 3`.
+    fn mimg_s3(&mut self, pc: u64, ssamp: u64) -> Value {
+        if let Some(&v) = self.waterfall_ssamp.get(&pc) {
+            self.vreg(v)
+        } else {
+            self.sreg(ssamp + 3)
+        }
+    }
+
     /// The sampler of the MIMG at `pc`: a static sampler (bound at `s<i>, space1` in order of
     /// first use) when the console bound one there, else the heap sampler the S# indexes.
     fn mimg_sampler(&mut self, pc: u64, has_c: bool, s3: Value) -> Sampler {
@@ -503,7 +513,7 @@ impl Lw {
         let s0 = self.sreg(ssamp);
         let s1 = self.sreg(ssamp + 1);
         let s2 = self.sreg(ssamp + 2);
-        let s3 = self.sreg(ssamp + 3);
+        let s3 = self.mimg_s3(d.pc, ssamp);
 
         let tmps = [self.tmp_var(), self.tmp_var(), self.tmp_var(), self.tmp_var()];
         let z = self.c(0);
@@ -698,7 +708,7 @@ impl Lw {
         run: Value,
     ) -> LResult<()> {
         let ps = self.gfx.as_ref().is_some_and(|g| g.ps.is_some());
-        let s3 = self.sreg(ssamp + 3);
+        let s3 = self.mimg_s3(d.pc, ssamp);
         let implicit_lod = ps && !gather && !has_lz && grads.is_none() && lod.is_none();
         let unorm_body = |lw: &mut Lw, idx: Value| -> LResult<[Value; 4]> {
             let mut coords = coords.clone();
@@ -1248,7 +1258,7 @@ impl Lw {
             let coords: Vec<Value> = (0..body as usize).map(|k| compf(self, i_body + k)).collect();
             let lod = i_extra.map(|i| compf(self, i));
             let cl = i_clamp.map(|i| compf(self, i));
-            let s3 = self.sreg(ssamp + 3);
+            let s3 = self.mimg_s3(d.pc, ssamp);
             let gather = base.starts_with("gather4");
             let ovgpr = if has_o {
                 if dim == 3 {
@@ -1433,7 +1443,7 @@ impl Lw {
                 3 => self.cube_dir(coords[0], coords[1], coords[2]).to_vec(),
                 _ => coords[..kind.grads().min(coords.len())].to_vec(),
             };
-            let s3 = self.sreg(ssamp + 3);
+            let s3 = self.mimg_s3(d.pc, ssamp);
             let tex = self.s.heap_texture(safe_tw0, kind, false, CompType::F32, 4, true);
             let smp = self.mimg_sampler(d.pc, false, s3);
             let a = self.s.calculate_lod(tex, smp, &spatial, true);

@@ -326,6 +326,7 @@ fn translate_on_this_thread(
     if gfx && !crate::gpu::recomp::graphics_reductions(&cfg.insts, &leaders, o.wave64).reads.is_empty() {
         return Err("graphics whole-wave reduction needs the HLSL path".into());
     }
+    let waterfall_ssamp = super::waterfall::collapse(&mut cfg);
     // With LDS, a removed rendezvous can also order guest memory and larger slots
     // would cut into the guest LDS. Keep its existing exchange schedule.
     let masks = if (compute || matches!(entry, Entry::Mesh(_))) && split && std::env::var_os("XCL_X64_ALL_MASKS").is_none()
@@ -335,6 +336,7 @@ fn translate_on_this_thread(
     let mut lw = Lw::new_with_slot(&cfg.insts, &leaders, o, &entry, masks.words);
     lw.whole_live.extend(masks.demand);
     lw.mask_batch_end = masks.batch_end;
+    lw.waterfall_ssamp = waterfall_ssamp;
     // In non-kernel entries, constant data after the program is only reachable via `s_getpc_b64`
     // (which supplies `CODE_ADDRESS_HI`). Without `s_getpc_b64`, probing every loaded dword against
     // `xcl_rodata` is dead code (~15% IR bloat on large wave32 compute shaders).
@@ -752,6 +754,7 @@ impl Lw {
             whole_live: Default::default(),
             ps_masks: Default::default(),
             mask_batch_end: Default::default(),
+            waterfall_ssamp: Default::default(),
             pending_masks: Vec::new(),
             guard_override: None,
             mask_override: None,
