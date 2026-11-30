@@ -3996,6 +3996,10 @@ pub fn ranked_preload_stats() -> RankedPreloadStats {
     }
 }
 
+/// The stack of the threads that build pipelines: translation recurses deeply on big programs,
+/// and the driver compiles on the calling thread (`xcl shaders` builds on the same)
+pub const WORKER_STACK: usize = 64 << 20;
+
 fn start_normal_workers() -> bool {
     static STARTED: OnceLock<bool> = OnceLock::new();
     *STARTED.get_or_init(|| {
@@ -4005,7 +4009,7 @@ fn start_normal_workers() -> bool {
         let mut started = 0;
         for k in 0..n {
             let worker = q.worker_between(Priority::BoundSoon, Priority::Foreground);
-            if std::thread::Builder::new().name(format!("xcl-pso-{k}")).stack_size(64 << 20).spawn(move || {
+            if std::thread::Builder::new().name(format!("xcl-pso-{k}")).stack_size(WORKER_STACK).spawn(move || {
                 NORMAL_WORKER.set(true);
                 worker.run();
             }).is_ok() {
@@ -4059,7 +4063,7 @@ fn spawn_normal_helper(k: usize) {
     if n.is_power_of_two() {
         crate::xlog_info!("D3D12.X: a pipeline worker waits for a huge compile slot – a helper serves its queue meanwhile ({n} helpers so far)");
     }
-    let spawned = std::thread::Builder::new().name(format!("xcl-pso-h{k}")).stack_size(64 << 20).spawn(move || {
+    let spawned = std::thread::Builder::new().name(format!("xcl-pso-h{k}")).stack_size(WORKER_STACK).spawn(move || {
         NORMAL_WORKER.set(true);
         let mut retired = false;
         worker.run_while(|| {
@@ -4095,7 +4099,7 @@ fn start_preload_workers() -> bool {
         let mut started = 0;
         for k in 0..n {
             let worker = q.worker_between(Priority::Speculative, Priority::Preload);
-            if std::thread::Builder::new().name(format!("xcl-pso-pre-{k}")).stack_size(64 << 20).spawn(move || {
+            if std::thread::Builder::new().name(format!("xcl-pso-pre-{k}")).stack_size(WORKER_STACK).spawn(move || {
                 unsafe {
                     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
                     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
@@ -4986,7 +4990,7 @@ fn preload_backlog() -> Option<&'static Preload> {
 fn spawn_backlog_worker(q: &'static Preload) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let k = NEXT.fetch_add(1, Ordering::Relaxed);
-    let _ = std::thread::Builder::new().name(format!("xcl-pso-ahead-{k}")).stack_size(64 << 20).spawn(move || {
+    let _ = std::thread::Builder::new().name(format!("xcl-pso-ahead-{k}")).stack_size(WORKER_STACK).spawn(move || {
         unsafe {
             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
