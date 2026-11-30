@@ -5279,17 +5279,28 @@ static ABI_RS_SAMPLERS: Mutex<Option<HashMap<(usize, Vec<u32>), usize>>> = Mutex
 
 /// The XCL ABI root signature with a pipeline's static samplers (the plain one without).
 unsafe fn abi_rs_for(this: *mut c_void, samplers: &[crate::gpu::recomp::pso::StaticSampler]) -> Option<*mut c_void> {
+    abi_rs_for_stages(this, samplers, 0)
+}
+
+/// `abi_rs_for` of a VS + PS pipeline: `samplers` are the VS's first `vs`, then the PS's, each
+/// stage's from register 0 (`pso::stage_static_samplers`).
+unsafe fn abi_rs_for_stages(this: *mut c_void, samplers: &[crate::gpu::recomp::pso::StaticSampler], vs: usize) -> Option<*mut c_void> {
     if samplers.is_empty() {
         return abi_rs_raw(this);
     }
-    let key = (this as usize, samplers.iter().flat_map(|(w, c)| w.iter().copied().chain([*c as u32])).collect::<Vec<_>>());
+    let vs = if vs < samplers.len() { vs } else { 0 };
+    // (a split set has one word more than five per sampler: its VS count)
+    let mut key = (this as usize, samplers.iter().flat_map(|(w, c)| w.iter().copied().chain([*c as u32])).collect::<Vec<_>>());
+    if vs > 0 {
+        key.1.push(vs as u32);
+    }
     let mut g = ABI_RS_SAMPLERS.lock().unwrap();
     let map = g.get_or_insert_with(HashMap::new);
     if let Some(&rs) = map.get(&key) {
         return Some(rs as *mut c_void);
     }
     let dev = ID3D12Device::from_raw_borrowed(&this)?;
-    match crate::gpu::recomp::pso::abi_root_signature_with(dev, true, samplers) {
+    match crate::gpu::recomp::pso::abi_graphics_root_signature_with(dev, samplers, vs) {
         Ok(rs) => {
             let raw = rs.into_raw();
             map.insert(key, raw as usize);
@@ -7965,12 +7976,13 @@ unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, desc: *const
         }
     };
     let mut samplers = vs_c.samplers;
+    let vs_samplers = samplers.len();
     let vs_dxil = vs_c.dxil;
     let ps_started = std::time::Instant::now();
     let vs_took = ps_started - vs_started;
     let rt32 = rt32_mask_d3d12(d.NumRenderTargets, &d.RTVFormats);
     let ps_dxil = match shader_bytes(&d.PS) {
-        Some(p) if is_console(p) => match crate::gpu::recomp::pso::console_ps_to_dxil_for(p, samplers.len() as u32, split, rt32) {
+        Some(p) if is_console(p) => match crate::gpu::recomp::pso::console_ps_to_dxil_for(p, 0, split, rt32) {
             Ok(b) => {
                 samplers.extend(b.samplers);
                 Some(b.dxil)
@@ -7984,7 +7996,7 @@ unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, desc: *const
         None => None,
     };
     let ps_took = ps_started.elapsed();
-    let rs = abi_rs_for(this, &samplers)?;
+    let rs = abi_rs_for_stages(this, &samplers, vs_samplers)?;
     let mut copy: D3D12_GRAPHICS_PIPELINE_STATE_DESC = std::ptr::read(d);
     copy.pRootSignature = std::mem::transmute::<*mut c_void, std::mem::ManuallyDrop<Option<ID3D12RootSignature>>>(rs);
     copy.VS = bytecode(&vs_dxil);
@@ -8602,9 +8614,11 @@ unsafe fn warm_graphics(dev: Dev, d: &OwnedDesc) {
         return;
     }
     let split = graphics_wave32(this);
-    let Ok(vs_c) = console_to_dxil_for(vs, Stage::Vertex, 0, split) else { return };
+    if console_to_dxil_for(vs, Stage::Vertex, 0, split).is_err() {
+        return;
+    }
     if let Some(ps) = shader_bytes(&desc.PS).filter(|p| is_console(p)) {
-        let _ = console_to_dxil_for(ps, Stage::Pixel, vs_c.samplers.len() as u32, split);
+        let _ = console_to_dxil_for(ps, Stage::Pixel, 0, split);
     }
 }
 
@@ -10822,11 +10836,12 @@ unsafe fn translated_graphics_stream_once(this: *mut c_void, desc: *const c_void
     let split = graphics_wave32(this);
     let vs_c = match console_to_dxil_for(vs, Stage::Vertex, 0, split) { Ok(b) => b, Err(e) => { note_translation_error(format!("VS: {e}")); return Some(E_INVALIDARG); } };
     let mut samplers = vs_c.samplers;
+    let vs_samplers = samplers.len();
     let console_ps = subs.iter().find(|s| s.0 == 2).and_then(|s| payload_shader(s.1));
     let (rt_count, rt_formats) = stream_rt_formats(&subs);
     let rt32 = rt32_mask_d3d12(rt_count, &rt_formats);
     let ps_dxil = match console_ps {
-        Some(p) if is_console(p) => match crate::gpu::recomp::pso::console_ps_to_dxil_for(p, samplers.len() as u32, split, rt32) {
+        Some(p) if is_console(p) => match crate::gpu::recomp::pso::console_ps_to_dxil_for(p, 0, split, rt32) {
             Ok(b) => { samplers.extend(b.samplers); Some(b.dxil) }
             Err(e) => { note_translation_error(format!("PS: {e}")); return Some(E_INVALIDARG); }
         },
@@ -10835,7 +10850,7 @@ unsafe fn translated_graphics_stream_once(this: *mut c_void, desc: *const c_void
     };
     let is_rect = subs.iter().find(|s| s.0 == 14 && s.1.len() >= 4).is_some_and(|s| i32::from_le_bytes(s.1[0..4].try_into().unwrap()) == RECT_LIST_TYPE);
     let rect_gs = if is_rect && !subs.iter().any(|s| s.0 == 5 && payload_shader(s.1).is_some()) { rect_list_gs(vs, console_ps).map_err(|e| note_translation_error(format!("rect list drawn as triangles: {e}"))).ok() } else { None };
-    let Some(rs) = abi_rs_for(this, &samplers) else { return Some(E_INVALIDARG) };
+    let Some(rs) = abi_rs_for_stages(this, &samplers, vs_samplers) else { return Some(E_INVALIDARG) };
     let ps_hash = console_ps.map_or(0, crate::gpu::shader::fnv64);
     let (no_stencil, no_cull) = (debug_pso_switch("XCL_DEBUG_NO_STENCIL", ps_hash), debug_pso_switch("XCL_DEBUG_NO_CULL", ps_hash));
     let fs: PsoFn = std::mem::transmute(orig_fn(this, slot_of(this, "CreatePipelineState")));

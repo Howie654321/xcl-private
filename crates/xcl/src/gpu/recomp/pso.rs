@@ -1719,7 +1719,30 @@ pub fn static_sampler_desc(k: u32, (w, comparison): &StaticSampler) -> D3D12_STA
 
 /// The ABI root signature with the pipeline's static samplers (registers 0.., space 1).
 pub fn abi_root_signature_with(dev: &ID3D12Device, graphics: bool, samplers: &[StaticSampler]) -> Result<ID3D12RootSignature, String> {
-    abi_signature(dev, graphics, samplers, None)
+    abi_signature(dev, graphics, samplers, 0, None)
+}
+
+/// The ABI root signature of a VS + PS pipeline whose `samplers` are the VS's first `vs` static
+/// samplers, then the PS's (`stage_static_samplers`).
+pub fn abi_graphics_root_signature_with(dev: &ID3D12Device, samplers: &[StaticSampler], vs: usize) -> Result<ID3D12RootSignature, String> {
+    abi_signature(dev, true, samplers, vs, None)
+}
+
+/// The static samplers of a pipeline whose `samplers` are the VS's first `vs`, then the PS's.
+/// Each stage's take registers 0.. (space 1), so a PS is translated with `sampler_base` 0
+/// whatever VS it is linked with; when both stages have some, they share those registers and
+/// each stage sees only its own. With one stage's only (`vs` 0 or all), all stages see them.
+pub fn stage_static_samplers(samplers: &[StaticSampler], vs: usize) -> Vec<D3D12_STATIC_SAMPLER_DESC> {
+    let at = |s: &[StaticSampler], visibility| -> Vec<D3D12_STATIC_SAMPLER_DESC> {
+        s.iter().enumerate().map(|(k, s)| D3D12_STATIC_SAMPLER_DESC { ShaderVisibility: visibility, ..static_sampler_desc(k as u32, s) }).collect()
+    };
+    if vs == 0 || vs >= samplers.len() {
+        return at(samplers, D3D12_SHADER_VISIBILITY_ALL);
+    }
+    let (v, p) = samplers.split_at(vs);
+    let mut out = at(v, D3D12_SHADER_VISIBILITY_VERTEX);
+    out.extend(at(p, D3D12_SHADER_VISIBILITY_PIXEL));
+    out
 }
 
 /// The per-dispatch slab data used by a split compute pipeline. Direct command-list dispatches
@@ -1921,14 +1944,14 @@ pub(crate) unsafe fn record_dispatch_chain_indirect<'a>(
 }
 
 pub(crate) fn dispatch_chain_root_signature(dev: &ID3D12Device, samplers: &[StaticSampler]) -> Result<ID3D12RootSignature, String> {
-    abi_signature(dev, false, samplers, Some(ChainSlabBinding::RootConstants))
+    abi_signature(dev, false, samplers, 0, Some(ChainSlabBinding::RootConstants))
 }
 
 /// A split-pipeline root signature specialized for indirect dispatch. Its pipeline states must
 /// remain separate from those made by `dispatch_chain_root_signature` because their root ABIs differ.
 #[allow(dead_code)]
 pub(crate) fn dispatch_chain_indirect_root_signature(dev: &ID3D12Device, samplers: &[StaticSampler]) -> Result<ID3D12RootSignature, String> {
-    abi_signature(dev, false, samplers, Some(ChainSlabBinding::RootCbv))
+    abi_signature(dev, false, samplers, 0, Some(ChainSlabBinding::RootCbv))
 }
 
 fn chain_slab_parameter(binding: ChainSlabBinding) -> D3D12_ROOT_PARAMETER1 {
@@ -1950,9 +1973,9 @@ fn chain_slab_parameter(binding: ChainSlabBinding) -> D3D12_ROOT_PARAMETER1 {
 }
 
 fn abi_signature(
-    dev: &ID3D12Device, graphics: bool, samplers: &[StaticSampler], split: Option<ChainSlabBinding>,
+    dev: &ID3D12Device, graphics: bool, samplers: &[StaticSampler], vs: usize, split: Option<ChainSlabBinding>,
 ) -> Result<ID3D12RootSignature, String> {
-    let statics: Vec<D3D12_STATIC_SAMPLER_DESC> = samplers.iter().enumerate().map(|(k, s)| static_sampler_desc(k as u32, s)).collect();
+    let statics = stage_static_samplers(samplers, vs);
     unsafe {
         // u0 io, u1 res, u2..u5 the memory windows (`gpu::uma`; unused ones need no binding)
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = (0..6)
@@ -2004,6 +2027,21 @@ mod slab_tests {
         D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
         D3D12_ROOT_PARAMETER_TYPE_CBV,
     };
+
+    #[test]
+    fn each_stage_s_static_samplers_start_at_register_zero() {
+        use super::stage_static_samplers;
+        use windows::Win32::Graphics::Direct3D12::{D3D12_SHADER_VISIBILITY_ALL, D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SHADER_VISIBILITY_VERTEX};
+        let s = |k: u32| ([k, 0, 0, 0], false);
+        let layout = |samplers: &[_], vs| stage_static_samplers(samplers, vs).iter().map(|d| (d.ShaderRegister, d.RegisterSpace, d.ShaderVisibility)).collect::<Vec<_>>();
+        let (all, vertex, pixel) = (D3D12_SHADER_VISIBILITY_ALL, D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_PIXEL);
+        // one stage's only (a compute pipeline, a PS or VS alone): as before, seen by all stages
+        assert_eq!(layout(&[s(1), s(2)], 0), [(0, 1, all), (1, 1, all)]);
+        assert_eq!(layout(&[s(1), s(2)], 2), [(0, 1, all), (1, 1, all)]);
+        // both stages': the PS's at the registers it was translated for with `sampler_base` 0
+        assert_eq!(layout(&[s(1), s(2), s(3)], 2), [(0, 1, vertex), (1, 1, vertex), (0, 1, pixel)]);
+        assert_eq!(layout(&[s(1), s(2), s(3)], 1), [(0, 1, vertex), (0, 1, pixel), (1, 1, pixel)]);
+    }
 
     #[test]
     fn direct_and_indirect_chain_slab_parameters_have_distinct_abis() {
