@@ -436,7 +436,7 @@ fn log_computes(n: u64, f: &Frame) -> Vec<ShaderFile> {
             groups_text(c.largest)
         );
         if let (true, Some((key, _, Some(b), split))) = (k < COMPUTE_FILES_MOST, cs) {
-            files.push((compute_stem(k, key), "cs", b, None, split));
+            files.push((compute_stem(k, key), "cs", b, split));
         }
     }
     if f.computes.len() > COMPUTE_FILES_MOST {
@@ -583,10 +583,9 @@ fn log_pipelines(n: u64, f: &Frame, written: &[(usize, usize)]) -> Vec<ShaderFil
                     i.format
                 );
             }
-            let vs = p.stages.iter().find(|s| s.0 == "vs").and_then(|s| s.3.clone());
             for (s, key, _, blob) in &p.stages {
                 if let Some(b) = blob {
-                    files.push((shader_stem(k, s, *key), s, b.clone(), vs.clone(), p.split));
+                    files.push((shader_stem(k, s, *key), s, b.clone(), p.split));
                 }
             }
         }
@@ -597,23 +596,22 @@ fn log_pipelines(n: u64, f: &Frame, written: &[(usize, usize)]) -> Vec<ShaderFil
     files
 }
 
-/// A shader to write (`write_shaders`): its file stem, stage (`vs`, `ps`, `cs`, …), bytes, the
-/// pipeline's VS (a PS's static samplers come after the VS's) and whether it is translated for
-/// waves of 32.
-pub(super) type ShaderFile = (String, &'static str, Arc<[u8]>, Option<Arc<[u8]>>, bool);
+/// A shader to write (`write_shaders`): its file stem, stage (`vs`, `ps`, `cs`, …), bytes and
+/// whether it is translated for waves of 32.
+pub(super) type ShaderFile = (String, &'static str, Arc<[u8]>, bool);
 
 /// HLSL bytes of one shader a dump writes at most (`XCL_DUMP_TARGETS`, `XCL_CAPTURE_FRAME`; a
 /// retail title's biggest programs are tens of MB of it)
 pub(super) const HLSL_BYTES_MOST: usize = 8 << 20;
 
 /// Writes each console shader's disassembly and its VS / PS / CS translated again, as the pipeline
-/// translates it through HLSL (`pso::console_translation`; the PS's static samplers after the
-/// VS's). HLSL past `hlsl_most` bytes is not written: a note of its size takes its place. A CS's
+/// translates it through HLSL (`pso::console_translation`; each stage's static samplers from
+/// register 0). HLSL past `hlsl_most` bytes is not written: a note of its size takes its place. A CS's
 /// file says which path made the DXIL the pipeline runs (`pso::compute_path`).
 pub(super) fn write_shaders(dir: &std::path::Path, files: Vec<ShaderFile>, hlsl_most: usize) {
     use crate::gpu::recomp::pso::{console_translation, is_console, mem_windows, Stage};
-    let translate = |b: &[u8], stage: Stage, base: u32, split: bool| console_translation(b, stage, base, mem_windows(), split, false).map(|(t, _)| (t.hlsl, t.static_samplers.len() as u32));
-    for (stem, stage, blob, vs, split) in files {
+    let translate = |b: &[u8], stage: Stage, split: bool| console_translation(b, stage, 0, mem_windows(), split, false).map(|(t, _)| t.hlsl);
+    for (stem, stage, blob, split) in files {
         let base = dir.join(&stem);
         if !is_console(&blob) {
             let _ = std::fs::write(base.with_extension("txt"), format!("not a console shader ({} bytes): the PC compiles it as it is\n", blob.len()));
@@ -623,22 +621,19 @@ pub(super) fn write_shaders(dir: &std::path::Path, files: Vec<ShaderFile>, hlsl_
             let _ = std::fs::write(base.with_extension("rdna2.txt"), crate::gpu::xbox::listing(&sh));
         }
         let hlsl = match stage {
-            "vs" => translate(&blob, Stage::Vertex, 0, split),
-            "ps" => {
-                let samplers = vs.as_deref().filter(|v| is_console(v)).and_then(|v| translate(v, Stage::Vertex, 0, split).ok()).map_or(0, |t| t.1);
-                translate(&blob, Stage::Pixel, samplers, split)
-            }
+            "vs" => translate(&blob, Stage::Vertex, split),
+            "ps" => translate(&blob, Stage::Pixel, split),
             // (for the wave size the pipeline was noted with)
-            "cs" => translate(&blob, Stage::Compute, 0, split),
+            "cs" => translate(&blob, Stage::Compute, split),
             _ => Err(format!("a {stage} is not translated here")),
         };
         let text = match hlsl {
-            Ok((h, _)) if h.len() > hlsl_most => format!("// {stem}: translated, {} bytes of HLSL: past {} MiB, not written\n", h.len(), hlsl_most >> 20),
-            Ok((h, _)) if stage == "cs" => format!(
+            Ok(h) if h.len() > hlsl_most => format!("// {stem}: translated, {} bytes of HLSL: past {} MiB, not written\n", h.len(), hlsl_most >> 20),
+            Ok(h) if stage == "cs" => format!(
                 "// {stem}: translated again from the pipeline's console shader through HLSL, for reading (a switch-form retry or a debug switch build another)\n// the running pipeline's DXIL: {}\n{h}",
                 crate::gpu::recomp::pso::compute_path(crate::gpu::shader::fnv64(&blob)).unwrap_or("not known (not translated in this process yet)")
             ),
-            Ok((h, _)) => format!("// {stem}: translated again from the pipeline's console shader (the HLSL path; XCL_DIRECT_DXIL, a switch-form retry or a debug switch build another)\n{h}"),
+            Ok(h) => format!("// {stem}: translated again from the pipeline's console shader (the HLSL path; XCL_DIRECT_DXIL, a switch-form retry or a debug switch build another)\n{h}"),
             Err(e) => format!("// {stem}: not translated: {e}\n"),
         };
         let _ = std::fs::write(base.with_extension("hlsl"), text);

@@ -24,6 +24,9 @@ pub enum Stage {
     Pixel,
     Compute,
     Mesh,
+    /// a legacy GS pipeline's compute pass: the ES variant of its VS + the GS
+    /// (`console_geometry`), cached by both containers (`geometry_key_blob`)
+    Geometry,
 }
 
 /// Output-affecting process policy for a compute shader translation. This is kept semantic:
@@ -1387,6 +1390,7 @@ pub(crate) fn console_translation_with(blob: &[u8], stage: Stage, sampler_base: 
         Stage::Pixel => 5,
         Stage::Compute => 6,
         Stage::Mesh => return Err("mesh shaders go through console_mesh".into()),
+        Stage::Geometry => return Err("geometry shaders go through console_geometry".into()),
     };
     let f = sh
         .fssm
@@ -1433,15 +1437,6 @@ fn finish_two_pass_compiled(cs: Compiled, record: super::MsInterface, ps: Option
     Ok(TwoPass { cs: cs.dxil, ms, record, mesh_groups_per_record, samplers: cs.samplers })
 }
 
-fn finish_two_pass(t: super::Translation, record: super::MsInterface, ps: Option<&[u8]>) -> Result<TwoPass, String> {
-    if !t.complete() {
-        let missing: Vec<&String> = t.unsupported.keys().collect();
-        return Err(format!("incomplete translation, missing: {missing:?}"));
-    }
-    let cs = dxc::compile_cached(&t.hlsl, "main", "cs_6_6")?.0;
-    finish_two_pass_compiled(Compiled { dispatch_chain: None, dxil: cs, samplers: t.static_samplers, dispatch_remap: None }, record, ps)
-}
-
 fn compile_console_mesh(
     blob: &[u8],
     code: &[u8],
@@ -1480,15 +1475,14 @@ fn compile_console_mesh(
     Ok(Compiled { dispatch_chain: None, dxil, samplers: t.static_samplers, dispatch_remap: None })
 }
 
-fn console_mesh_with(
+fn console_mesh_cs_with(
     blob: &[u8],
-    ps: Option<&[u8]>,
     split_wave64: bool,
     windows: u32,
     cache_dir: &std::path::Path,
     cache: &Mutex<ShaderCache>,
     compile: impl FnOnce(&[u8], Vec<(u32, Vec<u32>)>, &super::MsInterface, bool) -> Result<Compiled, String>,
-) -> Result<TwoPass, String> {
+) -> Result<(Compiled, super::MsInterface), String> {
     let sh = xbox::parse(blob).ok_or("not a console shader container")?;
     let f = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 7)).ok_or("no NGG hardware variant")?;
     let mode = interface(blob, &sh, f).ok_or("unknown MS interface (e.g. lines / points)")?;
@@ -1516,7 +1510,31 @@ fn console_mesh_with(
     } else {
         compile_one()?
     };
+    Ok((cs, record))
+}
+
+fn console_mesh_with(
+    blob: &[u8],
+    ps: Option<&[u8]>,
+    split_wave64: bool,
+    windows: u32,
+    cache_dir: &std::path::Path,
+    cache: &Mutex<ShaderCache>,
+    compile: impl FnOnce(&[u8], Vec<(u32, Vec<u32>)>, &super::MsInterface, bool) -> Result<Compiled, String>,
+) -> Result<TwoPass, String> {
+    let (cs, record) = console_mesh_cs_with(blob, split_wave64, windows, cache_dir, cache, compile)?;
     finish_two_pass_compiled(cs, record, ps)
+}
+
+/// The compute producer pass of a console MS container (independent of linked PS and fixed state),
+/// translated and cached under the exact same key `console_mesh` uses at runtime.
+pub fn console_mesh_cs_in(blob: &[u8], split_wave64: bool, windows: u32) -> Result<Compiled, String> {
+    let windows = windows_for_stage(windows, Stage::Mesh);
+    let dir = dxc::cache_dir();
+    console_mesh_cs_with(blob, split_wave64, windows, &dir, shader_cache(), |code, rodata, ms, wave64| {
+        compile_console_mesh(blob, code, rodata, ms, wave64, windows, split_wave64)
+    })
+    .map(|(cs, _)| cs)
 }
 
 /// The mesh-shader (NGG) program of a console MS container; the pass-through carries what
@@ -1573,27 +1591,88 @@ pub fn graphics_wave32_for_device(device: &ID3D12Device) -> bool {
     split_wave64_forced() || wave_range(device).is_none_or(|(min, max)| graphics_wave32(min, max))
 }
 
-/// A legacy GS pipeline: the ES variant of a console VS + the GS as one program.
-pub fn console_geometry(vs: &[u8], gs: &[u8], ps: Option<&[u8]>, split_wave64: bool) -> Result<TwoPass, String> {
-    let (code, g) = super::geometry_program(vs, gs)?;
-    let record = g.record();
+/// The compute pass of a legacy GS pipeline from its program (`geometry_program`).
+fn compile_console_geometry(code: &[u8], g: super::GsInterface, split_wave64: bool, windows: u32) -> Result<Compiled, String> {
     // `XCL_DIRECT_DXIL=1`: the compute pass through the direct DXIL translator (HLSL fallback)
-    let windows = windows_for_stage(mem_windows(), Stage::Mesh);
     if crate::gpu::dxil::kernel::enabled() {
         let o = crate::gpu::dxil::kernel::KernelOptions { wave64: true, split: split_wave64, mem_windows: windows, sampler_base: 0 };
-        match crate::gpu::dxil::kernel::translate_geometry(&code, o, &g) {
+        match crate::gpu::dxil::kernel::translate_geometry(code, o, &g) {
             Ok(k) => {
                 crate::gpu::dxil::coverage::record_translated("GS");
-                let ps_inputs = ps.map(|p| crate::gpu::dxbc::signatures(p).0);
-                let msb = dxc::compile_cached(&super::emit::mesh_passthrough_for(&record, ps_inputs.as_deref()), "main", "ms_6_6")?.0;
-                let mesh_groups_per_record = super::emit::passthrough_split(&record, super::emit::passthrough_elements(&record, ps_inputs.as_deref()));
-                return Ok(TwoPass { cs: k.dxil, ms: msb, record, mesh_groups_per_record, samplers: k.static_samplers });
+                return Ok(Compiled { dispatch_chain: None, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None });
             }
             Err(e) => direct_fallback("GS", &e),
         }
     }
-    let translation = super::translate_geometry(&code, g, split_wave64, windows)?;
-    finish_two_pass(translation, record, ps)
+    let t = super::translate_geometry(code, g, split_wave64, windows)?;
+    if !t.complete() {
+        let missing: Vec<&String> = t.unsupported.keys().collect();
+        return Err(format!("incomplete translation, missing: {missing:?}"));
+    }
+    let dxil = dxc::compile_cached(&t.hlsl, "main", "cs_6_6")?.0;
+    Ok(Compiled { dispatch_chain: None, dxil, samplers: t.static_samplers, dispatch_remap: None })
+}
+
+/// What a GS pipeline's compute pass is cached by: the VS container's length, the VS's bytes,
+/// then the GS's (the pass is made from both, and from nothing else of the pipeline).
+fn geometry_key_blob(vs: &[u8], gs: &[u8]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(8 + vs.len() + gs.len());
+    b.extend_from_slice(&(vs.len() as u64).to_le_bytes());
+    b.extend_from_slice(vs);
+    b.extend_from_slice(gs);
+    b
+}
+
+fn console_geometry_cs_with(
+    vs: &[u8],
+    gs: &[u8],
+    split_wave64: bool,
+    windows: u32,
+    cache_dir: &std::path::Path,
+    cache: &Mutex<ShaderCache>,
+    compile: impl FnOnce(&[u8], super::GsInterface) -> Result<Compiled, String>,
+) -> Result<(Compiled, super::MsInterface), String> {
+    let (code, g) = super::geometry_program(vs, gs)?;
+    let record = g.record();
+    let compile_one = || compile(&code, g);
+    // As `console_mesh_cs_with`: in RAM (`ShaderCache`) and on disk (`translated/v2`) across all
+    // `(VS, GS, PS)` pipelines that share the pass.
+    let cs = if cache_allowed(Stage::Geometry, |name| std::env::var_os(name).is_some()) {
+        let blob = geometry_key_blob(vs, gs);
+        let key = ShaderKey {
+            hash: crate::gpu::shader::fnv64(&blob),
+            stage: Stage::Geometry,
+            sampler_base: 0,
+            windows,
+            split_wave64,
+            rt32_mask: 0,
+            cache_dir: cache_dir.to_path_buf(),
+        };
+        let from_disk = || translated::cached_for(cache_dir, &blob, Stage::Geometry, 0, windows, split_wave64, 0, || compile_one().map(|c| (c, false)));
+        cached_shader(cache, key, &blob, from_disk)?.as_ref().clone()
+    } else {
+        compile_one()?
+    };
+    Ok((cs, record))
+}
+
+/// The compute pass of the GS pipeline of console `vs` + `gs` (independent of its PS and fixed
+/// state), translated and cached under the key `console_geometry` uses at runtime.
+pub fn console_geometry_cs_in(vs: &[u8], gs: &[u8], split_wave64: bool, windows: u32) -> Result<Compiled, String> {
+    let windows = windows_for_stage(windows, Stage::Geometry);
+    console_geometry_cs_with(vs, gs, split_wave64, windows, &dxc::cache_dir(), shader_cache(), |code, g| {
+        compile_console_geometry(code, g, split_wave64, windows)
+    })
+    .map(|(cs, _)| cs)
+}
+
+/// A legacy GS pipeline: the ES variant of a console VS + the GS as one program.
+pub fn console_geometry(vs: &[u8], gs: &[u8], ps: Option<&[u8]>, split_wave64: bool) -> Result<TwoPass, String> {
+    let windows = windows_for_stage(mem_windows(), Stage::Geometry);
+    let (cs, record) = console_geometry_cs_with(vs, gs, split_wave64, windows, &dxc::cache_dir(), shader_cache(), |code, g| {
+        compile_console_geometry(code, g, split_wave64, windows)
+    })?;
+    finish_two_pass_compiled(cs, record, ps)
 }
 
 /// The geometry shader (gs_6_6 DXIL) that draws a console rect list's rectangles behind the
@@ -1640,7 +1719,30 @@ pub fn static_sampler_desc(k: u32, (w, comparison): &StaticSampler) -> D3D12_STA
 
 /// The ABI root signature with the pipeline's static samplers (registers 0.., space 1).
 pub fn abi_root_signature_with(dev: &ID3D12Device, graphics: bool, samplers: &[StaticSampler]) -> Result<ID3D12RootSignature, String> {
-    abi_signature(dev, graphics, samplers, None)
+    abi_signature(dev, graphics, samplers, 0, None)
+}
+
+/// The ABI root signature of a VS + PS pipeline whose `samplers` are the VS's first `vs` static
+/// samplers, then the PS's (`stage_static_samplers`).
+pub fn abi_graphics_root_signature_with(dev: &ID3D12Device, samplers: &[StaticSampler], vs: usize) -> Result<ID3D12RootSignature, String> {
+    abi_signature(dev, true, samplers, vs, None)
+}
+
+/// The static samplers of a pipeline whose `samplers` are the VS's first `vs`, then the PS's.
+/// Each stage's take registers 0.. (space 1), so a PS is translated with `sampler_base` 0
+/// whatever VS it is linked with; when both stages have some, they share those registers and
+/// each stage sees only its own. With one stage's only (`vs` 0 or all), all stages see them.
+pub fn stage_static_samplers(samplers: &[StaticSampler], vs: usize) -> Vec<D3D12_STATIC_SAMPLER_DESC> {
+    let at = |s: &[StaticSampler], visibility| -> Vec<D3D12_STATIC_SAMPLER_DESC> {
+        s.iter().enumerate().map(|(k, s)| D3D12_STATIC_SAMPLER_DESC { ShaderVisibility: visibility, ..static_sampler_desc(k as u32, s) }).collect()
+    };
+    if vs == 0 || vs >= samplers.len() {
+        return at(samplers, D3D12_SHADER_VISIBILITY_ALL);
+    }
+    let (v, p) = samplers.split_at(vs);
+    let mut out = at(v, D3D12_SHADER_VISIBILITY_VERTEX);
+    out.extend(at(p, D3D12_SHADER_VISIBILITY_PIXEL));
+    out
 }
 
 /// The per-dispatch slab data used by a split compute pipeline. Direct command-list dispatches
@@ -1842,14 +1944,14 @@ pub(crate) unsafe fn record_dispatch_chain_indirect<'a>(
 }
 
 pub(crate) fn dispatch_chain_root_signature(dev: &ID3D12Device, samplers: &[StaticSampler]) -> Result<ID3D12RootSignature, String> {
-    abi_signature(dev, false, samplers, Some(ChainSlabBinding::RootConstants))
+    abi_signature(dev, false, samplers, 0, Some(ChainSlabBinding::RootConstants))
 }
 
 /// A split-pipeline root signature specialized for indirect dispatch. Its pipeline states must
 /// remain separate from those made by `dispatch_chain_root_signature` because their root ABIs differ.
 #[allow(dead_code)]
 pub(crate) fn dispatch_chain_indirect_root_signature(dev: &ID3D12Device, samplers: &[StaticSampler]) -> Result<ID3D12RootSignature, String> {
-    abi_signature(dev, false, samplers, Some(ChainSlabBinding::RootCbv))
+    abi_signature(dev, false, samplers, 0, Some(ChainSlabBinding::RootCbv))
 }
 
 fn chain_slab_parameter(binding: ChainSlabBinding) -> D3D12_ROOT_PARAMETER1 {
@@ -1871,9 +1973,9 @@ fn chain_slab_parameter(binding: ChainSlabBinding) -> D3D12_ROOT_PARAMETER1 {
 }
 
 fn abi_signature(
-    dev: &ID3D12Device, graphics: bool, samplers: &[StaticSampler], split: Option<ChainSlabBinding>,
+    dev: &ID3D12Device, graphics: bool, samplers: &[StaticSampler], vs: usize, split: Option<ChainSlabBinding>,
 ) -> Result<ID3D12RootSignature, String> {
-    let statics: Vec<D3D12_STATIC_SAMPLER_DESC> = samplers.iter().enumerate().map(|(k, s)| static_sampler_desc(k as u32, s)).collect();
+    let statics = stage_static_samplers(samplers, vs);
     unsafe {
         // u0 io, u1 res, u2..u5 the memory windows (`gpu::uma`; unused ones need no binding)
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = (0..6)
@@ -1925,6 +2027,21 @@ mod slab_tests {
         D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
         D3D12_ROOT_PARAMETER_TYPE_CBV,
     };
+
+    #[test]
+    fn each_stage_s_static_samplers_start_at_register_zero() {
+        use super::stage_static_samplers;
+        use windows::Win32::Graphics::Direct3D12::{D3D12_SHADER_VISIBILITY_ALL, D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SHADER_VISIBILITY_VERTEX};
+        let s = |k: u32| ([k, 0, 0, 0], false);
+        let layout = |samplers: &[_], vs| stage_static_samplers(samplers, vs).iter().map(|d| (d.ShaderRegister, d.RegisterSpace, d.ShaderVisibility)).collect::<Vec<_>>();
+        let (all, vertex, pixel) = (D3D12_SHADER_VISIBILITY_ALL, D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_PIXEL);
+        // one stage's only (a compute pipeline, a PS or VS alone): as before, seen by all stages
+        assert_eq!(layout(&[s(1), s(2)], 0), [(0, 1, all), (1, 1, all)]);
+        assert_eq!(layout(&[s(1), s(2)], 2), [(0, 1, all), (1, 1, all)]);
+        // both stages': the PS's at the registers it was translated for with `sampler_base` 0
+        assert_eq!(layout(&[s(1), s(2), s(3)], 2), [(0, 1, vertex), (1, 1, vertex), (0, 1, pixel)]);
+        assert_eq!(layout(&[s(1), s(2), s(3)], 1), [(0, 1, vertex), (0, 1, pixel), (1, 1, pixel)]);
+    }
 
     #[test]
     fn direct_and_indirect_chain_slab_parameters_have_distinct_abis() {
@@ -2670,6 +2787,65 @@ mod shader_cache_tests {
         assert_eq!(pub_second.cs, pub_first.cs);
         assert_eq!(pub_second.ms, pub_first.ms);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A VS with its ES variant and a GS (triangles in, a strip of up to 3 vertices out), each
+    /// one trivial program; `hash` fills the GS's HASH part (another GS of the same shape).
+    fn synthetic_geometry_pair(hash: u8) -> (Vec<u8>, Vec<u8>) {
+        use crate::gpu::xbox::tests::{container, dxil_part, fssm, CODE};
+        let mut r = vec![0u8; 48];
+        r[0..4].copy_from_slice(&3u32.to_le_bytes());
+        r[4..8].copy_from_slice(&5u32.to_le_bytes());
+        r[24] = 2; // GS
+        r[26..28].copy_from_slice(&3u16.to_le_bytes());
+        let mut psv0 = 48u32.to_le_bytes().to_vec();
+        psv0.extend_from_slice(&r);
+        psv0.extend_from_slice(&0u32.to_le_bytes());
+        let vs = container(&[(b"SFI0", &[0; 8]), (b"HASH", &[0; 20]), (b"DXIL", &dxil_part(1, &[fssm(&CODE, &[(2, 0)]), fssm(&CODE, &[(4, 0)])]))]);
+        let gs = container(&[(b"SFI0", &[0; 8]), (b"HASH", &[hash; 20]), (b"PSV0", &psv0), (b"DXIL", &dxil_part(2, &[fssm(&CODE, &[(3, 2)])]))]);
+        (vs, gs)
+    }
+
+    #[test]
+    fn console_geometry_caches_its_compute_pass_in_memory_and_on_disk() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (vs, gs) = synthetic_geometry_pair(0);
+        let (_, other_gs) = synthetic_geometry_pair(1);
+        let dir = std::env::temp_dir().join(format!("xcl-geometry-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Mutex::new(ShaderCache::new(64 << 20));
+        let compiles = AtomicUsize::new(0);
+        let run = |c: &Mutex<ShaderCache>, gs: &[u8]| {
+            console_geometry_cs_with(&vs, gs, false, 1, &dir, c, |_, _| {
+                compiles.fetch_add(1, Ordering::SeqCst);
+                Ok(compiled(0x5A))
+            })
+        };
+
+        let (first, record) = run(&cache, &gs).expect("first geometry pass");
+        assert_eq!(compiles.load(Ordering::SeqCst), 1);
+        assert_eq!(record.max_vertices, super::super::GS_PRIMS_PER_GROUP * 3);
+        // the same pair again (another PS or state): from RAM
+        let (second, _) = run(&cache, &gs).expect("in-memory geometry pass");
+        assert_eq!(compiles.load(Ordering::SeqCst), 1);
+        assert_eq!((second.dxil, second.samplers), (first.dxil.clone(), first.samplers.clone()));
+        // a cold RAM cache (the next run, or the run after a precompile): from translated/v2
+        if std::env::var("XCL_TRANSLATED_CACHE").ok().as_deref() != Some("0") {
+            let cold = Mutex::new(ShaderCache::new(64 << 20));
+            let (third, _) = run(&cold, &gs).expect("disk cached geometry pass");
+            assert_eq!(compiles.load(Ordering::SeqCst), 1);
+            assert_eq!(third.dxil, first.dxil);
+            let names: Vec<String> = std::fs::read_dir(dir.join("translated").join("v2")).unwrap().flatten()
+                .flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten().map(|f| f.file_name().to_string_lossy().into_owned()))
+                .collect();
+            assert!(names.iter().any(|n| n.ends_with("_Geometry_0_1_0.bin")), "{names:?}");
+        }
+        // another GS with the same VS: its own pass
+        run(&cache, &other_gs).expect("other GS");
+        assert_eq!(compiles.load(Ordering::SeqCst), 2);
+        // (the VS's length keeps the boundary between the two containers in the key)
+        assert_ne!(geometry_key_blob(b"ab", b"c"), geometry_key_blob(b"a", b"bc"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

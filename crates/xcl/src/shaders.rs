@@ -3759,6 +3759,24 @@ impl GraphicsHistoryRecord {
     }
 }
 
+/// The distinct (VS, GS) shader keys (`real::shader_key`) of the GS pipelines among graphics
+/// history `payloads` (`gfx_records`); with `selected`, of the pipelines whose key it holds only.
+fn recorded_geometry_pairs(payloads: &[Vec<u8>], selected: Option<&HashSet<u64>>) -> Vec<(u64, u64)> {
+    let mut seen = HashSet::new();
+    payloads
+        .iter()
+        .filter_map(|p| match gfx_records::decode(p)? {
+            gfx_records::Entry::Pipeline(r) => Some(r),
+            _ => None,
+        })
+        // (VS, PS, DS, HS, GS; with HS / DS the runtime makes no GS pipeline)
+        .filter(|r| r.shaders[0] != 0 && r.shaders[4] != 0 && r.shaders[2] == 0 && r.shaders[3] == 0)
+        .filter(|r| selected.is_none_or(|s| s.contains(&r.key)))
+        .map(|r| (r.shaders[0], r.shaders[4]))
+        .filter(|pair| seen.insert(*pair))
+        .collect()
+}
+
 /// The records (by their index) whose shaders are all in `shaders` and make their set's key, and
 /// how many are not.
 fn buildable<'a>(records: impl Iterator<Item = &'a GraphicsHistoryRecord>, shaders: &HashMap<u64, Vec<u8>>) -> (Vec<usize>, usize) {
@@ -3985,6 +4003,17 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
     } else {
         Default::default()
     };
+    // The (VS, GS) pairs of the GS pipelines earlier runs used, when the DXIL cache has their
+    // records (`gfx_records`): their compute pass after the records, with the shaders found among
+    // them. Not in a title's preparation, which builds those pipelines whole
+    // (`graphics_in_workers`), nor in a slice or a stage filter.
+    let geometry_pairs = if !mandatory && slice.is_none() && only.is_none() {
+        recorded_geometry_pairs(&gfx_records::read(&gfx_records::path()), selected)
+    } else {
+        Vec::new()
+    };
+    let geometry_keys: HashSet<u64> = geometry_pairs.iter().flat_map(|&(vs, gs)| [vs, gs]).collect();
+    let geometry_blobs: Mutex<HashMap<u64, Vec<u8>>> = Mutex::default();
     if let Some(selected) = selected {
         println!("selection: {} record hashes or pipeline keys requested", selected.len());
     }
@@ -4049,6 +4078,10 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                     record_done();
                     continue;
                 };
+                if !geometry_keys.is_empty() {
+                    let key = crate::hle::d3d12x::real::shader_key(&blob);
+                    if geometry_keys.contains(&key) { geometry_blobs.lock().unwrap().insert(key, blob.clone()); }
+                }
                 if let Some(selected) = selected {
                     let keys = selected_keys(&blob, selected);
                     if keys.is_empty() {
@@ -4103,6 +4136,43 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                                 } else {
                                     let used = used_earlier.contains(&pipeline_key(&blob));
                                     pipeline_jobs.lock().unwrap().push(PipelineJob { used, prewarm_indirect, compiled: c });
+                                }
+                            }
+                            compiled.fetch_add(1, Ordering::Relaxed)
+                        }
+                        Err(e) => {
+                            let mut g = errors.lock().unwrap();
+                            if g.len() < 10 {
+                                g.push(format!("{name}: {}", e.lines().find(|l| l.contains("error")).unwrap_or(e.lines().next().unwrap_or(""))));
+                            }
+                            failed.fetch_add(1, Ordering::Relaxed)
+                        }
+                    };
+                    record_done();
+                    continue;
+                }
+                // A console mesh shader's compute producer pass (`console_mesh_cs_in`) is independent
+                // of the linked PS and fixed-function state: translate it directly into `translated/v2`
+                // and (with `--pipelines`) precompile its driver compute PSO offline so `finish_two_pass`
+                // hits the cache at runtime.
+                if sh.fssm.iter().any(|f| {
+                    f.stages.first().is_some_and(|s| s.hw == 7)
+                        && matches!(recomp::interface(&blob, &sh, f), Some(recomp::Mode::Mesh(_)))
+                }) {
+                    match recomp::pso::console_mesh_cs_in(&blob, split, windows) {
+                        Ok(c) => {
+                            if let Some(p) = pipelines {
+                                if mandatory {
+                                    if let Err(e) = p.prepare_compiled_compute(&c, false) {
+                                        failed.fetch_add(1, Ordering::Relaxed);
+                                        let mut logs = errors.lock().unwrap();
+                                        if logs.len() < 10 { logs.push(format!("{name}: {e}")); }
+                                        record_done();
+                                        continue;
+                                    }
+                                } else {
+                                    let used = used_earlier.contains(&pipeline_key(&blob));
+                                    pipeline_jobs.lock().unwrap().push(PipelineJob { used, prewarm_indirect: false, compiled: c });
                                 }
                             }
                             compiled.fetch_add(1, Ordering::Relaxed)
@@ -4188,6 +4258,29 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
             });
         }
     });
+    if !geometry_pairs.is_empty() {
+        let blobs = geometry_blobs.into_inner().unwrap();
+        let (mut made, mut absent) = (0, 0);
+        for (vs, gs) in &geometry_pairs {
+            let (Some(vs), Some(gs)) = (blobs.get(vs), blobs.get(gs)) else { absent += 1; continue };
+            // as `real::translated_gs_pso` makes it: the compute split form (`wave32_only`)
+            match recomp::pso::console_geometry_cs_in(vs, gs, split, windows) {
+                Ok(c) => {
+                    made += 1;
+                    compiled.fetch_add(1, Ordering::Relaxed);
+                    if pipelines.is_some() {
+                        pipeline_jobs.lock().unwrap().push(PipelineJob { used: true, prewarm_indirect: false, compiled: c });
+                    }
+                }
+                Err(e) => {
+                    failed.fetch_add(1, Ordering::Relaxed);
+                    let mut g = errors.lock().unwrap();
+                    if g.len() < 10 { g.push(format!("GS pipeline {:016x} + {:016x}: {}", crate::hle::d3d12x::real::shader_key(vs), crate::hle::d3d12x::real::shader_key(gs), e.lines().next().unwrap_or(""))); }
+                }
+            }
+        }
+        println!("GS pipelines of earlier runs: {} (VS, GS) pairs, {made} compute passes translated, {absent} without their shaders here", geometry_pairs.len());
+    }
     if let Some(selected) = selected {
         let matched = matched.into_inner().unwrap();
         let mut unmatched: Vec<_> = selected.difference(&matched).copied().collect();
@@ -4673,6 +4766,28 @@ mod tests {
         ];
         let shaders = HashMap::from([(shader_key(&vs), vs), (shader_key(&ps), ps), (shader_key(&ms), ms)]);
         assert_eq!(buildable(records.iter(), &shaders), (vec![0, 1, 4], 3));
+    }
+
+    #[test]
+    fn recorded_geometry_pairs_are_the_gs_pipelines_once_each() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_GRAPHICS_PIPELINE_STATE_DESC;
+        let payload = |key, shaders, mask| unsafe {
+            gfx_records::encode(key, shaders, &D3D12_GRAPHICS_PIPELINE_STATE_DESC { SampleMask: mask, ..Default::default() })
+        };
+        let payloads = vec![
+            payload(1, [10, 20, 0, 0, 30], 1),
+            // the same VS + GS with another PS or state
+            payload(2, [10, 21, 0, 0, 30], 1),
+            payload(3, [10, 20, 0, 0, 30], 2),
+            payload(4, [11, 20, 0, 0, 30], 1),
+            // no GS; tessellation (not a GS pipeline at runtime)
+            payload(5, [10, 20, 0, 0, 0], 1),
+            payload(6, [10, 20, 40, 41, 30], 1),
+            vec![0xff],
+        ];
+        assert_eq!(recorded_geometry_pairs(&payloads, None), [(10, 30), (11, 30)]);
+        assert_eq!(recorded_geometry_pairs(&payloads, Some(&HashSet::from([2, 5]))), [(10, 30)]);
+        assert!(recorded_geometry_pairs(&payloads, Some(&HashSet::from([6]))).is_empty());
     }
 
     #[test]

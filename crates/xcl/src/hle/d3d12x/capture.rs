@@ -1432,10 +1432,9 @@ fn write(dir: &std::path::Path, f: &Frame, frame: u64) -> std::io::Result<()> {
             serde_json::to_writer(&mut out, &Value::Object(m))?;
             out.write_all(b"\n")?;
             if let Some(p) = p {
-                let vs = p.stages.iter().find(|s| s.0 == "vs").and_then(|s| s.3.clone());
                 for (s, key, _, blob) in &p.stages {
                     if let Some(b) = blob.as_ref().filter(|_| written.insert((*s, *key))) {
-                        shaders.push((format!("shaders/{s}_{key:016x}"), s, b.clone(), vs.clone(), p.split));
+                        shaders.push((format!("shaders/{s}_{key:016x}"), s, b.clone(), p.split));
                     }
                 }
             }
