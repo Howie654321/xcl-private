@@ -93,8 +93,10 @@ impl Index {
     pub(super) fn can_defer(&self, hash: u64) -> bool { self.entries.contains_key(&hash) }
     pub(super) fn add(&self, hash: u64, files: Vec<File>, mesh: bool) {
         let complete = if mesh {
-            files.len() == 2 && files.iter().any(|f| f.name.starts_with("tp-ms-"))
-                && files.iter().any(|f| f.name.starts_with("tp-cs-"))
+            let is_gfx = |name: &str| name.starts_with("gfx-") || name.starts_with("tp-ms-");
+            files.len() == 2
+                && files.iter().any(|f| is_gfx(&f.name))
+                && files.iter().any(|f| !is_gfx(&f.name) && f.name.ends_with(".pso"))
         } else {
             files.len() == 1 && files[0].name.starts_with("gfx-")
         };
@@ -144,6 +146,27 @@ mod tests {
         assert!(open().can_defer(2));
         std::fs::remove_file(&compute).unwrap();
         assert!(!open().can_defer(2));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn verified_mesh_accepts_driver_cache_gfx_and_compute_names() {
+        let dir = std::env::temp_dir().join(format!("xcl-warm-mesh-real-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let graphics = dir.join("gfx-9b08d56cb6957a44-7984.pso");
+        let compute = dir.join("56be0fb0629df03a-440f8-0-0b5a42b25d50e0ab-1.pso");
+        std::fs::write(&graphics, b"graphics").unwrap();
+        std::fs::write(&compute, b"compute").unwrap();
+        let open = || Index::open(&dir, &driver_files(&dir).unwrap(), 1, 4).unwrap();
+        let (_, files) = capture(|| {
+            accepted(Some(&graphics), b"graphics");
+            accepted(Some(&compute), b"compute");
+            true
+        });
+        let book = open();
+        book.add(7, files, true);
+        book.save();
+        assert!(open().can_defer(7));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
