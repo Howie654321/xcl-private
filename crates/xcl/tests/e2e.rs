@@ -7,6 +7,44 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
+
+/// How long a run of the test title may take before it counts as hung (a normal one takes
+/// seconds; a debug build under the debug layer well under a minute).
+const TITLE_RUN_LIMIT: Duration = Duration::from_secs(300);
+
+/// `cmd.output()`, failed instead of waited on for good when the run takes longer than
+/// `TITLE_RUN_LIMIT`: a title hung in XCL (a PresentX that never returned did) ends the test
+/// with what it printed, and `xcl run`'s process tree is ended with it.
+fn title_output(cmd: &mut Command) -> std::process::Output {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn xcl");
+    let read = |mut pipe: Box<dyn Read + Send>| std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        bytes
+    });
+    let (stdout, stderr) = (read(Box::new(child.stdout.take().unwrap())), read(Box::new(child.stderr.take().unwrap())));
+    let t0 = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for xcl") {
+            break status;
+        }
+        if t0.elapsed() > TITLE_RUN_LIMIT {
+            let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).output();
+            let _ = child.wait();
+            let (out, err) = (stdout.join().unwrap_or_default(), stderr.join().unwrap_or_default());
+            panic!(
+                "the test title did not end within {TITLE_RUN_LIMIT:?} (hung?)\n--- stdout ---\n{}\n--- stderr ---\n{}",
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    std::process::Output { status, stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default() }
+}
 
 fn fnv(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -164,16 +202,14 @@ fn test_title_runs_and_game_folder_is_untouched() {
     std::fs::copy(manifest.join("../../tests/data/dxil/dxc_vs_uav.dxil"), game.join("shaders/vertex.dxbc")).unwrap();
     let before = snapshot(&game);
 
-    let out = Command::new(&xcl)
+    let out = title_output(Command::new(&xcl)
         .arg("run")
         .arg(&game)
         .arg("--")
         .arg("--hello")
         .env("XCL_DATA_ROOT", &data)
         // the shader dumps and their translation, which the report's shader counts come from
-        .env("XCL_DUMP_SHADERS", "1")
-        .output()
-        .expect("spawn xcl");
+        .env("XCL_DUMP_SHADERS", "1"));
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     println!("--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
@@ -349,7 +385,7 @@ fn title_under_the_debug_layer(dred: bool) {
     } else {
         cmd.env_remove("XCL_DRED");
     }
-    let out = cmd.output().expect("spawn xcl");
+    let out = title_output(&mut cmd);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "exit code {:?}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}", out.status.code());
@@ -378,7 +414,7 @@ fn a_console_graphics_pipeline_reaches_the_variant_capture() {
     for f in ["xcl_testtitle.exe", "testgame_mw.dll"] {
         std::fs::copy(bin_dir.join(f), game.join(f)).unwrap_or_else(|e| panic!("{f}: {e} – build first: cargo build --workspace"));
     }
-    let out = Command::new(&xcl)
+    let out = title_output(Command::new(&xcl)
         .arg("run")
         .arg(&game)
         .arg("--")
@@ -386,9 +422,7 @@ fn a_console_graphics_pipeline_reaches_the_variant_capture() {
         .env("XCL_DATA_ROOT", &data)
         .env("XCL_GFX_VARIANT_PRELOAD", "1")
         .env_remove("XCL_LAZY_PSO")
-        .env_remove("XCL_ASYNC_PSO")
-        .output()
-        .expect("spawn xcl");
+        .env_remove("XCL_ASYNC_PSO"));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "exit code {:?}\n{stdout}", out.status.code());
     assert!(stdout.contains("[PASS] D3D12.X: graphics pipeline of a console VS and PS"), "{stdout}");
@@ -410,15 +444,13 @@ fn test_title_presents_frames_for_the_seconds_asked() {
     for f in ["xcl_testtitle.exe", "testgame_mw.dll"] {
         std::fs::copy(bin_dir.join(f), game.join(f)).unwrap_or_else(|e| panic!("{f}: {e} – build first: cargo build --workspace"));
     }
-    let out = Command::new(&xcl)
+    let out = title_output(Command::new(&xcl)
         .arg("run")
         .arg(&game)
         .arg("--")
         .arg("--hello")
         .env("XCL_DATA_ROOT", &data)
-        .env("XCL_TESTTITLE_FRAME_SECONDS", "2")
-        .output()
-        .expect("spawn xcl");
+        .env("XCL_TESTTITLE_FRAME_SECONDS", "2"));
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "exit code {:?}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}", out.status.code());
