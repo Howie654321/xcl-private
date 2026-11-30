@@ -348,8 +348,8 @@ fn gpu_direct_image_get_resinfo_d16() {
 /// index would return one texture's width for the entire wave.
 #[test]
 fn gpu_get_dimensions_follows_the_nonuniform_texture_handle() {
-    if runner::adapter().is_err() {
-        return runner::skip_test("no GPU");
+    if !gpu_ready() {
+        return;
     }
     let mut s = Shader::new(Stage::Compute, (6, 6));
     let output = s.raw_uav(1, 0);
