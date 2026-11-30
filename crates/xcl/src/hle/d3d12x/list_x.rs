@@ -7678,6 +7678,12 @@ pub(super) unsafe extern "system" fn resolve_query_data_x(this: *mut c_void, hea
 mod tests {
     use super::*;
 
+    /// A test's wait / write cell, never freed: the sync graph is keyed by address, and a later
+    /// test's allocation at a freed one took over its cell (fence, armed waits, submitted values).
+    fn leaked<T>(value: T) -> &'static T {
+        Box::leak(Box::new(value))
+    }
+
     #[repr(C)]
     struct ReentrantGenerationPso {
         vtable: *const usize,
@@ -7957,7 +7963,7 @@ mod tests {
     #[test]
     fn the_cells_behind_summary_names_the_recording_list_and_what_came_to_it() {
         enable_sync_state_tracing();
-        let cell = Box::new([AtomicU64::new(0), AtomicU64::new(0)]);
+        let cell = leaked([AtomicU64::new(0), AtomicU64::new(0)]);
         let va = &cell[0] as *const AtomicU64 as u64;
         let other = &cell[1] as *const AtomicU64 as u64;
         // (an address no real list has: the box's own)
@@ -8495,9 +8501,9 @@ mod tests {
 
     #[test]
     fn pending_wait_32_and_64_bit_with_mask_and_cross_thread_signal() {
-        let cell32 = Arc::new(AtomicU32::new(0xDEAD_0000));
+        let cell32 = leaked(AtomicU32::new(0xDEAD_0000));
         let w32 = PendingWait {
-            va: Arc::as_ptr(&cell32) as u64,
+            va: cell32 as *const AtomicU32 as u64,
             width: 4,
             comparison: D3D12_COMPARISON_FUNC_EQUAL.0 as u32,
             value: 0x0000_005A,
@@ -8506,7 +8512,7 @@ mod tests {
         };
         unsafe {
             assert!(!w32.is_satisfied());
-            let writer = cell32.clone();
+            let writer = cell32;
             let t = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(5));
                 writer.store(0xBEEF_005A, Ordering::Release);
@@ -8515,9 +8521,9 @@ mod tests {
             t.join().unwrap();
         }
 
-        let cell64 = Arc::new(AtomicU64::new(0x0000_0001_0000_0000));
+        let cell64 = leaked(AtomicU64::new(0x0000_0001_0000_0000));
         let w64 = PendingWait {
-            va: Arc::as_ptr(&cell64) as u64,
+            va: cell64 as *const AtomicU64 as u64,
             width: 8,
             comparison: D3D12_COMPARISON_FUNC_GREATER_EQUAL.0 as u32,
             value: 0x0000_0002_0000_0000,
@@ -8617,9 +8623,9 @@ mod tests {
         assert!(!wait_is_resolved(GpuWaitOutcome::FallbackCpu, false),
             "elapsed time alone must not make an unresolved dependency executable");
 
-        let cell = AtomicU64::new(0);
+        let cell = leaked(AtomicU64::new(0));
         let missing = PendingWait {
-            va: &cell as *const AtomicU64 as u64,
+            va: cell as *const AtomicU64 as u64,
             width: 8,
             comparison: D3D12_COMPARISON_FUNC_GREATER_EQUAL.0 as u32,
             value: 1,
@@ -8636,9 +8642,9 @@ mod tests {
     /// only with `XCL_SPLIT_SPARSE=cpu`.
     #[test]
     fn a_split_brings_the_sparse_windows_up_to_date_after_a_cpu_wait() {
-        let cell = Arc::new(AtomicU64::new(7));
+        let cell = leaked(AtomicU64::new(7));
         let w = |value: u64| PendingWait {
-            va: Arc::as_ptr(&cell) as u64,
+            va: cell as *const AtomicU64 as u64,
             width: 8,
             comparison: D3D12_COMPARISON_FUNC_GREATER_EQUAL.0 as u32,
             value,
@@ -8647,7 +8653,7 @@ mod tests {
         };
         unsafe {
             assert!(!wait_all_on(std::ptr::null_mut(), &[w(5), w(7)], &[]), "held already: no CPU wait");
-            let writer = cell.clone();
+            let writer = cell;
             let t = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(5));
                 writer.store(9, Ordering::Release);
@@ -8664,8 +8670,8 @@ mod tests {
     fn wait64_flags_do_not_mask_the_recorded_counter() {
         let mut token = 0usize;
         let list = (&mut token as *mut usize).cast::<c_void>();
-        let cell = AtomicU64::new(0);
-        let va = &cell as *const AtomicU64 as u64;
+        let cell = leaked(AtomicU64::new(0));
+        let va = cell as *const AtomicU64 as u64;
         for (current, wanted, flags) in [
             (2, 1, 0x231_0000_0001),
             (4, 2, 0x270_0000_0001),
@@ -8693,10 +8699,10 @@ mod tests {
     fn wait64_satisfied_counter_keeps_submission_together_and_wait32_keeps_its_mask() {
         let mut tokens = [0usize; 2];
         let lists = [tokens.as_mut_ptr().cast::<c_void>(), unsafe { tokens.as_mut_ptr().add(1).cast::<c_void>() }];
-        let cell64 = AtomicU64::new(4);
-        let cell32 = AtomicU32::new(0xDEAD_005A);
+        let cell64 = leaked(AtomicU64::new(4));
+        let cell32 = leaked(AtomicU32::new(0xDEAD_005A));
         unsafe {
-            wait64_x(lists[1], &cell64 as *const AtomicU64 as u64, D3D12_COMPARISON_FUNC_GREATER_EQUAL.0 as u32, 2, 0x270_0000_0001, 0);
+            wait64_x(lists[1], cell64 as *const AtomicU64 as u64, D3D12_COMPARISON_FUNC_GREATER_EQUAL.0 as u32, 2, 0x270_0000_0001, 0);
         }
         let mut batches = Vec::new();
         unsafe { execute_with_waits(&lists, |chunk| batches.push(chunk.to_vec())) };
@@ -8704,7 +8710,7 @@ mod tests {
         assert_eq!(batches, vec![lists.to_vec()], "an already satisfied counter must not split the batch");
 
         unsafe {
-            wait32_x(lists[0], &cell32 as *const AtomicU32 as u64, D3D12_COMPARISON_FUNC_EQUAL.0 as u32, 0x5A, 0xFF, 0);
+            wait32_x(lists[0], cell32 as *const AtomicU32 as u64, D3D12_COMPARISON_FUNC_EQUAL.0 as u32, 0x5A, 0xFF, 0);
         }
         let waits = LISTS.lock().unwrap().as_ref().unwrap()[&(lists[0] as usize)].pending_waits.clone();
         on_release(lists[0] as usize);
@@ -8854,7 +8860,7 @@ mod tests {
             let close: unsafe extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(slot(9));
             let reset: unsafe extern "system" fn(*mut c_void, usize, usize) -> i32 = std::mem::transmute(slot(10));
             let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(slot(2));
-            let cells = Box::new([AtomicU64::new(0), AtomicU64::new(1)]);
+            let cells = leaked([AtomicU64::new(0), AtomicU64::new(1)]);
             let va = |i: usize| &cells[i] as *const AtomicU64 as u64;
             let ge = D3D12_COMPARISON_FUNC_GREATER_EQUAL.0 as u32;
 
@@ -8908,7 +8914,7 @@ mod tests {
             };
             let slot = |i: usize| *(*(w as *const *const usize)).add(i);
             let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(slot(2));
-            let cells = Box::new([AtomicU64::new(0), AtomicU64::new(1)]);
+            let cells = leaked([AtomicU64::new(0), AtomicU64::new(1)]);
             let va = |i: usize| &cells[i] as *const AtomicU64 as u64;
             let ge = D3D12_COMPARISON_FUNC_GREATER_EQUAL.0 as u32;
 
@@ -9282,7 +9288,7 @@ mod tests {
     fn cpu_producer_completion_precedes_the_continuation_wait() {
         let producer = 0x7ffe_2801usize as *mut c_void;
         let continuation = 0x7ffe_2802usize as *mut c_void;
-        let cell = Box::new(AtomicU64::new(1));
+        let cell = leaked(AtomicU64::new(1));
         let va = &*cell as *const AtomicU64 as u64;
         {
             let mut g = LISTS.lock().unwrap();
@@ -9590,7 +9596,7 @@ mod tests {
         let l0 = 0x7000_0001usize as *mut c_void;
         let l1 = 0x7000_0002usize as *mut c_void;
         let l2 = 0x7000_0003usize as *mut c_void;
-        let cell = Box::new(AtomicU32::new(0));
+        let cell = leaked(AtomicU32::new(0));
         let va = &*cell as *const AtomicU32 as u64;
 
         unsafe {
@@ -10597,10 +10603,10 @@ mod tests {
             on_create(list_ptr, alloc.as_raw() as usize, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
             *(list_ptr as *mut *const usize) = ext_vt.as_ptr().add(1);
 
-            let bottom_ts = Box::new(0u64);
-            let top_ts = Box::new(0u64);
-            let bottom_va = bottom_ts.as_ref() as *const u64 as u64;
-            let top_va = top_ts.as_ref() as *const u64 as u64;
+            let bottom_ts = leaked(0u64);
+            let top_ts = leaked(0u64);
+            let bottom_va = bottom_ts as *const u64 as u64;
+            let top_va = top_ts as *const u64 as u64;
 
             // Unaligned and null targets are ignored without queueing CPU writes.
             write64_bottom_x(list_ptr, bottom_va + 4, 0, 0, BOTTOM_TIMESTAMPS);
@@ -10897,7 +10903,7 @@ mod tests {
             let cl: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &ca, None).unwrap();
             let done_fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
 
-            let cell = Box::new(AtomicU64::new(0));
+            let cell = leaked(AtomicU64::new(0));
             let va = &*cell as *const AtomicU64 as u64;
 
             let dl_ptr = dl.as_raw();
@@ -10979,8 +10985,8 @@ mod tests {
             let done_d: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             let done_c: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
 
-            let cell_a = Box::new(AtomicU64::new(0));
-            let cell_b = Box::new(AtomicU64::new(0));
+            let cell_a = leaked(AtomicU64::new(0));
+            let cell_b = leaked(AtomicU64::new(0));
             let va_a = &*cell_a as *const AtomicU64 as u64;
             let va_b = &*cell_b as *const AtomicU64 as u64;
 
@@ -11049,7 +11055,7 @@ mod tests {
 
         unsafe {
             // Plain title memory: monotonic fetch_max, never rewinds.
-            let cell = Box::new(AtomicU64::new(0));
+            let cell = leaked(AtomicU64::new(0));
             let va = &*cell as *const AtomicU64 as u64;
             publish_cpu_cycle_break_with(va, 0, None);
             assert_eq!(cell.load(Ordering::Acquire), 0);
@@ -11061,7 +11067,7 @@ mod tests {
             assert_eq!(cell.load(Ordering::Acquire), 0x900);
 
             // Misaligned and null addresses are ignored safely.
-            let buf = Box::new([AtomicU64::new(0), AtomicU64::new(0)]);
+            let buf = leaked([AtomicU64::new(0), AtomicU64::new(0)]);
             let base = buf.as_ptr() as u64;
             publish_cpu_cycle_break_with(base + 4, 0x1234, None);
             assert_eq!(buf[0].load(Ordering::Acquire), 0);
@@ -11151,8 +11157,8 @@ mod tests {
             let done_c: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
 
             // 1. 2-queue cycle broken by `SignalAction::CpuCycleBreak` publishes 0x702 to `cell_a`.
-            let cell_a = Box::new(AtomicU64::new(0));
-            let cell_b = Box::new(AtomicU64::new(0));
+            let cell_a = leaked(AtomicU64::new(0));
+            let cell_b = leaked(AtomicU64::new(0));
             let va_a = &*cell_a as *const AtomicU64 as u64;
             let va_b = &*cell_b as *const AtomicU64 as u64;
             let (dl_ptr, cl_ptr) = (dl.as_raw(), cl.as_raw());
@@ -11203,7 +11209,7 @@ mod tests {
             crate::gpu::fence::wait(&done_c, 1, &dev, None, 2000).expect("COMPUTE must finish after cycle break");
 
             // 2. Same-queue self-deadlock cycle-break must NOT rewind memory already holding a higher value.
-            let cell_hi = Box::new(AtomicU64::new(0));
+            let cell_hi = leaked(AtomicU64::new(0));
             let va_hi = &*cell_hi as *const AtomicU64 as u64;
             let a_w: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
             let a_s: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
@@ -11241,7 +11247,7 @@ mod tests {
 
             // 3. Mixed title-fence + Wait64 cycle broken by `break_cycles_before_title_signal`
             //    also publishes the released value into title memory.
-            let cell_m = Box::new(AtomicU64::new(0));
+            let cell_m = leaked(AtomicU64::new(0));
             let va_m = &*cell_m as *const AtomicU64 as u64;
             let cell_fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             let title_fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
@@ -11661,7 +11667,7 @@ mod tests {
             let l2: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &a2, None).unwrap();
             let done1: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
 
-            let cell_rot = Box::new(AtomicU64::new(0));
+            let cell_rot = leaked(AtomicU64::new(0));
             let va_rot = &*cell_rot as *const AtomicU64 as u64;
             let (l0_ptr, l1_ptr, l2_ptr) = (l0.as_raw(), l1.as_raw(), l2.as_raw());
             on_create(l0_ptr, a0.as_raw() as usize, 0, D3D12_COMMAND_LIST_TYPE_COMPUTE);
@@ -11702,7 +11708,7 @@ mod tests {
             assert!(t0.elapsed().as_millis() < 1500, "took {} ms", t0.elapsed().as_millis());
 
             // Part 2: Non-monotonic rescue while a GPU wait is armed.
-            let cell_nm = Box::new(AtomicU64::new(0));
+            let cell_nm = leaked(AtomicU64::new(0));
             let va_nm = &*cell_nm as *const AtomicU64 as u64;
             let a3: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
             let a4: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
@@ -12267,9 +12273,9 @@ mod tests {
             real::adopt(pc_d0, real::Kind::CommandList);
             on_create(pc_d0, a_dir.as_raw() as usize, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
 
-            let cell_a = Box::new(AtomicU64::new(0));
-            let cell_b = Box::new(AtomicU64::new(0));
-            let cell_c = Box::new(AtomicU64::new(0));
+            let cell_a = leaked(AtomicU64::new(0));
+            let cell_b = leaked(AtomicU64::new(0));
+            let cell_c = leaked(AtomicU64::new(0));
             let va_a = &*cell_a as *const AtomicU64 as u64;
             let va_b = &*cell_b as *const AtomicU64 as u64;
             let va_c = &*cell_c as *const AtomicU64 as u64;
@@ -12399,8 +12405,8 @@ mod tests {
             let done: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             // a write, then a wait on another cell, splits the list; the waited-for memory holds
             // the value already, so the waits pass on the CPU
-            let cell_a = Box::new(AtomicU64::new(0));
-            let cell_b = Box::new(AtomicU64::new(5));
+            let cell_a = leaked(AtomicU64::new(0));
+            let cell_b = leaked(AtomicU64::new(5));
             let (va_a, va_b) = (&*cell_a as *const AtomicU64 as u64, &*cell_b as *const AtomicU64 as u64);
             let split = |list: *mut c_void, frame: u64| {
                 note_write64_recorded(list, va_a, frame);
