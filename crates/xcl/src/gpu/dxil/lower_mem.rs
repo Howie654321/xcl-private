@@ -2194,7 +2194,11 @@ impl Lw {
                 let a = self.vreg(f("ADDR"));
                 let l = self.swizzle_lane(off16 as u64);
                 let (el, eh) = self.exec_mask();
-                let v = self.read_lane_half(a, l);
+                let v = if self.is_pixel() && (0x8000..0xc000).contains(&off16) {
+                    self.read_quad_permutation(a, off16 & 0xff)
+                } else {
+                    self.read_lane_half(a, l)
+                };
                 let on = self.lanebit_at(el, eh, l);
                 let z = self.c(0);
                 let t = self.sel(on, v, z);

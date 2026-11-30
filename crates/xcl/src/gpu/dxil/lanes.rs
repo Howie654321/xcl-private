@@ -755,45 +755,28 @@ impl Lw {
         (lo, hi)
     }
 
-    /// Pixel-shader ballot from a precomputed 4-bit quad mask `q` (bit `p` = member `p`'s
-    /// predicate, identical across all 4 lanes of each quad; parity with HLSL `ballot_px_quad`
-    /// in `recomp/emit.rs`): 4 `WaveActiveBallot` passes spread each quad's member `p` from
-    /// its live lane(s) back to bit `4k + p`.
+    /// Each live lane contributes four predicate bits for its quad, including helper
+    /// lanes. OR contributions into that quad's nibble of the hardware ballot word.
     pub fn ballot_ps_quad(&mut self, q: Value) -> (Value, Value) {
+        use super::ops::WaveBit;
         let z = self.c(0);
         if self.s.m.const_u64(q) == Some(0) {
             return (z, z);
         }
-        let need_hi = self.wave64 || self.gfx_half.is_some();
-        let mut m0 = z;
-        let mut m1 = z;
-        for p in 0..4u32 {
-            let qp = self.lshrc(q, p);
-            let qp = self.andc(qp, 1);
-            let bit = self.nz(qp);
-            let w = self.s.wave_ballot(bit);
-            let spread = |lw: &mut Lw, mut v: Value| -> Value {
-                let s1 = lw.lshrc(v, 1);
-                v = lw.or(v, s1);
-                let s2 = lw.lshrc(v, 2);
-                v = lw.or(v, s2);
-                let v = lw.andc(v, 0x1111_1111);
-                lw.shlc(v, p)
-            };
-            let b0 = spread(self, w[0]);
-            m0 = self.or(m0, b0);
-            if need_hi {
-                let b1 = spread(self, w[1]);
-                m1 = self.or(m1, b1);
-            }
-        }
-        if !self.wave64 {
-            if let Some(h) = self.gfx_half {
-                return (self.sel(h, m1, m0), z);
-            }
-            return (m0, z);
-        }
-        (m0, m1)
+        let shift = self.andc(self.lane, 28);
+        let bits = self.bin(BinOp::Shl, q, shift);
+        let upper = if self.wave64 {
+            self.upper
+        } else if let Some(upper) = self.gfx_half {
+            upper
+        } else {
+            return (self.s.wave_active_bit(bits, WaveBit::Or), z);
+        };
+        let low_bits = self.sel(upper, z, bits);
+        let high_bits = self.sel(upper, bits, z);
+        let lo = self.s.wave_active_bit(low_bits, WaveBit::Or);
+        let hi = self.s.wave_active_bit(high_bits, WaveBit::Or);
+        if self.wave64 { (lo, hi) } else { (self.sel(upper, hi, lo), z) }
     }
 
     /// Pixel-shader ballot including helper lanes (parity with HLSL `ballot_px` in
@@ -852,6 +835,23 @@ impl Lw {
         } else {
             self.rla(v, l)
         }
+    }
+
+    /// The guest selects each quad member with two bits of the instruction.
+    /// QuadReadLaneAt accepts a per-lane index and includes active helper lanes.
+    pub fn read_quad_permutation(&mut self, v: Value, perm: u32) -> Value {
+        let src = match perm {
+            0xe4 => return v,
+            0x00 | 0x55 | 0xaa | 0xff => self.c(perm & 3),
+            _ => {
+                let member = self.andc(self.lane, 3);
+                let shift = self.shlc(member, 1);
+                let table = self.c(perm);
+                let bits = self.bin(BinOp::LShr, table, shift);
+                self.andc(bits, 3)
+            }
+        };
+        self.s.quad_read_lane_at(v, src)
     }
 
     /// The HLSL `rla(v, l)`: `WaveReadLaneAt(v, l + 32 · xcl_half)`; in a pixel shader, lanes
@@ -960,7 +960,7 @@ mod ps_ballot_tests {
     /// Pixel shader exercising `s_wqm`, `v_cndmask` + DPP `ddx`, `s_and_saveexec` + DPP `ddy`,
     /// and a waterfall loop over `v_readfirstlane` of `pos.x` (parity with
     /// `recomp::tests::helper_lane_masks_ps`).
-    fn helper_lane_masks_ps_code(wave64: bool) -> Vec<u8> {
+    fn helper_lane_masks_ps_code(wave64: bool, ds_swizzle: bool) -> Vec<u8> {
         let (mov, wqm, and_save, xor) = if wave64 {
             ("S_MOV_B64", "S_WQM_B64", "S_AND_SAVEEXEC_B64", "S_XOR_B64")
         } else {
@@ -968,18 +968,25 @@ mod ps_ballot_tests {
         };
         let sop1 = |n: &'static str, d: u64, s: u64| (n, "ENC_SOP1", vec![("SDST", d), ("SSRC0", s)], None);
         type Inst = (&'static str, &'static str, Vec<(&'static str, u64)>, Option<u32>);
+        let shuffle = |dst, src, perm| {
+            if ds_swizzle {
+                ("DS_SWIZZLE_B32", "ENC_DS", vec![("VDST", dst), ("ADDR", src), ("OFFSET0", perm), ("OFFSET1", 0x80)], None)
+            } else {
+                ("V_MOV_B32", "VOP1_VOP_DPP16", vec![("VDST", dst), ("SRC0", 0xFA), ("VSRC0", src), ("DPP_CTRL", perm), ("ROW_MASK", 0xF), ("BANK_MASK", 0xF)], None)
+            }
+        };
         let head: Vec<Inst> = vec![
             sop1(mov, 20, 126),
             sop1(wqm, 126, 126),
             ("V_CMP_LT_F32", "ENC_VOPC", vec![("SRC0", 128), ("VSRC1", 2)], None),
             ("V_CNDMASK_B32", "ENC_VOP2", vec![("VDST", 4), ("SRC0", 128), ("VSRC1", 2)], None),
-            ("V_MOV_B32", "VOP1_VOP_DPP16", vec![("VDST", 5), ("SRC0", 0xFA), ("VSRC0", 4), ("DPP_CTRL", 0xB1), ("ROW_MASK", 0xF), ("BANK_MASK", 0xF)], None),
+            shuffle(5, 4, 0xB1),
             ("V_SUB_F32", "ENC_VOP2", vec![("VDST", 6), ("SRC0", V + 5), ("VSRC1", 4)], None),
             ("V_CMP_LT_F32", "ENC_VOPC", vec![("SRC0", 128), ("VSRC1", 3)], None),
             sop1(and_save, 22, 106),
             ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 7), ("SRC0", V + 3)], None),
             sop1(mov, 126, 22),
-            ("V_MOV_B32", "VOP1_VOP_DPP16", vec![("VDST", 8), ("SRC0", 0xFA), ("VSRC0", 7), ("DPP_CTRL", 0x4E), ("ROW_MASK", 0xF), ("BANK_MASK", 0xF)], None),
+            shuffle(8, 7, 0x4E),
             ("V_SUB_F32", "ENC_VOP2", vec![("VDST", 9), ("SRC0", V + 8), ("VSRC1", 7)], None),
             ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 8), ("SSRC0", 128)], None),
             sop1(mov, 24, 126),
@@ -1014,7 +1021,7 @@ mod ps_ballot_tests {
         let psi = ps_interface();
         for wave64 in [false, true] {
             let opt = KernelOptions { wave64, split: false, mem_windows: 1, sampler_base: 0 };
-            let k = kernel::translate_pixel(&helper_lane_masks_ps_code(wave64), opt, &psi).expect("translate PS");
+            let k = kernel::translate_pixel(&helper_lane_masks_ps_code(wave64, false), opt, &psi).expect("translate PS");
             validate::validate(&k.dxil).expect("validate PS");
             let dis = validate::disassemble(&k.dxil).expect("disassemble PS");
             // #134: VOPC masks quad-read the VGPR operands (`quadReadLaneAt`), never the
@@ -1104,9 +1111,9 @@ mod ps_ballot_tests {
         let quad = [-1.0f32, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0];
         let layout = [runner::VertexElement { semantic: "POSITION", index: 0, format: DXGI_FORMAT_R32G32_FLOAT, offset: 0 }];
         let size = 32usize;
-        for wave64 in [true, false] {
+        for (wave64, ds_swizzle) in [(false, false), (false, true), (true, false), (true, true)] {
             let opt = KernelOptions { wave64, split: false, mem_windows: 1, sampler_base: 0 };
-            let ps = kernel::translate_pixel(&helper_lane_masks_ps_code(wave64), opt, &psi).expect("translate PS");
+            let ps = kernel::translate_pixel(&helper_lane_masks_ps_code(wave64, ds_swizzle), opt, &psi).expect("translate PS");
             let px = runner::draw(&vs, &ps.dxil, &layout, &quad, 8, &[], &[], size as u32, [9.0; 4]).unwrap();
             let lanes = if wave64 { 64.0 } else { 32.0 };
             let bad: Vec<(usize, usize, [f32; 4])> = (0..size * size)
@@ -1120,7 +1127,7 @@ mod ps_ballot_tests {
             let (dx, dy, it) = (count(0, &|v| v.abs() == 1.0), count(1, &|v| v.abs() == 1.0), count(2, &|v| (1.0..=lanes).contains(&v)));
             assert!(
                 bad.is_empty(),
-                "wave64 {wave64}: {} pixels wrong (ddx {dx}, ddy {dy}, loop {it}), first {:?}",
+                "wave64 {wave64}, ds_swizzle {ds_swizzle}: {} pixels wrong (ddx {dx}, ddy {dy}, loop {it}), first {:?}",
                 bad.len(),
                 &bad[..bad.len().min(6)]
             );
