@@ -1307,6 +1307,11 @@ mod tests {
                     let result = runner::dispatch_split_by(&chain, [2, 3, 2], &initial, most).unwrap();
                     assert_eq!(result, expected, "split {threads}, {most} groups at once");
                 }
+                // the same slabs with the groups in an argument buffer (`execute_indirect`)
+                for most in [1, 2, 3, 6, 7, 12, u64::MAX] {
+                    let result = runner::dispatch_split_indirect_by(&chain, [2, 3, 2], &initial, most).unwrap();
+                    assert_eq!(result, expected, "indirect split {threads}, {most} groups at once");
+                }
                 println!("CHAIN_BRANCH threads={threads} pieces={} scratch_words_per_group={} checked_words={words} guards=16", chain.pieces.len(), chain.dwords_per_group);
             }
         }
