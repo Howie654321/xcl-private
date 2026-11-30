@@ -4284,12 +4284,53 @@ fn build_is_backlog_only() -> bool {
     }))
 }
 
+/// `f(0)` .. `f(count - 1)` on this thread and up to `width - 1` scoped helpers of their own (a PSO
+/// worker's stack, this thread's priority, building for this thread's pipeline), in order. Helpers
+/// that cannot be started leave their share to the others.
+pub(super) fn build_scoped<T: Send>(count: usize, width: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<T>>> = Mutex::new((0..count).map(|_| None).collect());
+    let drain = || loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        if i >= count { return }
+        let built = f(i);
+        results.lock().unwrap()[i] = Some(built);
+    };
+    let parent = BUILDING.with(|b| b.borrow().clone());
+    let priority = unsafe { GetThreadPriority(GetCurrentThread()) };
+    std::thread::scope(|scope| {
+        for _ in 1..width.min(count) {
+            let (parent, drain) = (parent.clone(), &drain);
+            let helper = std::thread::Builder::new().name("xcl-pso-piece".into()).stack_size(64 << 20).spawn_scoped(scope, move || {
+                unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                BUILDING.with(|b| *b.borrow_mut() = parent);
+                drain();
+            });
+            if helper.is_err() { break }
+        }
+        drain();
+    });
+    results.into_inner().unwrap().into_iter().map(|r| r.expect("every piece is built once")).collect()
+}
+
 /// The caller also drains its batch. Multiple workers can therefore build
 /// different chains without ever waiting for a free worker to start a piece.
-/// A preload or backlog worker's build nobody waits for keeps its pieces on its own thread: helpers
-/// would go to the workers whose builds binds wait for, ahead of them.
-pub(super) fn build_pieces(jobs: Vec<Job>) -> Vec<usize> {
+/// A preload or backlog worker's build nobody waits for builds its pieces on threads of its own,
+/// as many as the commit left allows (`real::piece_builds_at_once`, `largest`: the biggest
+/// piece's DXIL): helpers from the queue would go to the workers whose builds binds wait for,
+/// ahead of them, and on its one thread a retail title's preloaded split programs were built a
+/// piece at a time.
+pub(super) fn build_pieces(jobs: Vec<Job>, largest: usize) -> Vec<usize> {
     let count = jobs.len();
+    if build_is_backlog_only() {
+        let width = super::real::piece_builds_at_once(count, largest);
+        let jobs = Mutex::new(jobs.into_iter().map(Some).collect::<Vec<_>>());
+        return build_scoped(count, width, |i| {
+            let job = jobs.lock().unwrap()[i].take();
+            job.map_or(0, run_job)
+        });
+    }
     let jobs = Arc::new(Mutex::new(jobs.into_iter().enumerate().collect::<Vec<_>>()));
     let (send, recv) = mpsc::channel();
     let drain = move || loop {
@@ -4299,7 +4340,7 @@ pub(super) fn build_pieces(jobs: Vec<Job>) -> Vec<usize> {
     };
     // the helpers build for this worker's pipeline: the title waiting for it waits for them too
     let parent = BUILDING.with(|b| b.borrow().clone());
-    let width = if build_is_backlog_only() { 1 } else { count.min(crate::gpu::recomp::dxc::compile_threads()) };
+    let width = super::real::piece_builds_at_once(count, largest);
     if width > 1 {
         let _ = start_normal_workers();
     }
@@ -9219,7 +9260,7 @@ mod used_tests {
         assert_eq!(refused.real.load(Ordering::Acquire), 0);
 
         assert_eq!(
-            build_pieces(vec![Box::new(|| 0x11), Box::new(|| panic!("simulated piece panic")), Box::new(|| 0x33)]),
+            build_pieces(vec![Box::new(|| 0x11), Box::new(|| panic!("simulated piece panic")), Box::new(|| 0x33)], 0),
             [0x11, 0, 0x33],
             "one failed split piece stranded or discarded its sibling results"
         );
@@ -12525,25 +12566,45 @@ mod backlog_tests {
             .with_submit(true, key, None))
     }
 
-    /// A backlog worker's build nobody waits for builds the pieces of its dispatch chain itself:
-    /// none of them goes to the workers whose builds binds wait for.
+    /// A backlog worker's build nobody waits for builds the pieces of its dispatch chain on its
+    /// own thread and helpers of its own, which build for its pipeline: none of them goes to the
+    /// workers whose builds binds wait for.
     #[test]
-    fn a_build_ahead_keeps_its_pieces_on_its_own_thread() {
+    fn a_build_ahead_keeps_its_pieces_on_threads_of_its_own() {
         let p = pending_compute(0x5EED_C1A1);
         p.demand.lock().unwrap().preload_thread = 1;
         let before = BUILDING.with(|b| b.replace(Some(p.clone())));
         let here = std::thread::current().id();
+        let key = Arc::as_ptr(&p) as usize;
         let jobs: Vec<Job> = (0..6)
             .map(|_| {
                 Box::new(move || {
                     std::thread::sleep(std::time::Duration::from_millis(20));
-                    usize::from(std::thread::current().id() == here)
+                    let current = std::thread::current();
+                    let own = current.id() == here || current.name() == Some("xcl-pso-piece");
+                    let parent = BUILDING.with(|b| b.borrow().as_ref().is_some_and(|b| Arc::as_ptr(b) as usize == key));
+                    usize::from(own && parent)
                 }) as Job
             })
             .collect();
-        let on_here = build_pieces(jobs);
+        let on_own = build_pieces(jobs, 0);
         BUILDING.with(|b| *b.borrow_mut() = before);
-        assert_eq!(on_here, vec![1; 6], "every piece on the backlog worker's thread");
+        assert_eq!(on_own, vec![1; 6], "every piece on the backlog worker's thread or its own helpers");
+    }
+
+    /// `build_scoped` gives every index once, in order, on as many threads as it may.
+    #[test]
+    fn scoped_piece_builds_return_every_result_in_order() {
+        let threads = Mutex::new(HashSet::new());
+        let built = build_scoped(16, 4, |i| {
+            threads.lock().unwrap().insert(std::thread::current().id());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            i * 3
+        });
+        assert_eq!(built, (0..16).map(|i| i * 3).collect::<Vec<_>>());
+        assert!(threads.lock().unwrap().len() <= 4);
+        assert_eq!(build_scoped(3, 1, |i| i), [0, 1, 2]);
+        assert!(build_scoped(0, 8, |i| i).is_empty());
     }
 
     /// A piece whose build panics fails (0), on the caller's thread or a helper's, and the
@@ -12561,7 +12622,7 @@ mod backlog_tests {
                 }) as Job
             })
             .collect();
-        assert_eq!(build_pieces(jobs), [1, 0, 3, 0, 5, 0, 7, 0]);
+        assert_eq!(build_pieces(jobs, 0), [1, 0, 3, 0, 5, 0, 7, 0]);
     }
 
     /// Work from the backlog as its workers do (a translated one goes back for its build): the

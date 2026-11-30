@@ -5397,8 +5397,8 @@ fn env_count(v: Option<&str>, default: usize, min: usize, max: usize) -> usize {
     v.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(default).clamp(min, max)
 }
 
-/// A counting semaphore: background driver compiles of big programs at once (`most` 0: the
-/// `huge_pso_concurrency` of the environment; `wanted_most` 0: `huge_pso_wanted_concurrency`).
+/// A counting semaphore: background driver compiles of big programs at once (`most` 0:
+/// `big_compiles_at_once`; `wanted_most` 0: the same for a wanted one).
 struct Slots {
     n: Mutex<usize>,
     cv: std::sync::Condvar,
@@ -5421,12 +5421,42 @@ impl Slots {
     }
 
     fn most(&self) -> usize {
-        if self.most == 0 { huge_pso_concurrency() } else { self.most }
+        if self.most == 0 { big_compiles_at_once(false) } else { self.most }
     }
 
     fn wanted_most(&self) -> usize {
-        if self.wanted_most == 0 { huge_pso_wanted_concurrency() } else { self.wanted_most }
+        if self.wanted_most == 0 { big_compiles_at_once(true) } else { self.wanted_most }
     }
+}
+
+/// Big (`huge_pso_bytes` to `GIANT_DRIVER_COMPILE`) driver compiles at once in the background
+/// (`wanted`: with a bind waiting for one). `XCL_HUGE_PSO_CONCURRENCY` and
+/// `XCL_HUGE_PSO_WANTED_CONCURRENCY` fix these numbers when either one is set. Otherwise there is
+/// one compile for every `BIG_COMPILE_COMMIT` of commit left over DXC's reserve, up to the
+/// compile threads, and never fewer than 1 and 2. A wanted compile gets one more slot than the
+/// background ones. With 20 GiB of commit free a retail title's 300 KB light-proxy, clearcoat and
+/// material-heavy mesh pipelines (2.5 - 3.6 s each in an NVIDIA driver) went one at a time, two
+/// when a bind waited.
+fn big_compiles_at_once(wanted: bool) -> usize {
+    use crate::gpu::recomp::dxc;
+    static FIXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let fixed = *FIXED.get_or_init(|| {
+        std::env::var_os("XCL_HUGE_PSO_CONCURRENCY").is_some() || std::env::var_os("XCL_HUGE_PSO_WANTED_CONCURRENCY").is_some()
+    });
+    let base = if wanted { huge_pso_wanted_concurrency() } else { huge_pso_concurrency() };
+    if fixed {
+        return base;
+    }
+    big_slots(base, wanted, dxc::commit_free(), dxc::memory_reserve(), BIG_COMPILE_COMMIT, dxc::compile_threads())
+}
+
+/// The commit one big driver compile is given room for: the 3 GB the class waits for to start
+/// (`big_compile_headroom`), half of it once it runs.
+const BIG_COMPILE_COMMIT: u64 = 3 << 29;
+
+fn big_slots(base: usize, wanted: bool, free: Option<u64>, reserve: u64, each: u64, threads: usize) -> usize {
+    let room = free.map_or(0, |free| (free.saturating_sub(reserve) / each.max(1)).min(threads as u64) as usize);
+    base.max(room + usize::from(wanted))
 }
 
 pub(super) struct SlotGuard(&'static Slots);
@@ -5677,6 +5707,69 @@ pub(super) fn big_compile_commit_free(need: u64) -> bool {
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     unsafe { GlobalMemoryStatusEx(&mut m) == 0 || m.ullAvailPageFile >= need }
+}
+
+/// The driver compiles of a split program's pieces (`largest`: the biggest one's DXIL) that go
+/// on at once: up to `compile_threads`, as many as the commit left over `dxc::memory_reserve`
+/// has room for at `piece_headroom` each, and one when that is not known.
+pub(crate) fn piece_builds_at_once(count: usize, largest: usize) -> usize {
+    use crate::gpu::recomp::dxc;
+    pieces_at_once(count, dxc::compile_threads(), dxc::commit_free(), dxc::memory_reserve(), piece_headroom(largest))
+}
+
+fn pieces_at_once(count: usize, threads: usize, free: Option<u64>, reserve: u64, each: u64) -> usize {
+    let room = free.map_or(1, |free| (free.saturating_sub(reserve) / each.max(1)).min(usize::MAX as u64) as usize);
+    room.min(count).min(threads).max(1)
+}
+
+/// The commit one piece's driver compile may take, with room to spare: a retail title's biggest
+/// program's nine pieces (108 KB of DXIL each on average) took 897 MiB of commit at their peak
+/// built at once on an NVIDIA driver, 586 MiB one after another (~40 MiB for each one more).
+fn piece_headroom(dxil_len: usize) -> u64 {
+    (128u64 << 20).max(dxil_len as u64 * 1024)
+}
+
+#[cfg(test)]
+mod big_slot_tests {
+    use super::*;
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn big_compiles_follow_the_commit_left_over_the_reserve() {
+        let each = BIG_COMPILE_COMMIT;
+        // 20 GiB free, 6 GiB reserved: nine at 1.5 GiB each, ten with a bind waiting
+        assert_eq!(big_slots(1, false, Some(20 * GIB), 6 * GIB, each, 31), 9);
+        assert_eq!(big_slots(2, true, Some(20 * GIB), 6 * GIB, each, 31), 10);
+        // the compile threads cap it
+        assert_eq!(big_slots(1, false, Some(200 * GIB), 6 * GIB, each, 15), 15);
+        // short of commit, or not known: one and two, as before
+        assert_eq!(big_slots(1, false, Some(7 * GIB), 6 * GIB, each, 31), 1);
+        assert_eq!(big_slots(2, true, Some(7 * GIB), 6 * GIB, each, 31), 2);
+        assert_eq!(big_slots(1, false, None, 6 * GIB, each, 31), 1);
+        assert_eq!(big_slots(2, true, None, 6 * GIB, each, 31), 2);
+    }
+}
+
+#[cfg(test)]
+mod piece_width_tests {
+    use super::*;
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn piece_builds_follow_the_commit_left_over_the_reserve() {
+        let each = piece_headroom(0);
+        // room for three over the reserve, of nine pieces on sixteen threads
+        assert_eq!(pieces_at_once(9, 16, Some(6 * GIB + 3 * each), 6 * GIB, each), 3);
+        // plenty of commit: the pieces, then the threads
+        assert_eq!(pieces_at_once(9, 16, Some(64 * GIB), 2 * GIB, each), 9);
+        assert_eq!(pieces_at_once(40, 16, Some(64 * GIB), 2 * GIB, each), 16);
+        // under the reserve, or not known: one at a time, never none
+        assert_eq!(pieces_at_once(9, 16, Some(GIB), 6 * GIB, each), 1);
+        assert_eq!(pieces_at_once(9, 16, None, 6 * GIB, each), 1);
+        assert_eq!(pieces_at_once(0, 16, Some(64 * GIB), 0, each), 1);
+        // a bigger piece needs more of it
+        assert!(piece_headroom(4 << 20) > piece_headroom(0));
+    }
 }
 
 #[cfg(test)]
