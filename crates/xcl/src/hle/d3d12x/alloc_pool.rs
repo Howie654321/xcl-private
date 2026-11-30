@@ -1588,16 +1588,9 @@ fn commit_reset(
 mod tests {
     use super::*;
 
-    /// Whether this thread is outside `STATE`. Tests run in parallel and take `STATE` too, so a
-    /// failed `try_lock` alone may be another test's: wait for that one to let go. A lock this
-    /// thread holds is never let go.
+    /// Whether this thread is outside `STATE` (`lock_is_free`: other tests take it too).
     fn state_is_free() -> bool {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            if STATE.try_lock().is_ok() { return true; }
-            if std::time::Instant::now() >= deadline { return false; }
-            std::thread::yield_now();
-        }
+        crate::hle::d3d12x::lock_is_free(|| STATE.try_lock().is_ok())
     }
 
     /// When a title list goes, the segments that recorded its put-off dispatches on its own

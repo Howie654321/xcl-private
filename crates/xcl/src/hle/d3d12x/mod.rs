@@ -304,6 +304,23 @@ pub unsafe extern "system" fn D3D12ConfigureVirtualMemoryX(config: *const c_void
     S_OK
 }
 
+/// Tests: whether a process-wide lock is free of this thread (`try_lock` succeeds). The tests run
+/// in parallel and take the same locks, so one failed `try_lock` may be another test's: retry for
+/// up to 2 s. A lock this thread holds is never let go.
+#[cfg(test)]
+fn lock_is_free(try_lock: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if try_lock() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

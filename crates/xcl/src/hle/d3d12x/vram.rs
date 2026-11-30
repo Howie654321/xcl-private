@@ -3620,8 +3620,8 @@ mod tests {
 
     impl Drop for MutationOwner {
         fn drop(&mut self) {
-            assert!(TRACKED_SRV_WRITES.try_lock().is_ok(), "strong owner dropped under WRITE");
-            assert!(TRACKED_SRVS.try_lock().is_ok(), "strong owner dropped under tracker lock");
+            assert!(crate::hle::d3d12x::lock_is_free(|| TRACKED_SRV_WRITES.try_lock().is_ok()), "strong owner dropped under WRITE");
+            assert!(crate::hle::d3d12x::lock_is_free(|| TRACKED_SRVS.try_lock().is_ok()), "strong owner dropped under tracker lock");
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -3682,7 +3682,7 @@ mod tests {
                 assert_eq!(entry.resource, 0x6010);
                 assert!(SHARED_VIEW_EPOCHS.try_lock().is_err(), "epoch was not held outermost");
                 assert!(TRACKED_SRV_WRITES.try_lock().is_err(), "WRITE was not held for mutation");
-                assert!(TRACKED_SRVS.try_lock().is_ok(), "tracker lock crossed mutation");
+                assert!(crate::hle::d3d12x::lock_is_free(|| TRACKED_SRVS.try_lock().is_ok()), "tracker lock crossed mutation");
                 17
             },
         );
@@ -3791,7 +3791,7 @@ mod tests {
             &candidates,
             |slot, generation| {
                 assert!(SHARED_VIEW_EPOCHS.try_lock().is_err(), "lease escaped the batch epoch");
-                assert!(TRACKED_SRV_WRITES.try_lock().is_ok(), "WRITE was taken while leasing owners");
+                assert!(crate::hle::d3d12x::lock_is_free(|| TRACKED_SRV_WRITES.try_lock().is_ok()), "WRITE was taken while leasing owners");
                 lease_calls.push((slot, generation));
                 (slot != d).then(|| {
                     let snapshot = snapshots[&slot];
@@ -3801,7 +3801,7 @@ mod tests {
             |slots| {
                 observations += 1;
                 assert!(TRACKED_SRV_WRITES.try_lock().is_err(), "raw words were observed outside WRITE");
-                assert!(TRACKED_SRVS.try_lock().is_ok(), "tracker lock crossed raw observation");
+                assert!(crate::hle::d3d12x::lock_is_free(|| TRACKED_SRVS.try_lock().is_ok()), "tracker lock crossed raw observation");
                 assert_eq!(slots, &[(70, 0), (70, 1), (70, 2), (70, 4)]);
                 let mut changed_c = snapshots[&c].words;
                 changed_c[6] ^= 1;
@@ -3810,7 +3810,7 @@ mod tests {
             |valid| {
                 assert!(SHARED_VIEW_EPOCHS.try_lock().is_err(), "batch mutation escaped its epoch");
                 assert!(TRACKED_SRV_WRITES.try_lock().is_err(), "batch mutation escaped WRITE");
-                assert!(TRACKED_SRVS.try_lock().is_ok(), "tracker lock crossed batch mutation");
+                assert!(crate::hle::d3d12x::lock_is_free(|| TRACKED_SRVS.try_lock().is_ok()), "tracker lock crossed batch mutation");
                 assert_eq!(valid.iter().map(|entry| entry.entry.resource).collect::<Vec<_>>(), vec![0xA010, 0xE010]);
                 // Touch both strong-owner references: the batch exposes only validated owners.
                 assert!(valid.iter().all(|entry| Arc::ptr_eq(&entry.resource.0, &entry.heap.0)));
@@ -4752,7 +4752,7 @@ mod tests {
         let first = device_retire_state(first_key);
         let second = device_retire_state(second_key);
         let first_guard = first.lock().unwrap();
-        assert!(RETIRE.try_lock().is_ok(), "one device's driver turn must not hold the retirement registry");
+        assert!(crate::hle::d3d12x::lock_is_free(|| RETIRE.try_lock().is_ok()), "one device's driver turn must not hold the retirement registry");
         assert!(second.try_lock().is_ok(), "one device must not serialize another device's retirement work");
 
         let removed = RETIRE.lock().unwrap().as_mut().unwrap().remove(&first_key).unwrap();

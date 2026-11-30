@@ -7701,7 +7701,7 @@ mod tests {
         let n = (*(this as *mut ReentrantGenerationPso)).refs.fetch_sub(1, Ordering::Relaxed) - 1;
         let probe = (*(this as *mut ReentrantGenerationPso)).release_outside_lists;
         if n == 0 && !probe.is_null() {
-            (*probe).store(LISTS.try_lock().is_ok(), Ordering::Release);
+            (*probe).store(crate::hle::d3d12x::lock_is_free(|| LISTS.try_lock().is_ok()), Ordering::Release);
         }
         n as u32
     }

@@ -1752,7 +1752,7 @@ mod tests {
             (*(this as *mut Object)).refs.fetch_add(1, Ordering::Relaxed) + 1
         }
         unsafe extern "system" fn release(this: *mut c_void) -> u32 {
-            RELEASE_REENTERED.fetch_or(HEAP_LIFETIMES.try_lock().is_ok(), Ordering::Relaxed);
+            RELEASE_REENTERED.fetch_or(crate::hle::d3d12x::lock_is_free(|| HEAP_LIFETIMES.try_lock().is_ok()), Ordering::Relaxed);
             (*(this as *mut Object)).refs.fetch_sub(1, Ordering::Relaxed) - 1
         }
         unsafe extern "system" fn get_device(_this: *mut c_void, _iid: *const windows::core::GUID, _out: *mut *mut c_void) -> windows::core::HRESULT {
@@ -1854,7 +1854,7 @@ mod tests {
         unsafe extern "system" fn retain(_this: *mut c_void) -> u32 { 1 }
         unsafe extern "system" fn create_uav(_this: *mut c_void, resource: *mut c_void, _counter: *mut c_void, _desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             // The adopted device hook can re-enter descriptor bookkeeping.
-            UNLOCKED.fetch_and(GLOBAL.try_lock().is_ok(), Ordering::Relaxed);
+            UNLOCKED.fetch_and(crate::hle::d3d12x::lock_is_free(|| GLOBAL.try_lock().is_ok()), Ordering::Relaxed);
             CALLS.fetch_add(1, Ordering::Relaxed);
             if resource.is_null() {
                 let k = (at.ptr - 0x1000) / 32 - crate::gpu::recomp::MEM_HEAP_BASE as usize;
@@ -2678,7 +2678,7 @@ mod tests {
             ty: D3D12_DESCRIPTOR_HEAP_TYPE,
         ) {
             LOCKS_FREE.fetch_and(
-                GLOBAL.try_lock().is_ok() && GLOBAL_SAMPLER.try_lock().is_ok() && HEAPS.try_lock().is_ok(),
+                crate::hle::d3d12x::lock_is_free(|| GLOBAL.try_lock().is_ok() && GLOBAL_SAMPLER.try_lock().is_ok() && HEAPS.try_lock().is_ok()),
                 Ordering::Relaxed,
             );
             CALLS.lock().unwrap().push((n, dst.ptr as u64, src.ptr as u64, ty.0));
@@ -2775,7 +2775,7 @@ mod tests {
             (*this.cast::<Object>()).refs.fetch_sub(1, Ordering::Relaxed) - 1
         }
         unsafe extern "system" fn copy_simple(_this: *mut c_void, n: u32, dst: D3D12_CPU_DESCRIPTOR_HANDLE, src: D3D12_CPU_DESCRIPTOR_HANDLE, ty: D3D12_DESCRIPTOR_HEAP_TYPE) {
-            LOCKS_FREE.store(GLOBAL.try_lock().is_ok() && GLOBAL_SAMPLER.try_lock().is_ok() && HEAPS.try_lock().is_ok(), Ordering::Relaxed);
+            LOCKS_FREE.store(crate::hle::d3d12x::lock_is_free(|| GLOBAL.try_lock().is_ok() && GLOBAL_SAMPLER.try_lock().is_ok() && HEAPS.try_lock().is_ok()), Ordering::Relaxed);
             let call = CALLS.fetch_add(1, Ordering::Relaxed);
             assert_eq!(
                 (n, dst.ptr, src.ptr, ty),

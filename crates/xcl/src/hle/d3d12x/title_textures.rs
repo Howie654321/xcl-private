@@ -7300,7 +7300,7 @@ pub(super) mod tests {
         let first = queue_upload_state(first_key);
         let second = queue_upload_state(second_key);
         let first_guard = first.lock().unwrap();
-        assert!(ON_QUEUE.try_lock().is_ok(), "one queue must not hold the upload registry");
+        assert!(crate::hle::d3d12x::lock_is_free(|| ON_QUEUE.try_lock().is_ok()), "one queue must not hold the upload registry");
         assert!(second.try_lock().is_ok(), "one queue must not serialize another queue's uploads");
 
         let removed = ON_QUEUE.lock().unwrap().remove(&first_key).unwrap();
