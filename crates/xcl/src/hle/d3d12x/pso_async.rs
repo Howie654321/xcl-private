@@ -2781,7 +2781,6 @@ impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
             if !ok && self.evicted.state(token).is_some_and(|state| !state.terminal()) {
                 let _ = self.evicted.finish(token, EvictedBuildState::Poisoned);
             }
-            if self.receipts.retire(&record.token) { reconciled += 1 }
             // Receipt, build, and ledger locks never overlap. Exact matching makes this safe
             // after address or bounded-slot reuse, and retryable failures remain nonterminal.
             if self.evicted.state(token).is_some_and(EvictedBuildState::terminal) {
@@ -2790,6 +2789,9 @@ impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
                 }
                 let _ = self.evicted.retire(token);
             }
+            // The receipt goes last: a reconcile that no longer finds it (another thread's took
+            // it) can count on the build's token and the eviction record being settled already.
+            if self.receipts.retire(&record.token) { reconciled += 1 }
         }
         let removed = {
             let mut attempts = self.attempts.lock().unwrap();
