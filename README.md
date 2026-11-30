@@ -317,7 +317,8 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   require a first-use compile during play.
 - For compute shaders that XCL can split, the runtime first tries the saved driver blob for
   the whole shader. A usable blob lets the GPU run it in one dispatch. If the blob is missing
-  or the driver rejects it, XCL builds the split pieces.
+  or the driver rejects it, XCL builds the split pieces. Startup preparation builds that whole
+  blob, and builds the pieces only when the whole cannot be built or kept.
 - A split program first seen through `ExecuteIndirect` is also kept in
   `used-indirect-split.txt` beside the DXIL cache. A later `--pipelines --used-only` pass still
   builds its direct-dispatch pieces and whole fallback, and additionally saves both its pieces and

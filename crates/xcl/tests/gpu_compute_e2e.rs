@@ -308,12 +308,34 @@ fn offline_split_compute_pipeline_is_reused_by_a_second_process() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// A title's preparation worker (`XCL_PRECOMPILE_PARENT`) leaves the whole form of a split
-/// program in the driver cache besides its pieces: the title needs it at a split program's first
-/// ExecuteIndirect, and builds it there itself when it is missing.
+/// A startup worker keeps one ABI whole for a split program. A fresh runtime process can load
+/// and dispatch it without preparing the pieces.
 #[test]
-fn a_preparation_worker_also_builds_a_split_programs_whole_form() {
+fn a_preparation_worker_keeps_a_split_programs_abi_whole() {
     use std::{fs, process::Command};
+    use std::collections::BTreeSet;
+    use xcl::gpu::recomp::pso::{console_to_dxil_in, Stage};
+    const TEST: &str = "a_preparation_worker_keeps_a_split_programs_abi_whole";
+    const SPLIT_LIMIT: &str = "16";
+    let blob = console_cs(&guarded_adds(), 2 << 1 | 1 << 7, [32, 1, 1]);
+    // Translate with the worker's split settings in a separate process, so other tests
+    // do not inherit them. Derive the expected artifacts independently of the build loop.
+    if let Some(driver) = std::env::var_os("XCL_TEST_SPLIT_DRIVER_FILES") {
+        let windows = std::env::var("XCL_TEST_SPLIT_DRIVER_WINDOWS").unwrap().parse().unwrap();
+        let split_wave64 = std::env::var("XCL_TEST_SPLIT_DRIVER_WAVE64").unwrap() == "1";
+        let c = console_to_dxil_in(&blob, Stage::Compute, 0, split_wave64, windows).unwrap();
+        assert!(c.samplers.is_empty());
+        let chain = c.dispatch_chain.unwrap();
+        assert!(chain.pieces.len() >= 2);
+        let expected = format!("{:016x}-{:x}-0.pso", xcl::gpu::shader::fnv64(&c.dxil), c.dxil.len());
+        let actual: BTreeSet<_> = fs::read_dir(driver).unwrap().map(|entry| {
+            let entry = entry.unwrap();
+            assert!(entry.file_type().unwrap().is_file() && entry.metadata().unwrap().len() > 0);
+            entry.file_name().into_string().unwrap()
+        }).collect();
+        assert_eq!(actual, BTreeSet::from([expected]));
+        return;
+    }
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     if xcl::gpu::recomp::dxc::location().is_err() {
         runner::skip_test("no DXC");
@@ -323,39 +345,59 @@ fn a_preparation_worker_also_builds_a_split_programs_whole_form() {
         runner::skip_test("no wave32 GPU");
         return;
     }
+    if xcl::hle::d3d12x::backend() != xcl::hle::d3d12x::Backend::Real {
+        return runner::skip_test("no real D3D12 device");
+    }
+    let windows = xcl::gpu::recomp::pso::mem_windows();
+    let worker_windows = windows & !(xcl::gpu::recomp::HEAP_WINDOWS | xcl::gpu::recomp::HEAP_FLAT);
+    let split_wave64 = if runner::wave64_supported() == Ok(true) { "0" } else { "1" };
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let dir = std::env::temp_dir().join(format!("xcl-worker-whole-{}-{nonce}", std::process::id()));
     let input = dir.join("input");
     let cache = dir.join("cache");
     fs::create_dir_all(&input).unwrap();
-    fs::write(input.join("split.bin"), console_cs(&split_program(), 2 << 1 | 1 << 7, [32, 1, 1])).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_xcl"))
-        .arg("shaders")
-        .arg(&input)
-        .args(["--precompile", "--pipelines", "--windows", "1"])
-        .env("XCL_DXIL_CACHE", &cache)
-        .env("XCL_DIRECT_DXIL", "1")
-        .env("XCL_DIRECT_SPLIT_INSTRUCTIONS", "12")
-        .env("XCL_PSO_DISK_CACHE", "1")
-        // as `pipelines_in_workers` starts it: this test is its parent
-        .env("XCL_PRECOMPILE_PARENT", std::process::id().to_string())
-        .output()
-        .unwrap();
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(out.status.success(), "{text}
-{}", String::from_utf8_lossy(&out.stderr));
-    let files: Vec<_> = fs::read_dir(cache.join("driver")).unwrap().flatten().map(|e| e.path()).collect();
-    let is_piece = |p: &std::path::Path| {
-        p.extension().is_some_and(|e| e == "pso") && p.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".chain.pso"))
+    fs::write(input.join("split.bin"), blob).unwrap();
+    let run_worker = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_xcl"))
+            .arg("shaders")
+            .arg(&input)
+            .args(["--precompile", "--pipelines", "--windows", &worker_windows.to_string()])
+            .env("XCL_DXIL_CACHE", &cache)
+            .env("XCL_DIRECT_DXIL", "1")
+            .env("XCL_DIRECT_SPLIT_INSTRUCTIONS", SPLIT_LIMIT)
+            .env("XCL_PSO_DISK_CACHE", "1")
+            .env("XCL_PIPELINE_MAX_KB", "0")
+            .env("XCL_PRECOMPILE_PARENT", std::process::id().to_string())
+            .output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+        text
     };
-    let pieces = files.iter().filter(|p| is_piece(p)).count();
-    let whole = files.iter().filter(|p| p.extension().is_some_and(|e| e == "pso") && !is_piece(p)).count();
-    assert!(pieces >= 2, "a blob for each split piece: {files:?}\n{text}");
-    assert_eq!(whole, 1, "one blob for the whole form: {files:?}\n{text}");
-    assert!(text.contains(&format!("pipelines made on the GPU {}, refused 0", pieces + whole)), "the whole form was not built: {text}");
-    assert_eq!(files.len(), pieces + whole, "only a blob for each piece and the whole form: {files:?}
-{text}");
-    assert!(files.iter().all(|p| p.metadata().unwrap().len() > 0));
+    let cold = run_worker();
+    assert!(cold.contains("pipelines made on the GPU 1, refused 0"), "{cold}");
+    assert!(cold.contains("pipelines loaded from the driver cache 0"), "{cold}");
+    let driver = cache.join("driver");
+    let child = |filter: &str, variable: &str, value: &std::ffi::OsStr, child_cache: &std::path::Path| {
+        let check = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", filter, "--nocapture"])
+            .env(variable, value)
+            .env("XCL_TEST_SPLIT_DRIVER_WINDOWS", windows.to_string())
+            .env("XCL_TEST_SPLIT_DRIVER_WAVE64", split_wave64)
+            .env("XCL_DXIL_CACHE", child_cache)
+            .env("XCL_DIRECT_DXIL", "1")
+            .env("XCL_DIRECT_SPLIT_INSTRUCTIONS", SPLIT_LIMIT)
+            .env("XCL_PSO_DISK_CACHE", "1")
+            .output().unwrap();
+        assert!(check.status.success() && String::from_utf8_lossy(&check.stdout).contains("1 passed"),
+            "{}\n{}", String::from_utf8_lossy(&check.stdout), String::from_utf8_lossy(&check.stderr));
+    };
+    child(TEST, "XCL_TEST_SPLIT_DRIVER_FILES", driver.as_os_str(), &dir.join("expected"));
+    let warm = run_worker();
+    assert!(warm.contains("previously verified native compute pipelines 1")
+        || warm.contains("pipelines loaded from the driver cache 1"), "{warm}");
+    assert!(warm.contains("fresh GPU pipeline creations 0"), "{warm}");
+    child(TEST, "XCL_TEST_SPLIT_DRIVER_FILES", driver.as_os_str(), &dir.join("expected"));
+    child("split_compute_prefers_the_offline_whole_pipeline", "XCL_TEST_WHOLE_CASE", std::ffi::OsStr::new("hit"), &cache);
     let _ = fs::remove_dir_all(&dir);
 }
 
