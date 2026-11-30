@@ -622,36 +622,69 @@ fn geometry_mode_validates() {
     }
 }
 
-/// Exhaustive bit-exact check of the IEEE-754 bit-manipulation formula used by
-/// `lower_mem::uf_small_bits` for all 10-bit (mb=5) and 11-bit (mb=6) float inputs.
 #[test]
-fn uf_small_ieee_bit_math_matches_exact_formula() {
-    for mb in [5u32, 6u32] {
-        let p = 1u32 << mb;
-        let mmask = p - 1;
-        let mshift = 23 - mb;
-        let den_scale = f32::from_bits(if mb == 6 { 0x3580_0000 } else { 0x3600_0000 });
-        for v in 0..(1u32 << (mb + 5)) {
-            let e = v >> mb;
-            let m = v & mmask;
-            // Reference formula (matching HLSL `uf_small`)
-            let fm = (m as f32) / (p as f32);
-            let ref_f = if e == 31 {
-                f32::from_bits(if m != 0 { 0x7FC0_0000 } else { 0x7F80_0000 })
-            } else if e == 0 {
-                fm * (-14.0f32).exp2()
-            } else {
-                ((e as f32) - 15.0).exp2() * (1.0 + fm)
-            };
-            // Exact IEEE bit math
-            let got_bits = if e == 31 {
-                if m != 0 { 0x7FC0_0000 } else { 0x7F80_0000 }
-            } else if e == 0 {
-                ((m as f32) * den_scale).to_bits()
-            } else {
-                ((e + 112) << 23) | (m << mshift)
-            };
-            assert_eq!(got_bits, ref_f.to_bits(), "mb={mb} v={v:#x} (e={e} m={m})");
+fn format_components_fit_one_aligned_dword() {
+    use crate::gpu::recomp::emit::{buf_format_info, BUF_FORMATS};
+    for (i, name) in BUF_FORMATS.iter().enumerate() {
+        let info = buf_format_info(i);
+        let mut offset = 0;
+        for component in 0..(info & 7) {
+            let width = (info >> (8 + 6 * component)) & 63;
+            assert!((offset & 31) + width <= 32, "{name} component {component}");
+            if ((info >> 3) & 7) < 4 {
+                assert!(width <= 16, "{name} normalized/scaled width {width}");
+            }
+            offset += width;
+        }
+    }
+}
+
+#[test]
+fn gpu_direct_packed_float_loads_are_bit_exact() {
+    use crate::gpu::recomp::{dxc, runner::{self, KernelState}};
+    if runner::adapter().is_err() || runner::wave32_supported() != Ok(true) || dxc::location().is_err() {
+        return runner::skip_test("no GPU / DXC / wave32");
+    }
+    let code = prog(&[("BUFFER_LOAD_FORMAT_XYZW", "ENC_MUBUF", &[("VDATA", 4), ("VADDR", 0), ("SRSRC", 3), ("SOFFSET", 128), ("OFFEN", 1)], None)]);
+    let dxil = runner::direct_kernel(&code, false).unwrap();
+    super::validate::validate(&dxil).unwrap();
+    let mut state = KernelState::default();
+    let selectors = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    state.sgpr[12..16].copy_from_slice(&[0, 0, 128, selectors | 36 << 12]);
+    for (lane, regs) in state.vgpr.iter_mut().enumerate() {
+        regs[0] = lane as u32 * 4;
+    }
+    let reference = |v: u32, mantissa: u32| {
+        let e = v >> mantissa;
+        let m = v & ((1 << mantissa) - 1);
+        match e {
+            31 if m != 0 => 0x7fc0_0000,
+            31 => f32::INFINITY.to_bits(),
+            0 => ((m as f32) * 2.0f32.powi(-14 - mantissa as i32)).to_bits(),
+            _ => ((e + 112) << 23) | (m << (23 - mantissa)),
+        }
+    };
+    for base in (0..2048u32).step_by(32) {
+        let mem: Vec<_> = (base..base + 32)
+            .map(|v| v | ((2047 - v) << 11) | ((v & 1023) << 22))
+            .collect();
+        let result = runner::run(&dxil, &state, &mem).unwrap();
+        for i in 0..32 {
+            let v = base + i as u32;
+            let expected = [reference(v, 6), reference(2047 - v, 6), reference(v & 1023, 5)];
+            assert_eq!(result.vgpr[i][4..7], expected, "input {v}");
+        }
+    }
+    // The same dynamic descriptor also takes the common scaled conversion
+    // path. Exercise negative signed values and unsigned values above i16::MAX.
+    let mem: Vec<_> = (0..32u32).map(|i| 0x8000_0000 | (0xffff - i)).collect();
+    for (fmt, signed) in [(9, false), (10, true)] {
+        state.sgpr[15] = selectors | fmt << 12;
+        let result = runner::run(&dxil, &state, &mem).unwrap();
+        for (lane, &word) in mem.iter().enumerate() {
+            let raw = word as u16;
+            let expected = if signed { f32::from(raw as i16) } else { f32::from(raw) };
+            assert_eq!(result.vgpr[lane][4], expected.to_bits(), "format {fmt}, lane {lane}");
         }
     }
 }
