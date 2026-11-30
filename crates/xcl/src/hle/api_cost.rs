@@ -22,8 +22,17 @@ pub enum Call {
     Submit,
     /// PresentX, or a present of the fallback's at a console method
     Present,
-    /// a present's wait for the copy of the frame before
+    /// a present's wait for the copy of the frame before (this one and the parts below run
+    /// inside `Present`, or inside `Submit` when the fallback presents on a submission)
     PresentCopyWait,
+    /// a present's wait for the one before it (`PresentX`'s lock and the presenter's)
+    PresentLockWait,
+    /// a present's copy (or composite) of the frame, recorded and submitted
+    PresentRecord,
+    /// the swap chain's Present (DXGI holds it while the frames before it are queued)
+    PresentSwap,
+    /// a present's wait for the copy of a frame dump (`XCL_FRAME_DUMP`, `XCL_DUMP_TARGETS`)
+    PresentDumpWait,
     WaitFrameEvent,
     /// the title's blocking waits for a fence (SetEventOnCompletion without an event)
     FenceWait,
@@ -48,7 +57,7 @@ pub enum Call {
     ListLifecycle,
 }
 
-pub const CALLS: [(Call, &str); 20] = [
+pub const CALLS: [(Call, &str); 24] = [
     (Call::PlacedTexture, "placed textures"),
     (Call::PlacedBuffer, "placed buffers"),
     (Call::PhysicalPages, "physical page calls"),
@@ -58,6 +67,10 @@ pub const CALLS: [(Call, &str); 20] = [
     (Call::Submit, "ExecuteCommandLists"),
     (Call::Present, "presents"),
     (Call::PresentCopyWait, "waits of a present for the last frame's copy"),
+    (Call::PresentLockWait, "waits of a present for the one before"),
+    (Call::PresentRecord, "copies of a present recorded and submitted"),
+    (Call::PresentSwap, "swap chain Presents"),
+    (Call::PresentDumpWait, "waits of a present for a frame dump's copy"),
     (Call::WaitFrameEvent, "WaitFrameEventX"),
     (Call::FenceWait, "blocking fence waits"),
     (Call::FenceSettle, "copies back settled at fence looks"),
@@ -74,7 +87,16 @@ pub const CALLS: [(Call, &str); 20] = [
 /// Calls that nest inside another timed call and must not be added into the submitting thread's
 /// non-overlapping completed-call total.
 pub const fn is_sub_call(call: Call) -> bool {
-    matches!(call, Call::PresentCopyWait | Call::PipelineWait | Call::ViewWant)
+    matches!(
+        call,
+        Call::PresentCopyWait
+            | Call::PresentLockWait
+            | Call::PresentRecord
+            | Call::PresentSwap
+            | Call::PresentDumpWait
+            | Call::PipelineWait
+            | Call::ViewWant
+    )
 }
 
 /// Coherent single-writer `(count, ns)` counter pair protected by a seqlock generation
@@ -317,6 +339,22 @@ mod tests {
         assert!(!line.contains("untimed"), "{line}");
         assert!(is_sub_call(Call::PresentCopyWait) && is_sub_call(Call::PipelineWait) && is_sub_call(Call::ViewWant));
         assert!(!is_sub_call(Call::Submit) && !is_sub_call(Call::DrawRecord) && !is_sub_call(Call::FenceWait));
+    }
+
+    #[test]
+    fn the_parts_of_a_present_are_not_counted_twice() {
+        // (they run inside `Present`, or inside `Submit` on the fallback's presents)
+        let before = [(0u64, 0u64); CALLS.len()];
+        let mut now = before;
+        now[Call::Present as usize] = (60, 50_000);
+        now[Call::PresentLockWait as usize] = (120, 1_000);
+        now[Call::PresentRecord as usize] = (60, 20_000);
+        now[Call::PresentSwap as usize] = (60, 25_000);
+        now[Call::PresentDumpWait as usize] = (1, 2_000);
+        let line = submitter_summary_line(&now, &before, 2000).unwrap();
+        assert!(line.contains("60 copies of a present recorded and submitted in 20 ms"), "{line}");
+        assert!(line.contains("60 swap chain Presents in 25 ms"), "{line}");
+        assert!(line.ends_with("; completed 50 ms (window 2000 ms)"), "{line}");
     }
 
     #[test]
