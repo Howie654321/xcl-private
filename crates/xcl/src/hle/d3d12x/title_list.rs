@@ -390,12 +390,6 @@ pub(super) fn drop_segment(wrapper: *mut c_void, pc: *mut c_void) {
     }
 }
 
-/// The closed PC command lists `wrapper` keeps for reuse.
-#[cfg(test)]
-pub(super) fn spares_for_test(wrapper: *mut c_void) -> Vec<usize> {
-    SEGMENTS.lock().unwrap().as_ref().and_then(|m| m.get(&(wrapper as usize))).map_or(Vec::new(), |b| b.spares.clone())
-}
-
 /// The closed list `stand` takes the place of `failed`, a list of `wrapper`'s recording whose
 /// Close failed: submitted, `failed` would remove the device, and no Reset opens it again. It is
 /// kept only to be released with the wrapper (the primary is that anyway); a failed primary makes

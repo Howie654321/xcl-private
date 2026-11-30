@@ -635,11 +635,6 @@ fn plan_with(barriers: &mut Vec<[u32; 8]>, direct: bool, in_step: &mut Vec<u64>,
 /// Copies of a stencil plane into its twin, and of a twin into its plane.
 static STENCIL_COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Copies of stencil planes into their twins, and of twins into their planes, so far.
-pub(super) fn stencil_copies() -> (u64, u64) {
-    (STENCIL_COPIES[0].load(Ordering::Relaxed), STENCIL_COPIES[1].load(Ordering::Relaxed))
-}
-
 /// The stencil twin of `o`'s buffer and the buffer the two are copied through, when it has both.
 fn stencil_twin_if_made(o: &Object) -> Option<(ID3D12Resource, ID3D12Resource)> {
     let inner = o.cell.inner.lock().unwrap();
