@@ -328,7 +328,7 @@ fn translate_on_this_thread(
     }
     // With LDS, a removed rendezvous can also order guest memory and larger slots
     // would cut into the guest LDS. Keep its existing exchange schedule.
-    let masks = if compute && split && std::env::var_os("XCL_X64_ALL_MASKS").is_none()
+    let masks = if (compute || matches!(entry, Entry::Mesh(_))) && split && std::env::var_os("XCL_X64_ALL_MASKS").is_none()
         && !cfg.insts.iter().any(real_lds_access) {
         super::mask_exchange::plan(&cfg)
     } else { Default::default() };
