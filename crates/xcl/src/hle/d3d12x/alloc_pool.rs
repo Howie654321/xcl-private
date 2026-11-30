@@ -958,7 +958,10 @@ pub(super) fn forget_list(list: usize) {
 /// only after native Reset succeeds. No pool lock is held across the driver call.
 pub fn reset_list(list: usize, alloc: usize, ty: i32, reset: impl FnOnce(usize) -> HRESULT) -> HRESULT {
     let backing = current(alloc);
-    let hr = reset(backing);
+    let hr = {
+        let _in_reset = super::late_release::InListReset::enter();
+        reset(backing)
+    };
     if hr < 0 || !enabled() || alloc == 0 {
         return hr;
     }
@@ -2259,8 +2262,10 @@ mod tests {
         assert!(reset, "the reserved backing is put aside instead of Reset");
         assert_eq!(reset_list(list, alloc, -1, |backing| {
             assert_eq!(backing, next);
+            assert!(crate::hle::d3d12x::late_release::in_list_reset(), "the native Reset runs with the guard set");
             0
         }), 0);
+        assert!(!crate::hle::d3d12x::late_release::in_list_reset(), "and it is cleared after");
         let second = begin_submit(&[list as *mut c_void]).unwrap().execution_possible();
 
         first.finish_with_mark(0x71, &fence, 3);

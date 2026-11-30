@@ -4162,7 +4162,10 @@ unsafe extern "system" fn cl_reset(this: *mut c_void, allocator: *mut c_void, in
         std::mem::transmute(orig_fn(this, pc_slot!("ID3D12GraphicsCommandList", "Reset")));
     let prepared = super::bind::PreparedNativePipeline::new(initial_state as usize);
     let resolved = prepared.raw();
-    let hr = f(this, allocator, resolved as *mut c_void);
+    let hr = {
+        let _in_reset = super::late_release::InListReset::enter();
+        f(this, allocator, resolved as *mut c_void)
+    };
     preserve_vtable(this, ext);
     if hr >= 0 {
         if !super::title_textures::is_own_work() && !super::present::presenting() {
