@@ -3800,17 +3800,18 @@ unsafe fn execute_indirect_snapshot(
     }
     // a split compute program's one Dispatch-only command runs its chain (`dispatch_chain`)
     if compute && max == 1 && count_buf == 0 && signature.dispatch_only().is_some() {
-        let chained = indirect_address(args, args_off_title, args_off).map_or(Ok(false), |address| {
+        use super::real::dispatch_chain::Indirect;
+        let chained = indirect_address(args, args_off_title, args_off).map_or(Ok(Indirect::Whole), |address| {
             super::real::dispatch_chain::execute_indirect(list, raw_pso, pso, with(this, |s| s.allocator), address,
                 |root| bind_abi_with_root_resolved(this, list, raw_pso, pso, false, root, [0; 3], None, 0).map(|_| ()))
         });
         match chained {
-            Ok(true) => {
+            Ok(Indirect::Ran) => {
                 ei_work(this, dispatches, super::targets::RAN);
                 count(DISPATCHES);
                 return;
             }
-            Ok(false) => {}
+            Ok(Indirect::Whole) => {}
             Err(e) => {
                 ei_work(this, dispatches, super::targets::SKIPPED);
                 count(DISPATCHES_SKIPPED);
