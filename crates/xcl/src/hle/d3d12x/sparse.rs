@@ -12713,7 +12713,9 @@ mod tests {
             *v.s.pinned.entry(pool).or_default() += 1;
             v.s.source_decommitted_in(c, TILE);
             assert_ne!(VirtualFree(c as *mut c_void, TILE, MEM_DECOMMIT), 0);
-            v.s.flush_parked();
+            // (no title queues to wait for: flush_parked would wait for the queues other tests
+            // are retiring meanwhile, and keep nothing yet)
+            v.s.flush_parked_for(&[], &[], false);
             assert_eq!((v.s.kept.get(&w), v.s.mirrored), (Some(&pool), 1));
             v.s.mirror_cap = 1;
             v.commit(0, 1);
