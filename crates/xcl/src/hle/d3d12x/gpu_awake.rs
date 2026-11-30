@@ -30,7 +30,7 @@ const AMD_VENDOR_ID: u32 = 0x1002;
 const ACTIVE_WINDOW_MS: u64 = 250;
 /// Sleep interval while the title is idle (no submit within `ACTIVE_WINDOW_MS`).
 const IDLE_SLEEP_MS: u64 = 4;
-/// Fence wait slice so `stop()` or device removal is noticed promptly.
+/// Fence wait slice so `stop_and_wait` or device removal is noticed promptly.
 const WAIT_SLICE_MS: u32 = 100;
 /// Bounded drain timeout on clean shutdown before dropping D3D12 objects.
 const SHUTDOWN_DRAIN_MS: u32 = 500;
@@ -86,6 +86,23 @@ fn configured_mode() -> Mode {
 
 static STARTED: OnceLock<()> = OnceLock::new();
 static STOP: AtomicBool = AtomicBool::new(false);
+/// The heartbeat thread is in `run_worker` (cleared on every way out of it: `Running`).
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct Running;
+
+impl Running {
+    fn start() -> Self {
+        RUNNING.store(true, Ordering::Release);
+        Running
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.store(false, Ordering::Release);
+    }
+}
 static LAST_SUBMIT_MS: AtomicU64 = AtomicU64::new(0);
 
 fn epoch_ms() -> u64 {
@@ -100,9 +117,25 @@ pub(super) fn note_activity() {
     LAST_SUBMIT_MS.store(epoch_ms(), Ordering::Relaxed);
 }
 
-/// Signal the background heartbeat thread to stop cleanly.
-pub(super) fn stop() {
+/// Stop the background heartbeat thread and wait (at most `timeout`) until it has drained its
+/// dispatches and left: before `real::end_title` suspends the threads, which would otherwise
+/// freeze it with work in flight on its queue. True when no heartbeat runs any more.
+pub(super) fn stop_and_wait(timeout: Duration) -> bool {
     STOP.store(true, Ordering::Release);
+    if !RUNNING.load(Ordering::Acquire) {
+        return true;
+    }
+    let t0 = Instant::now();
+    while RUNNING.load(Ordering::Acquire) && t0.elapsed() < timeout {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let stopped = !RUNNING.load(Ordering::Acquire);
+    if stopped {
+        crate::xlog_info!("D3D12.X: GPU keep-awake heartbeat stopped and drained ({} ms)", t0.elapsed().as_millis());
+    } else {
+        crate::xlog_warn!("D3D12.X: GPU keep-awake heartbeat still running after {} ms", timeout.as_millis());
+    }
+    stopped
 }
 
 /// Start the GPU keep-awake heartbeat thread if enabled by `XCL_GPU_AWAKE` (auto-enabled on AMD
@@ -310,6 +343,7 @@ unsafe fn init_state(device: &ID3D12Device) -> Result<HeartbeatState, String> {
 }
 
 fn run_worker(device: ID3D12Device, vendor_id: u32) {
+    let _running = Running::start();
     let state = match super::title_textures::own_work(|| unsafe { init_state(&device) }) {
         Ok(s) => s,
         Err(e) => {
@@ -401,6 +435,35 @@ mod tests {
         assert!(!should_enable(Mode::Off, AMD_VENDOR_ID));
         assert!(should_enable(Mode::On, 0x10DE));
         assert!(should_enable(Mode::On, 0x8086));
+    }
+
+    /// `stop_and_wait` returns at once with no heartbeat, and with one waits until the worker
+    /// has seen `STOP` and left (`Running` cleared on its way out).
+    #[test]
+    fn stop_and_wait_waits_for_the_worker_to_leave() {
+        STOP.store(false, Ordering::Release);
+        let t0 = Instant::now();
+        assert!(stop_and_wait(Duration::from_secs(5)), "nothing runs");
+        assert!(t0.elapsed() < Duration::from_millis(100), "no wait without a worker");
+
+        STOP.store(false, Ordering::Release);
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _running = Running::start();
+            entered_tx.send(()).unwrap();
+            while !STOP.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // its drain, after STOP
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        entered.recv().unwrap();
+        let t0 = Instant::now();
+        assert!(stop_and_wait(Duration::from_secs(5)), "the worker left");
+        assert!(t0.elapsed() >= Duration::from_millis(50), "waited for its drain");
+        assert!(!RUNNING.load(Ordering::Acquire));
+        worker.join().unwrap();
+        STOP.store(false, Ordering::Release);
     }
 
     #[test]

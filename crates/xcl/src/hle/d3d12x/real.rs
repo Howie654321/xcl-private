@@ -4972,6 +4972,9 @@ pub fn end_title(code: u32) -> ! {
             crate::eh::end_process_now(code as i32);
         });
         let watchdog = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap_or(0);
+        // XCL's keep-awake heartbeat stops and drains its own queue before the threads are
+        // suspended, which would freeze it with dispatches in flight (a wait slice and its drain)
+        super::gpu_awake::stop_and_wait(std::time::Duration::from_millis(700));
         crate::log::flush();
         // the title's threads stop first: with its fences at the maximum a running title thinks
         // the GPU is done and resets command allocators the GPU still runs (Fortnite: a device
