@@ -1377,6 +1377,32 @@ fn compute_movrel_uses_program_max_vgpr_and_masks_m0() {
 }
 
 #[test]
+fn compute_omits_rodata_without_s_getpc() {
+    use super::kernel::{translate_entry_rodata, Entry};
+    use crate::gpu::recomp::CsInterface;
+    let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1 };
+    let ko = KernelOptions { wave64: false, split: false, mem_windows: 2, sampler_base: 0 };
+    let rodata = vec![(0x40u32, vec![0x7AB1_E000u32, 0x7AB1_E001, 0xBF81_0000])];
+
+    let no_getpc = prog(&[
+        ("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 4), ("SBASE", 0), ("OFFSET", 0), ("SOFFSET", 125)], None),
+        ("S_ENDPGM", "ENC_SOPP", &[], None),
+    ]);
+    let with_ro = translate_entry_rodata(&no_getpc, ko, Entry::Compute(cs.clone()), &rodata).unwrap().dxil;
+    let without_ro = translate_entry_rodata(&no_getpc, ko, Entry::Compute(cs.clone()), &[]).unwrap().dxil;
+    assert_eq!(with_ro, without_ro, "compute shader without s_getpc_b64 must not emit xcl_rodata probes");
+
+    let with_getpc = prog(&[
+        ("S_GETPC_B64", "ENC_SOP1", &[("SDST", 0)], None),
+        ("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 4), ("SBASE", 0), ("OFFSET", 0x40), ("SOFFSET", 125)], None),
+        ("S_ENDPGM", "ENC_SOPP", &[], None),
+    ]);
+    let kept = translate_entry_rodata(&with_getpc, ko, Entry::Compute(cs.clone()), &rodata).unwrap().dxil;
+    let empty = translate_entry_rodata(&with_getpc, ko, Entry::Compute(cs), &[]).unwrap().dxil;
+    assert_ne!(kept, empty, "compute shader with s_getpc_b64 must keep xcl_rodata probes");
+}
+
+#[test]
 fn dot8_u32_u4_unclamped_lowers_to_dot4_add_u8_packed() {
     use crate::gpu::recomp::{dxc, runner};
     const V: u64 = 256;

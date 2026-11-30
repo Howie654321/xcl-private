@@ -373,6 +373,24 @@ impl Lw {
         Ok(())
     }
 
+    /// An independent run of compares under the same EXEC. No intervening operand
+    /// reads a pending destination. Both halves exchange the words in guest order.
+    pub(super) fn batch_ballot(&mut self, dst: super::lower::Dst, cond: Value, last: bool) {
+        let word = self.s.wave_ballot(cond)[0];
+        self.pending_masks.push((dst, word));
+        if last {
+            let mut pending = std::mem::take(&mut self.pending_masks);
+            let words: Vec<_> = pending.iter().map(|&(_, w)| w).collect();
+            let other = self.exchange_n(&words);
+            for ((dst, own), partner) in pending.drain(..).zip(other) {
+                let lo = self.sel(self.upper, partner, own);
+                let hi = self.sel(self.upper, own, partner);
+                self.write64(&dst, lo, hi);
+            }
+            self.pending_masks = pending;
+        }
+    }
+
     /// The halves meet with nothing to exchange.
     fn meet_only(&mut self) {
         match self.partner {

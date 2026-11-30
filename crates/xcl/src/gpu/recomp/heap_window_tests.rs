@@ -171,6 +171,51 @@ void main(uint l : SV_GroupThreadID) {
     }
 }
 
+/// Both scalar reads have a known-zero high base word and a dynamic low word.
+#[test]
+fn flat_zero_high_reads_share_the_high_one_case() {
+    use crate::gpu::{dxil::{kernel, validate}, rdna2::encode};
+    use super::{CsInterface, HEAP_FLAT, HEAP_WINDOWS, IO_UMA_BASE_HI, KERNEL_SGPRS};
+
+    let ins = |n, enc, fields: &[(&str, u64)]| encode(n, enc, fields, None).unwrap();
+    let code = [
+        ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 3), ("SSRC0", 128)]),
+        ins("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 8), ("SBASE", 1), ("OFFSET", 8), ("SOFFSET", 125)]),
+        ins("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 9), ("SBASE", 1), ("OFFSET", 12), ("SOFFSET", 125)]),
+        ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 8)]),
+        ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 9)]),
+        ins("GLOBAL_STORE_DWORDX2", "ENC_FLAT_GLBL", &[("ADDR", 0), ("DATA", 2), ("SADDR", 0)]),
+        ins("S_ENDPGM", "ENC_SOPP", &[]),
+    ].concat();
+    let cs = CsInterface { threads: [1; 3], user_sgprs: 3, tid_components: 1, ..Default::default() };
+    let opt = kernel::KernelOptions { wave64: false, split: false, mem_windows: HEAP_WINDOWS | HEAP_FLAT | 16, sampler_base: 0 };
+    let dxil = kernel::translate_compute(&code, opt, &cs).unwrap().dxil;
+    validate::validate(&dxil).unwrap();
+    let dis = validate::disassemble(&dxil).unwrap();
+    assert_eq!(dis.matches("sub i32 1, %").count(), 1, "share one runtime window calculation");
+
+    if super::runner::wave32_supported() != Ok(true) {
+        return super::runner::skip_test("no wave32");
+    }
+    let mut io = vec![0; KERNEL_SGPRS];
+    let input: Vec<_> = (100..116).collect();
+    io[0] = 32; // destination at mem[8..10] in window zero
+    for base in [0u32, 1, 2, 4, u32::MAX - 14, u32::MAX - 13, u32::MAX] {
+        io[1] = base;
+        io[IO_UMA_BASE_HI] = base;
+        for lo in [0u32, u32::MAX - 11, u32::MAX - 3] {
+            io[2] = lo;
+            let mem = super::runner::dispatch(&dxil, [1; 3], &io, &input).unwrap();
+            let expected = [8, 12].map(|offset| {
+                let (address, carry) = lo.overflowing_add(offset);
+                if carry && 1u32.wrapping_sub(base) >= 16 { return 0; }
+                input.get(address as usize / 4).copied().unwrap_or(0)
+            });
+            assert_eq!(mem[8..10], expected, "base {base:#x}, lo {lo:#x}");
+        }
+    }
+}
+
 fn gpu_kernel_ready() -> bool {
     if super::runner::adapter().is_err() {
         super::runner::skip_test("no GPU");
@@ -185,6 +230,75 @@ fn gpu_kernel_ready() -> bool {
         return false;
     }
     true
+}
+
+/// Exercise both V# windows with distinct memory and keep the SMEM byte-limit
+/// semantics at partial dwords, wrapped offsets, and out-of-UMA code constants.
+#[test]
+fn gpu_smem_flat_descriptor_windows_and_limits() {
+    use crate::gpu::dxil::kernel::{translate_entry_rodata, Entry, KernelOptions};
+    use crate::gpu::rdna2::encode;
+    use super::{CODE_ADDRESS_HI, HEAP_FLAT, HEAP_WINDOWS};
+
+    if !gpu_kernel_ready() {
+        return;
+    }
+    let mut code = Vec::new();
+    for (dst, imm) in [(20, 0), (24, 16)] {
+        code.extend(encode("S_BUFFER_LOAD_DWORDX4", "ENC_SMEM",
+            &[("SBASE", 4), ("SDATA", dst), ("OFFSET", imm), ("SOFFSET", 4)], None).unwrap());
+    }
+    code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+    let arena = crate::gpu::uma::Uma::with_windows(4, 1 << 20).unwrap();
+    let uma = (arena.window(0).0 as u64 >> 32) as u32;
+    let word = |w: u32, a: u32| 1000 * (1 + w) + a / 4;
+    for w in 0..4 {
+        let base = arena.window(w as usize).0 as *mut u32;
+        for i in 0..64 {
+            unsafe { base.add(i).write(word(w, 4 * i as u32)); }
+        }
+    }
+    let opt = KernelOptions { wave64: true, split: super::runner::split_wave64(), mem_windows: 4 | HEAP_FLAT | HEAP_WINDOWS, sampler_base: 0 };
+    let table = [(64, vec![101, 102, 103, 104])];
+    for data in [&[][..], &table[..]] {
+        let dxil = translate_entry_rodata(&code, opt, Entry::Kernel, data).unwrap().dxil;
+        crate::gpu::dxil::validate::validate(&dxil).unwrap();
+        let guarded = KernelOptions { mem_windows: 4 | HEAP_WINDOWS, ..opt };
+        let reference = translate_entry_rodata(&code, guarded, Entry::Kernel, data).unwrap().dxil;
+        for (lo, hi, off, nr, stride) in [
+            (64u32, 0, 0u32, 1u32, 0u32),        // partial first dword is valid
+            (64, uma + 1, 0, 3, 3),               // stride * records = 9
+            (u32::MAX - 3, uma, 8, 21, 0),         // carry selects window one
+            (64, uma, u32::MAX - 3, 5, 0),         // later byte offsets wrap below lim
+            (u32::MAX - 11, uma, u32::MAX - 3, 64, 0), // second load carries twice
+            (u32::MAX - 7, uma, u32::MAX - 3, 64, 0), // vector straddles 4 GiB
+            (64, uma + 4, 0, 64, 0),              // outside the heap
+            (64, CODE_ADDRESS_HI, 0, 5, 0),        // code constants still obey lim
+        ] {
+            let mut st = super::runner::KernelState::default();
+            st.sgpr[4] = off;
+            st.sgpr[8..11].copy_from_slice(&[lo, hi | stride << 16, nr]);
+            let out = super::runner::run_in_arena(&dxil, &st, &arena).unwrap();
+            let expected = super::runner::run_in_arena(&reference, &st, &arena).unwrap();
+            assert_eq!(out.sgpr[20..28], expected.sgpr[20..28], "flat/guarded parity");
+            let limit = if stride == 0 { nr } else { nr.wrapping_mul(stride) };
+            for (dst, imm) in [(20, 0), (24, 16)] {
+                let ea = ((hi as u64) << 32) + lo as u64 + off as u64 + imm as u64;
+                let high = (ea >> 32) as u32;
+                let w = if high == 0 { 0 } else { high.wrapping_sub(uma) };
+                for i in 0..4 {
+                    // A raw vector component beyond the 4 GiB view boundary is
+                    // checked against the same adapter's guarded result above.
+                    let Some(a) = ((ea as u32) & !3).checked_add(i * 4) else { continue };
+                    let in_range = off.wrapping_add(imm + i * 4) < limit;
+                    let expected = if !in_range { 0 }
+                        else if high == CODE_ADDRESS_HI && !data.is_empty() && (64..80).contains(&a) { table[0].1[((a - 64) / 4) as usize] }
+                        else if w < 4 && a < 256 { word(w, a) } else { 0 };
+                    assert_eq!(out.sgpr[dst + i as usize], expected, "hi {hi:#x}, lo {lo:#x}, off {off:#x}, imm {imm}, i {i}");
+                }
+            }
+        }
+    }
 }
 
 fn atomic_int64_on_heap_supported() -> bool {

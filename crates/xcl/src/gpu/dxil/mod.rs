@@ -19,6 +19,7 @@ pub mod coverage;
 pub mod graphics;
 pub mod kernel;
 mod lanes;
+mod mask_exchange;
 pub mod lower;
 mod lower_geom;
 mod lower_gfx;
@@ -36,6 +37,7 @@ pub mod reload;
 pub mod shader;
 pub mod ssa;
 pub mod validate;
+mod waterfall;
 
 #[cfg(test)]
 mod compact_tests;

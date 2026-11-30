@@ -411,13 +411,16 @@ impl Lw {
                 return vec![z; n];
             }
             let w = self.rd(super::lower::VAR_WIN);
+            let guard = guard.filter(|&g| self.s.m.const_u64(g) != Some(1));
+            let high = self.flat_read_high.filter(|&(window, _)| window == w && guard.is_none());
+            let carry_case = high.filter(|&(_, hi)| matches!(hi, Value::Inst(_))).map(|(_, hi)| (hi, self.high_one_slot()));
             let inside = self.cmpc(Pred::ULt, w, self.mems.len() as u32);
-            let ok = match guard {
-                Some(g) if self.s.m.const_u64(g) != Some(1) => self.and(g, inside),
-                _ => inside,
-            };
-            let w = self.sel(ok, w, z);
-            let i = self.addc(w, crate::gpu::recomp::MEM_HEAP_BASE);
+            let ok = if let Some(g) = guard { self.and(g, inside) } else { inside };
+            let safe = self.sel(ok, w, z);
+            let i = self.addc(safe, crate::gpu::recomp::MEM_HEAP_BASE);
+            if let (Some((hi, (valid1, slot1))), Value::Inst(test), Value::Inst(slot)) = (carry_case, inside, i) {
+                self.s.m.flat_reads.push(super::module::FlatRead { hi, test, slot, valid1, slot1 });
+            }
             let m = self.s.heap_raw_buffer_uav(i, coherent);
             let vals = f(self, m);
             debug_assert_eq!(vals.len(), n);
@@ -459,6 +462,10 @@ impl Lw {
         self.with_mem_raw_loads(guard, &[(a, mask)])
     }
     fn mem_ld_chunks(&mut self, base_aligned: Value, count: u32) -> Vec<Value> {
+        let loads = self.dword_chunks(base_aligned, count);
+        self.with_mem_raw_loads(None, &loads)
+    }
+    fn dword_chunks(&mut self, base_aligned: Value, count: u32) -> Vec<(Value, u8)> {
         let mut loads = Vec::new();
         let mut done = 0u32;
         while done < count {
@@ -468,7 +475,7 @@ impl Lw {
             loads.push((at, mask));
             done += chunk;
         }
-        self.with_mem_raw_loads(None, &loads)
+        loads
     }
     /// `mem.Store(a & ~3, v)`
     pub fn mem_st(&mut self, a: Value, v: Value) {
@@ -1164,6 +1171,48 @@ impl Lw {
 
     // ------------------------------------------------------------ SMEM
 
+    /// The descriptor and its two possible read windows are common subexpressions
+    /// across scalar loads from the same SSA descriptor. Select on the low add's
+    /// carry only after computing both safe slots (including the high-zero alias).
+    fn scalar_flat_read(&mut self, hi: Value, carry: Value, aligned: Value, count: u32, limit: Value, coherent: bool) -> (Vec<Value>, Value) {
+        let z = self.c(0);
+        let uma = self.uma_base();
+        let distance = self.sub(hi, uma);
+        let null_hi = self.cmpc(Pred::Eq, hi, 0);
+        let w0 = self.sel(null_hi, z, distance);
+        // hi is the low 16 bits of V# word one: hi + 1 cannot alias high zero.
+        let w1 = self.addc(distance, 1);
+        let cases = [w0, w1].map(|w| {
+            let valid = self.cmpc(Pred::ULt, w, self.mems.len() as u32);
+            let slot = self.sel(valid, w, z);
+            let slot = self.addc(slot, crate::gpu::recomp::MEM_HEAP_BASE);
+            (valid, slot)
+        });
+        let [(ok0, slot0), (ok1, slot1)] = cases;
+        let slot = self.sel(carry, slot1, slot0);
+        let m = self.s.heap_raw_buffer_uav(slot, coherent);
+        let mut vals = Vec::with_capacity(count as usize);
+        for (at, mask) in self.dword_chunks(aligned, count) {
+            vals.extend(self.s.raw_load(m, at, mask));
+        }
+        if self.rodata.iter().any(|b| !b.1.is_empty()) {
+            // Code constants may replace a read even outside the UMA windows.
+            let w = self.sel(carry, w1, w0);
+            self.wr(super::lower::VAR_WIN, w);
+            let valid = self.sel(carry, ok1, ok0);
+            for v in &mut vals {
+                *v = self.sel(valid, *v, z);
+            }
+            (self.rodata_loads(aligned, vals), limit)
+        } else {
+            // No unsigned byte offset is less than zero. A zero limit masks all
+            // dwords of an invalid window with the ordinary SMEM bounds check.
+            let lim0 = self.sel(ok0, limit, z);
+            let lim1 = self.sel(ok1, limit, z);
+            (vals, self.sel(carry, lim1, lim0))
+        }
+    }
+
     pub fn smem(&mut self, d: &Decoded, name: &str) -> LResult<()> {
         if name == "s_memtime" || name == "s_memrealtime" {
             let sdata = Self::field(d, "SDATA");
@@ -1188,7 +1237,13 @@ impl Lw {
             let (d0, d1, d2) = (self.sreg(sbase), self.sreg(sbase + 1), self.sreg(sbase + 2));
             let k = self.c(imm);
             let off = self.add(k, soff);
-            self.buffer_window(d0, d1, &[Ea::U(k), Ea::U(soff)], false);
+            // When imm and soff are both nonzero, their sum can itself carry.
+            // Keep the full address calculation for those loads.
+            let flat = self.heap_mem.filter(|_| self.heap_flat && self.windowed()
+                && (imm == 0 || self.s.m.const_u64(soff) == Some(0)));
+            if flat.is_none() {
+                self.buffer_window(d0, d1, &[Ea::U(k), Ea::U(soff)], false);
+            }
             let st = self.lshrc(d1, 16);
             let st = self.andc(st, 0x3FFF);
             let sz = self.cmpc(Pred::Eq, st, 0);
@@ -1196,10 +1251,15 @@ impl Lw {
             let lim = self.sel(sz, d2, lim);
             let base = self.add(d0, off);
             let base_aligned = self.andc(base, !3);
-            let raw = self.mem_ld_chunks(base_aligned, count);
-            // (a V# on the constant data in the code: only with windows, where its high
-            // dword tells it from the title's memory)
-            let raw = if self.windowed() { self.rodata_loads(base_aligned, raw) } else { raw };
+            let (raw, lim) = if let Some(coherent) = flat {
+                let hi = self.andc(d1, 0xffff);
+                let carry = self.cmp(Pred::ULt, base, d0);
+                self.scalar_flat_read(hi, carry, base_aligned, count, lim, coherent)
+            } else {
+                let raw = self.mem_ld_chunks(base_aligned, count);
+                let raw = if self.windowed() { self.rodata_loads(base_aligned, raw) } else { raw };
+                (raw, lim)
+            };
             let z = self.c(0);
             (0..count)
                 .map(|i| {

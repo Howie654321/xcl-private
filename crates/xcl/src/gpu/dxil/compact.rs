@@ -553,11 +553,12 @@ pub fn plan(cfg: &Cfg, lw: &Lw) -> Option<Plan> {
                 let sampler = lw.static_samplers.get(&d.pc);
                 key.push(sampler.is_some() as u64);
                 key.extend(sampler.into_iter().flatten().map(|&w| w as u64));
+                key.push(match lw.mask_batch_end.get(&d.pc) { None => 0, Some(false) => 1, Some(true) => 2 });
                 // what `Lw::write_mask` asks of this address, for any register a mask can go to
                 if let Some(&l) = lw.whole_live.get(&d.pc) {
                     let sdwa = ext_encoding(d).and_then(|e| crate::gpu::rdna2::field_value(e, &d.words, "SDST"));
-                    let to = crate::gpu::rdna2::sgpr_uses(d).1.into_iter().chain([106]).chain(sdwa);
-                    key.extend(to.filter(|&r| r < 126).map(|r| (l >> r) as u64 & 3));
+                    let to = crate::gpu::rdna2::sgpr_uses(d).1.into_iter().chain([106, 126]).chain(sdwa);
+                    key.extend(to.filter(|&r| r <= 126).map(|r| (l >> r) as u64 & 3));
                 }
                 key.push(lw.ps_masks.get(&d.pc).map_or(0, |&f| f as u64 + 1));
                 if d.inst.name == "S_GETPC_B64" {

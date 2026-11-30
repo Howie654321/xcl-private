@@ -326,8 +326,23 @@ fn translate_on_this_thread(
     if gfx && !crate::gpu::recomp::graphics_reductions(&cfg.insts, &leaders, o.wave64).reads.is_empty() {
         return Err("graphics whole-wave reduction needs the HLSL path".into());
     }
-    let mut lw = Lw::new(&cfg.insts, &leaders, o, &entry);
-    lw.rodata = rodata;
+    let waterfall_ssamp = super::waterfall::collapse(&mut cfg);
+    // With LDS, a removed rendezvous can also order guest memory and larger slots
+    // would cut into the guest LDS. Keep its existing exchange schedule.
+    let masks = if (compute || matches!(entry, Entry::Mesh(_))) && split && std::env::var_os("XCL_X64_ALL_MASKS").is_none()
+        && !cfg.insts.iter().any(real_lds_access) {
+        super::mask_exchange::plan(&cfg)
+    } else { Default::default() };
+    let mut lw = Lw::new_with_slot(&cfg.insts, &leaders, o, &entry, masks.words);
+    lw.whole_live.extend(masks.demand);
+    lw.mask_batch_end = masks.batch_end;
+    lw.waterfall_ssamp = waterfall_ssamp;
+    // In non-kernel entries, constant data after the program is only reachable via `s_getpc_b64`
+    // (which supplies `CODE_ADDRESS_HI`). Without `s_getpc_b64`, probing every loaded dword against
+    // `xcl_rodata` is dead code (~15% IR bloat on large wave32 compute shaders).
+    if kernel || cfg.insts.iter().any(|d| d.inst.name == "S_GETPC_B64") {
+        lw.rodata = rodata;
+    }
     let uses_lds = lw.lds.is_some();
     let res = lw.res;
     let io = lw.init.io.expect("the I/O buffer");
@@ -641,6 +656,10 @@ impl Lw {
     /// [`Lw::finish`]. #1426's block walk (`translate_on_this_thread`) and the recompiler's
     /// per-lane lowering (`recomp::lower_dxil`) both build their `Lw` here.
     pub fn new(insts: &[Decoded], leaders: &BTreeSet<u64>, o: KernelOptions, entry: &Entry) -> Lw {
+        Self::new_with_slot(insts, leaders, o, entry, 1)
+    }
+
+    fn new_with_slot(insts: &[Decoded], leaders: &BTreeSet<u64>, o: KernelOptions, entry: &Entry, batch_words: u32) -> Lw {
         let split = o.wave64 && o.split;
         let kernel = matches!(entry, Entry::Kernel);
         let cs = match entry {
@@ -689,6 +708,8 @@ impl Lw {
             fmt_comp1_cache: HashMap::new(),
             reload: None,
             uma_base_val: None,
+            high_one_slot: None,
+            flat_read_high: None,
             ntmp: 0,
             scratch: None,
             static_samplers: Default::default(),
@@ -732,6 +753,9 @@ impl Lw {
             gfx_half: None,
             whole_live: Default::default(),
             ps_masks: Default::default(),
+            mask_batch_end: Default::default(),
+            waterfall_ssamp: Default::default(),
+            pending_masks: Vec::new(),
             guard_override: None,
             mask_override: None,
             local_masks: false,
@@ -747,7 +771,7 @@ impl Lw {
         // 32 for ds_bpermute), as the HLSL kernel sizes them
         // geometry mode always has the LDS (the ES ring and the GS output)
         let mut uses_lds = matches!(entry, Entry::Geometry(_));
-        let mut slot = 1u32;
+        let mut slot = batch_words.max(1);
         for d in insts {
             let n = d.inst.name;
             if real_lds_access(d) {

@@ -266,6 +266,10 @@ pub struct Lw {
     pub fmt_comp1_cache: HashMap<(Value, Option<u32>), super::lower_mem::FmtComp1>,
     /// cached `IO_UMA_BASE_HI` loaded once in the entry block for multi-window address math
     pub uma_base_val: Option<Value>,
+    /// (valid window, safe heap slot) when the effective address high dword is one.
+    pub high_one_slot: Option<(Value, Value)>,
+    /// The current flat read's window and original effective-address high dword.
+    pub flat_read_high: Option<(Value, Value)>,
     /// temporaries handed out (`lower_mem::VAR_TMP`)
     pub ntmp: u32,
     /// the `s_load_dword*` being lowered repeats an earlier one (`reload`): set by the
@@ -338,6 +342,9 @@ pub struct Lw {
     pub gfx_half: Option<Value>,
     /// split form: SGPRs whole-live after each instruction (`recomp::x64_masks::by_pc`)
     pub whole_live: std::collections::BTreeMap<u64, u128>,
+    pub(super) mask_batch_end: std::collections::BTreeMap<u64, bool>,
+    pub(super) waterfall_ssamp: std::collections::BTreeMap<u64, u64>,
+    pub(super) pending_masks: Vec<(Dst, Value)>,
     /// pixel shaders: compares whose mask needs less than the per-quad form (`recomp::ps_masks`)
     pub ps_masks: std::collections::BTreeMap<u64, crate::gpu::recomp::ps_masks::Form>,
     /// set when an exchange was needed where it is not supported
@@ -1009,13 +1016,17 @@ impl Lw {
     pub fn write_mask(&mut self, dst: &Dst, cond: Value) {
         let a = self.act();
         let c = self.land(a, cond);
+        if let Some(&last) = self.mask_batch_end.get(&self.pc) {
+            self.batch_ballot(*dst, c, last);
+            return;
+        }
         // split form: a mask only ever read lane by lane (or going nowhere, or 0 anyway)
         // needs only this half's word (`recomp::x64_masks`, the HLSL `xcl_x_ballot_local`)
         let local = self.split
             && (self.local_masks
                 || self.s.m.const_u64(cond) == Some(0)
                 || match *dst {
-                    Dst::S(n) => n < 126 && self.whole_live.get(&self.pc).is_some_and(|live| live & (3u128 << n) == 0),
+                    Dst::S(n) => n <= 126 && self.whole_live.get(&self.pc).is_some_and(|live| live & (3u128 << n) == 0),
                     Dst::Null => true,
                     Dst::V(_) => false,
                 });
