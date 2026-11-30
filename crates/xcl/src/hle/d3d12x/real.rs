@@ -5394,8 +5394,8 @@ fn env_count(v: Option<&str>, default: usize, min: usize, max: usize) -> usize {
     v.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(default).clamp(min, max)
 }
 
-/// A counting semaphore: background driver compiles of big programs at once (`most` 0: the
-/// `huge_pso_concurrency` of the environment; `wanted_most` 0: `huge_pso_wanted_concurrency`).
+/// A counting semaphore: background driver compiles of big programs at once (`most` 0:
+/// `big_compiles_at_once`; `wanted_most` 0: the same for a wanted one).
 struct Slots {
     n: Mutex<usize>,
     cv: std::sync::Condvar,
@@ -5418,12 +5418,42 @@ impl Slots {
     }
 
     fn most(&self) -> usize {
-        if self.most == 0 { huge_pso_concurrency() } else { self.most }
+        if self.most == 0 { big_compiles_at_once(false) } else { self.most }
     }
 
     fn wanted_most(&self) -> usize {
-        if self.wanted_most == 0 { huge_pso_wanted_concurrency() } else { self.wanted_most }
+        if self.wanted_most == 0 { big_compiles_at_once(true) } else { self.wanted_most }
     }
+}
+
+/// Big (`huge_pso_bytes` to `GIANT_DRIVER_COMPILE`) driver compiles at once in the background
+/// (`wanted`: with a bind waiting for one). `XCL_HUGE_PSO_CONCURRENCY` and
+/// `XCL_HUGE_PSO_WANTED_CONCURRENCY` fix these numbers when either one is set. Otherwise there is
+/// one compile for every `BIG_COMPILE_COMMIT` of commit left over DXC's reserve, up to the
+/// compile threads, and never fewer than 1 and 2. A wanted compile gets one more slot than the
+/// background ones. With 20 GiB of commit free a retail title's 300 KB light-proxy, clearcoat and
+/// material-heavy mesh pipelines (2.5 - 3.6 s each in an NVIDIA driver) went one at a time, two
+/// when a bind waited.
+fn big_compiles_at_once(wanted: bool) -> usize {
+    use crate::gpu::recomp::dxc;
+    static FIXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let fixed = *FIXED.get_or_init(|| {
+        std::env::var_os("XCL_HUGE_PSO_CONCURRENCY").is_some() || std::env::var_os("XCL_HUGE_PSO_WANTED_CONCURRENCY").is_some()
+    });
+    let base = if wanted { huge_pso_wanted_concurrency() } else { huge_pso_concurrency() };
+    if fixed {
+        return base;
+    }
+    big_slots(base, wanted, dxc::commit_free(), dxc::memory_reserve(), BIG_COMPILE_COMMIT, dxc::compile_threads())
+}
+
+/// The commit one big driver compile is given room for: the 3 GB the class waits for to start
+/// (`big_compile_headroom`), half of it once it runs.
+const BIG_COMPILE_COMMIT: u64 = 3 << 29;
+
+fn big_slots(base: usize, wanted: bool, free: Option<u64>, reserve: u64, each: u64, threads: usize) -> usize {
+    let room = free.map_or(0, |free| (free.saturating_sub(reserve) / each.max(1)).min(threads as u64) as usize);
+    base.max(room + usize::from(wanted))
 }
 
 pub(super) struct SlotGuard(&'static Slots);
@@ -5694,6 +5724,27 @@ fn pieces_at_once(count: usize, threads: usize, free: Option<u64>, reserve: u64,
 /// built at once on an NVIDIA driver, 586 MiB one after another (~40 MiB for each one more).
 fn piece_headroom(dxil_len: usize) -> u64 {
     (128u64 << 20).max(dxil_len as u64 * 1024)
+}
+
+#[cfg(test)]
+mod big_slot_tests {
+    use super::*;
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn big_compiles_follow_the_commit_left_over_the_reserve() {
+        let each = BIG_COMPILE_COMMIT;
+        // 20 GiB free, 6 GiB reserved: nine at 1.5 GiB each, ten with a bind waiting
+        assert_eq!(big_slots(1, false, Some(20 * GIB), 6 * GIB, each, 31), 9);
+        assert_eq!(big_slots(2, true, Some(20 * GIB), 6 * GIB, each, 31), 10);
+        // the compile threads cap it
+        assert_eq!(big_slots(1, false, Some(200 * GIB), 6 * GIB, each, 15), 15);
+        // short of commit, or not known: one and two, as before
+        assert_eq!(big_slots(1, false, Some(7 * GIB), 6 * GIB, each, 31), 1);
+        assert_eq!(big_slots(2, true, Some(7 * GIB), 6 * GIB, each, 31), 2);
+        assert_eq!(big_slots(1, false, None, 6 * GIB, each, 31), 1);
+        assert_eq!(big_slots(2, true, None, 6 * GIB, each, 31), 2);
+    }
 }
 
 #[cfg(test)]
