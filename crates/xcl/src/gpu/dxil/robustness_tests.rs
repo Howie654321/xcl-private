@@ -404,3 +404,32 @@ fn use_of_a_void_value_and_wrong_finish_are_errors() {
     m.ret();
     assert!(m.try_to_bitcode("dxil-ms-dx", "").is_err());
 }
+
+/// In the 32 KiB fallback layout the native barrier borrows the last words of LDS.
+/// Its phase must never be visible through a guest DS read, including in a partial wave.
+#[test]
+fn gpu_native_lds_read_cannot_observe_barrier_state() {
+    use crate::gpu::recomp::{runner, KERNEL_SGPRS};
+    if !crate::gpu::recomp::emit::safe_barrier_wanted() {
+        return;
+    }
+    if runner::wave32_supported() != Ok(true) {
+        return runner::skip_test("no wave32");
+    }
+    let code = prog(&[
+        ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 130), ("VSRC1", 0)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 128)], None),
+        // Distinct addresses for 33 writers. Thread 32 writes the last guest word (8188).
+        ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 255), ("VSRC1", 1)], Some(4 * (8188 - 32))),
+        ("DS_WRITE_B32", "ENC_DS", &[("ADDR", 3), ("DATA0", 0)], None),
+        ("S_BARRIER", "ENC_SOPP", &[], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 255)], Some(4 * 8190)),
+        ("DS_READ_B32", "ENC_DS", &[("VDST", 4), ("ADDR", 3)], None),
+        ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 1), ("DATA", 4), ("SADDR", 0x7D)], None),
+    ]);
+    let cs = CsInterface { threads: [33, 1, 1], tid_components: 1, ..Default::default() };
+    let o = KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+    let k = kernel::translate_compute(&code, o, &cs).unwrap();
+    let out = runner::dispatch(&k.dxil, [1, 1, 1], &[0; KERNEL_SGPRS], &[u32::MAX; 33]).unwrap();
+    assert_eq!(&out[..33], &[32; 33]);
+}
