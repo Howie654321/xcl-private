@@ -6212,10 +6212,18 @@ enum ComputeBuild {
     IndirectChain,
 }
 
+/// On single-GPU D3D12 adapters, `NodeMask = 0` and `NodeMask = 1` both mean node 0.
+/// Canonicalize `1 -> 0` so offline-precompiled driver blobs (`NodeMask = 0`) hit at runtime
+/// when console titles pass `NodeMask = 1`.
+fn canonical_node_mask(node_mask: u32) -> u32 {
+    if node_mask == 1 { 0 } else { node_mask }
+}
+
 unsafe fn compute_container(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE_PIPELINE_STATE_DESC, rs: *mut c_void,
     dxil: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], record: u64, riid: *const GUID,
     ppv: *mut *mut c_void, mode: ComputeBuild) -> (HRESULT, std::time::Duration, bool) {
     let mut copy: D3D12_COMPUTE_PIPELINE_STATE_DESC = std::ptr::read(d);
+    copy.NodeMask = canonical_node_mask(copy.NodeMask);
     copy.pRootSignature = std::mem::transmute::<*mut c_void, std::mem::ManuallyDrop<Option<ID3D12RootSignature>>>(rs);
     copy.CS = bytecode(dxil);
     copy.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
@@ -6413,6 +6421,7 @@ pub(crate) mod driver_cache {
         dxil: &[u8], flags: i32, samplers: &[StaticSampler], node_mask: u32, ext: &str,
     ) -> String {
         let mut base = format!("{:016x}-{:x}-{:x}", crate::gpu::shader::fnv64(dxil), dxil.len(), flags);
+        let node_mask = super::canonical_node_mask(node_mask);
         if node_mask != 0 {
             base += &format!("-n{node_mask:x}");
         }
@@ -9408,6 +9417,7 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
             }
         }
     }
+    let node_mask = canonical_node_mask(node_mask);
     let fc: PsoFn = std::mem::transmute(orig_fn(this, slot_of(this, "CreateComputePipelineState")));
     let mut cdesc = D3D12_COMPUTE_PIPELINE_STATE_DESC::default();
     cdesc.NodeMask = node_mask;
@@ -13643,6 +13653,19 @@ mod map_tests {
         let mut stream = StreamOut::default();
         stream.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK, &4u32);
         assert_eq!(stream_node_mask(&stream_subobjects(&stream.0).unwrap()), 4);
+    }
+
+    #[test]
+    fn node_mask_one_canonicalizes_to_zero_for_driver_cache() {
+        let dxil = b"DXBC_TEST";
+        assert_eq!(
+            driver_cache::name_for_root_node(dxil, 0, false, &[], 0),
+            driver_cache::name_for_root_node(dxil, 0, false, &[], 1),
+        );
+        assert_ne!(
+            driver_cache::name_for_root_node(dxil, 0, false, &[], 0),
+            driver_cache::name_for_root_node(dxil, 0, false, &[], 2),
+        );
     }
 
     #[test]
