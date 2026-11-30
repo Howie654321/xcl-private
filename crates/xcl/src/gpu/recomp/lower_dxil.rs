@@ -143,12 +143,18 @@ impl Sink for DxilIr {
         self.replaced.insert(old, new);
     }
     fn undef(&mut self, var: Var) -> Value {
-        let t = self.ty(var);
-        self.lw.s.m.undef(t)
+        match var {
+            Var::M(_) | Var::Scc => self.lw.s.m.i1c(false),
+            Var::S(_) | Var::V(_) => self.lw.s.m.i32c(0),
+        }
     }
 }
 
 impl Ir for DxilIr {
+    fn marker(&mut self, var: Var) -> Value {
+        let t = self.ty(var);
+        self.lw.s.m.undef(t)
+    }
     fn new_block(&mut self) -> usize {
         // not `Block(0)`: `Lw` keeps writing there (static samplers, scratch) until `finish`
         let b = self.lw.s.m.new_block();
@@ -461,8 +467,12 @@ pub fn compute_with(code: &[u8], cs: &super::CsInterface, o: KernelOptions) -> R
         off += d.len;
         insts.push(d);
     }
-    if insts.len() >= MAX_INSTS {
-        return Err(format!("program too large for the per-lane form ({} instructions >= {MAX_INSTS})", insts.len()));
+    let max_insts = std::env::var("XCL_PER_LANE_MAX_INSTS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(MAX_INSTS);
+    if insts.len() >= max_insts {
+        return Err(format!("program too large for the per-lane form ({} instructions >= {max_insts})", insts.len()));
     }
     crate::gpu::rdna2::resolve_far_jumps(&mut insts);
     if o.wave64 && o.split {
@@ -1038,6 +1048,63 @@ mod tests {
             let dxil = super::compute(&decode(&lines), &cs, false).unwrap();
             let out = runner::dispatch(&dxil, [1, 1, 1], &[], &[0; 32]).unwrap();
             assert_eq!(&out[..32], &[expected; 32], "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn wave32_scalar_words_survive_uniform_joins_and_partial_exec() {
+        if !gpu() { return; }
+        let mut cs = compute_cs();
+        cs.threads = [32, 1, 1];
+        // s6 holds either the result of a comparison or the complement of
+        // launch EXEC. Only lane zero reads it, after the two paths meet.
+        let lines: &[I] = &[
+            ("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 0), ("SSRC1", 128)]),
+            ("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", 3)]),
+            ("V_CMP_EQ_U32", "ENC_VOPC", &[("SRC0", 135), ("VSRC1", 0)]),
+            ("S_MOV_B32", "ENC_SOP1", &[("SDST", 6), ("SSRC0", 106)]),
+            ("S_BRANCH", "ENC_SOPP", &[("SIMM16", 1)]),
+            ("S_NOT_B32", "ENC_SOP1", &[("SDST", 6), ("SSRC0", 126)]),
+            ("S_AND_SAVEEXEC_B32", "ENC_SOP1", &[("SDST", 7), ("SSRC0", 129)]),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 6)]),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 128)]),
+            ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 2), ("DATA", 1), ("SADDR", 125)]),
+            ENDPGM,
+        ];
+        let dxil = super::compute(&decode(lines), &cs, false).unwrap();
+        crate::gpu::dxil::validate::validate(&dxil).unwrap();
+        for (choice, expected) in [(0, 1 << 7), (1, !0x1fffu32)] {
+            let mut io = [0; super::super::KERNEL_SGPRS];
+            io[0] = choice;
+            io[super::super::IO_THREAD_LIMIT[0]] = 13;
+            let out = runner::dispatch(&dxil, [1, 1, 1], &io, &[0xdead_beef; 32]).unwrap();
+            assert_eq!(out[0], expected);
+            assert!(out[1..32].iter().all(|&v| v == 0xdead_beef));
+        }
+    }
+
+    #[test]
+    fn exec_triangle_keeps_inactive_lane_values() {
+        if !gpu() { return; }
+        let mut cs = compute_cs();
+        cs.threads = [32, 1, 1];
+        let lines: &[I] = &[
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 139)]),
+            ("S_AND_SAVEEXEC_B32", "ENC_SOP1", &[("SDST", 7), ("SSRC0", 0)]),
+            ("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", 2)]),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 135)]),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 129)]),
+            ("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 7)]),
+            ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 130), ("VSRC1", 0)]),
+            ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 2), ("DATA", 1), ("SADDR", 125)]),
+            ENDPGM,
+        ];
+        let dxil = super::compute(&decode(lines), &cs, false).unwrap();
+        for mask in [0, 5, u32::MAX] {
+            let out = runner::dispatch(&dxil, [1, 1, 1], &[mask], &[0; 32]).unwrap();
+            for (lane, &value) in out[..32].iter().enumerate() {
+                assert_eq!(value, if (mask >> lane) & 1 == 1 { 7 } else { 11 });
+            }
         }
     }
 

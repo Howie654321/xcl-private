@@ -570,6 +570,9 @@ pub fn sgpr_uses(d: &Decoded) -> (Vec<u64>, Vec<u64>) {
 }
 
 pub fn vgpr_uses(d: &Decoded) -> (Vec<u64>, Vec<u64>) {
+    if d.enc.name == "ENC_MIMG" {
+        return mimg_vgpr_uses(d);
+    }
     let (mut r, mut w) = (Vec::new(), Vec::new());
     for o in d.ienc.operands {
         let Some(f) = o.field else { continue };
@@ -603,6 +606,81 @@ pub fn vgpr_uses(d: &Decoded) -> (Vec<u64>, Vec<u64>) {
     // read-modify-write accumulators
     if matches!(d.inst.name, "V_FMAC_F32" | "V_MAC_F32" | "V_FMAC_LEGACY_F32") {
         r.extend(w.iter().copied());
+    }
+    (r, w)
+}
+
+fn mimg_vgpr_uses(d: &Decoded) -> (Vec<u64>, Vec<u64>) {
+    let f = |n: &str| field_value(d.enc, &d.words, n).unwrap_or(0);
+    let (vdata, dmask, dim) = (f("VDATA"), f("DMASK"), f("DIM") as usize);
+    let (a16, d16) = (f("A16") == 1, f("D16") == 1);
+    let nsa = f("NSA");
+    let nsa_enc = if nsa > 0 { encoding(&format!("MIMG_NSA{nsa}")) } else { None };
+    let addr_reg = |j: u64| -> u64 {
+        match nsa_enc {
+            Some(e) if j > 0 => {
+                let letter = (b'A' + (j - 1).min(25) as u8) as char;
+                field_value(e, &d.words, &format!("VADDR{letter}")).unwrap_or(0)
+            }
+            _ => f("VADDR") + j,
+        }
+    };
+    let name = d.inst.name.to_ascii_lowercase();
+    let base = name.trim_start_matches("image_");
+    let (mut r, mut w) = (Vec::new(), Vec::new());
+    if base == "bvh_intersect_ray" || base == "bvh64_intersect_ray" {
+        let k = if base == "bvh64_intersect_ray" { 2 } else { 1 };
+        let n_addr = k + if a16 { 7 } else { 10 };
+        r.extend((0..n_addr).map(addr_reg));
+        w.extend(vdata..vdata + 4);
+        return (r, w);
+    }
+    let body = [1u64, 2, 3, 3, 2, 3, 3, 4][dim.min(7)];
+    let sampling = base.starts_with("sample") || base.starts_with("gather4");
+    let rest = base.trim_start_matches("sample").trim_start_matches("gather4");
+    let mods: Vec<&str> = if sampling { rest.split('_').filter(|x| !x.is_empty()).collect() } else { Vec::new() };
+    let (has_cl, has_o) = (mods.contains(&"cl"), mods.contains(&"o"));
+    let (has_b, has_c, has_d, has_l) = (
+        mods.contains(&"b"),
+        mods.contains(&"c"),
+        mods.contains(&"d") || mods.contains(&"cd"),
+        mods.contains(&"l"),
+    );
+    let grad_n = if has_d { [1u64, 2, 3, 2, 1, 2, 2, 2][dim.min(7)] } else { 0 };
+    let h = if a16 { 16u32 } else { 32 };
+    let mut shape: Vec<(u32, bool)> = Vec::new();
+    if sampling {
+        if has_o { shape.push((32, true)); }
+        if has_b { shape.push((h, !a16)); }
+        if has_c { shape.push((32, true)); }
+        for _ in 0..2 * grad_n { shape.push((32, true)); }
+        for k in 0..body { shape.push((h, !a16 || (grad_n != 0 && k == 0))); }
+        if has_l { shape.push((h, !a16)); }
+        if has_cl { shape.push((h, !a16)); }
+    } else if base == "get_resinfo" {
+        shape.push((32, true));
+    } else {
+        for _ in 0..body { shape.push((h, !a16)); }
+        if base.ends_with("_mip") { shape.push((h, !a16)); }
+    }
+    let mut cursor = 0u64;
+    for &(width, starts) in &shape {
+        if (width == 32 || starts) && cursor % 2 == 1 {
+            cursor += 1;
+        }
+        cursor += if width == 32 { 2 } else { 1 };
+    }
+    let n_addr = cursor.div_ceil(2);
+    r.extend((0..n_addr).map(addr_reg));
+    let comps = if base.starts_with("gather4") { 4 } else { (dmask & 0xF).count_ones() as u64 };
+    let n_data = if d16 { comps.div_ceil(2) } else { comps };
+    if base.starts_with("store") {
+        r.extend(vdata..vdata + n_data);
+    } else if base.starts_with("atomic") {
+        r.extend(vdata..vdata + n_data);
+        w.extend(vdata..vdata + n_data);
+    } else {
+        w.extend(vdata..vdata + n_data);
     }
     (r, w)
 }

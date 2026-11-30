@@ -464,11 +464,11 @@ impl<I: Ir> Lower<'_, I> {
             "S_FLBIT_I32_B32" | "S_FLBIT_I32_B64" => MaskOp::Flbit,
             _ => return Ok(false),
         };
-        // only where the source is a mask: numbers take the usual path
+        // Native word mode also uses this lowering for numeric SGPRs.
         let b64 = name.ends_with("_B64");
         let has_mask = self.mask_reg(b, s0).is_some()
             || (b64 && !self.wave64 && matches!(s0, 0..=106) && self.mask_reg(b, s0 + 1).is_some());
-        if !has_mask {
+        if !has_mask && !self.scalar_words() {
             return Ok(false);
         }
         let w = if b64 {
