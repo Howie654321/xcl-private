@@ -1,0 +1,137 @@
+# Mirrors the testing feed (queue.json on the `testing-feed` branch) into the Discord channels
+# #nvidia-prs, #amd-prs, #any-prs and #ready-to-merge: one post per PR and channel, edited when its
+# text changes, deleted when the PR leaves the feed or is closed / merged. scripts/discord_mirror.py
+# does the work; only the feed and the list of closed PRs are read, no PR code is checked out.
+#
+# Setup: one repository secret per channel with its Discord webhook URL: DISCORD_WEBHOOK_NVIDIA_PRS,
+# DISCORD_WEBHOOK_AMD_PRS (both required: without them every run does nothing),
+# DISCORD_WEBHOOK_ANY_PRS, DISCORD_WEBHOOK_READY_TO_MERGE (optional). The next run starts posting.
+# Which Discord message is which post is kept on the `discord-mirror-state` branch (a webhook
+# cannot list a channel): do not delete it, or every post is made a second time.
+# Stop: disable this workflow (posts stay up), or first run it by hand with action `remove-all`.
+name: Discord mirror
+
+on:
+  workflow_run:
+    workflows: ["Testing feed"]
+    types: [completed]
+  pull_request_target:
+    types: [closed]
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "sync: match the feed; remove-all: delete every post (then disable the workflow)"
+        type: choice
+        options: [sync, remove-all]
+        default: sync
+      dry_run:
+        description: Only log what would be done
+        type: boolean
+        default: false
+
+permissions:
+  contents: write # the discord-mirror-state branch
+  pull-requests: read
+
+concurrency:
+  group: discord-mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: >-
+      github.repository == 'xcl-dev/xcl' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout default branch scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/discord_mirror.py
+          persist-credentials: false
+
+      - name: Fetch the feed and the mirror state
+        id: fetch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HAS_WEBHOOKS: ${{ secrets.DISCORD_WEBHOOK_NVIDIA_PRS != '' && secrets.DISCORD_WEBHOOK_AMD_PRS != '' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run == 'true' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_WEBHOOKS" != "true" ]; then
+            echo "::warning::no DISCORD_WEBHOOK_NVIDIA_PRS / DISCORD_WEBHOOK_AMD_PRS secret: nothing to do (see this workflow's header)"
+            exit 0
+          fi
+          mkdir -p /tmp/state && cd /tmp/state
+          git init -q
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          # exit code 2: no such branch; anything else but 0 is an error and stops the run
+          has() { local rc=0; git ls-remote --exit-code --heads origin "$1" >/dev/null || rc=$?; [ "$rc" -le 2 ] || exit "$rc"; return "$rc"; }
+          if has testing-feed; then
+            git fetch -q --depth=1 origin testing-feed
+            git show FETCH_HEAD:queue.json > /tmp/queue.json
+          fi
+          if has discord-mirror-state; then
+            git fetch -q --depth=1 origin discord-mirror-state
+            git checkout -q -B discord-mirror-state FETCH_HEAD
+          elif [ "$DRY_RUN" != "true" ]; then
+            # first run: create the branch before anything is posted (proves the state can be saved)
+            git checkout -q --orphan discord-mirror-state
+            echo '{"closed": {}, "posts": {}}' > state.json
+            git add state.json
+            git commit -q -m "Start the Discord mirror"
+            git push -q origin discord-mirror-state
+          else
+            echo "dry run: no discord-mirror-state branch yet"
+            exit 0
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Sync Discord with the feed
+        if: steps.fetch.outputs.ready == 'true'
+        env:
+          DISCORD_WEBHOOK_NVIDIA_PRS: ${{ secrets.DISCORD_WEBHOOK_NVIDIA_PRS }}
+          DISCORD_WEBHOOK_AMD_PRS: ${{ secrets.DISCORD_WEBHOOK_AMD_PRS }}
+          DISCORD_WEBHOOK_ANY_PRS: ${{ secrets.DISCORD_WEBHOOK_ANY_PRS }}
+          DISCORD_WEBHOOK_READY_TO_MERGE: ${{ secrets.DISCORD_WEBHOOK_READY_TO_MERGE }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTION: ${{ github.event.inputs.action || 'sync' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run == 'true' }}
+          CLOSED_PR: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.number || '' }}
+          CLOSED_AT: ${{ github.event.pull_request.closed_at || '' }}
+        run: |
+          set -euo pipefail
+          # before the first Discord write of the run, push an empty commit: if the state branch
+          # cannot be written, nothing is posted (else every run would post the same PRs again)
+          args=(--state /tmp/state/state.json
+                --before-first-write 'git -C /tmp/state commit -q --allow-empty -m "Discord mirror run" && git -C /tmp/state push -q origin HEAD:discord-mirror-state')
+          [ "$DRY_RUN" = "true" ] && args+=(--dry-run)
+          if [ "$ACTION" = "remove-all" ]; then
+            python3 scripts/discord_mirror.py remove-all "${args[@]}"
+          else
+            [ -n "$CLOSED_PR" ] && args+=(--closed-pr "$CLOSED_PR" --closed-at "$CLOSED_AT")
+            python3 scripts/discord_mirror.py sync --feed /tmp/queue.json "${args[@]}"
+          fi
+
+      - name: Save the mirror state
+        # also after a failed sync: the state file is written after every Discord write
+        if: always() && steps.fetch.outputs.ready == 'true' && github.event.inputs.dry_run != 'true'
+        run: |
+          set -euo pipefail
+          cd /tmp/state
+          if git diff --quiet HEAD -- state.json; then
+            echo "state unchanged"
+            exit 0
+          fi
+          git add state.json
+          git commit -q -m "Update Discord mirror state"
+          for i in 1 2 3; do
+            git push -q origin HEAD:discord-mirror-state && exit 0
+            sleep $((i * 5))
+          done
+          exit 1
