@@ -275,6 +275,7 @@ impl Default for Module {
     }
 }
 
+
 impl Module {
     pub fn new() -> Self {
         Module {
@@ -1678,6 +1679,26 @@ impl Module {
                 Op::Cast(CastOp::BitCast, src, to) if matches!(self.types[to.0 as usize], TypeDef::Float) => {
                     self.const_u64(src).map(|b| f32::from_bits(b as u32))
                 }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    /// The operator and operands of `v` if it is a binary instruction.
+    pub fn bin_of(&self, v: Value) -> Option<(BinOp, Value, Value)> {
+        match v {
+            Value::Inst(i) => match self.insts[i as usize].op {
+                Op::Bin(op, a, b, _) => Some((op, a, b)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    /// The condition and arms of `v` if it is a `select`.
+    pub fn select_of(&self, v: Value) -> Option<(Value, Value, Value)> {
+        match v {
+            Value::Inst(i) => match self.insts[i as usize].op {
+                Op::Select(c, t, f) => Some((c, t, f)),
                 _ => None,
             },
             _ => None,

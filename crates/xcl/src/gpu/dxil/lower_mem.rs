@@ -123,7 +123,9 @@ pub struct FmtDesc {
     pub isint: Value,
     pub nb: Value,
     pub has: Value,
-    pub t: [Value; 6],
+    pub sign_bit: Value,
+    pub normalized: Value,
+    pub float_format: Value,
 }
 
 /// Hoisted single-component format decode parameters for `BUFFER_LOAD_FORMAT_X`
@@ -139,14 +141,10 @@ pub struct FmtComp1 {
     pub big: Value,
     pub sh: Value,
     pub mu: Value,
-    pub maxu: Value,
-    pub maxs: Value,
+    pub norm_max: Value,
     pub w16: Value,
     pub w32: Value,
-    pub mb: Value,
-    pub mmask: Value,
-    pub mshift: Value,
-    pub den_scale: Value,
+    pub half_shift: Value,
     pub cge: Value,
     pub dflt: Value,
 }
@@ -737,11 +735,14 @@ impl Lw {
             let n = lw.andc(info, 7);
             let ty = lw.lshrc(info, 3);
             let ty = lw.andc(ty, 7);
-            let t = [0, 1, 2, 3, 4, 5].map(|k| lw.cmpc(Pred::Eq, ty, k));
-            let isint = lw.lor(t[4], t[5]);
+            let sign_bit = lw.andc(ty, 1);
+            let integer_class = lw.andc(ty, 6);
+            let isint = lw.cmpc(Pred::Eq, integer_class, 4);
+            let normalized = lw.cmpc(Pred::ULt, ty, 2);
+            let float_format = lw.cmpc(Pred::Eq, ty, 6);
             let nb = lw.fmt_bytes(info);
             let has = lw.nz(n);
-            FmtDesc { info, n, ty, isint, nb, has, t }
+            FmtDesc { info, n, ty, isint, nb, has, sign_bit, normalized, float_format }
         });
         self.fmt_desc_cache.insert(key, desc);
         desc
@@ -792,34 +793,21 @@ impl Lw {
             let w31 = lw.andc(w, 31);
             let mu = lw.bin(BinOp::Shl, one, w31);
             let mu = lw.sub(mu, one);
-            let maxu = lw.uitof(mu);
-            let fmaxu = lw.fc(4294967295.0);
-            let maxu = lw.sel(big, fmaxu, maxu);
-            let wm1 = lw.sub(w, one);
-            let wm1 = lw.andc(wm1, 31);
-            let ms = lw.bin(BinOp::Shl, one, wm1);
-            let ms = lw.sub(ms, one);
-            let maxs = lw.uitof(ms);
-            let fmaxs = lw.fc(2147483647.0);
-            let maxs = lw.sel(big, fmaxs, maxs);
+            let signed = lw.nz(desc.sign_bit);
+            let zero = lw.c(0);
+            let sh = lw.sel(signed, sh, zero);
+            let max = lw.bin(BinOp::LShr, mu, desc.sign_bit);
+            let norm_max = lw.uitof(max);
             let w11 = lw.cmpc(Pred::Eq, w, 11);
             let w16 = lw.cmpc(Pred::Eq, w, 16);
             let w32 = lw.cmpc(Pred::Eq, w, 32);
-            let k5 = lw.c(5);
-            let mb = lw.sel(w11, k6, k5);
-            let k63 = lw.c(63);
-            let k31 = lw.c(31);
-            let mmask = lw.sel(w11, k63, k31);
-            let k17 = lw.c(17);
-            let k18 = lw.c(18);
-            let mshift = lw.sel(w11, k17, k18);
-            let sc6 = lw.s.m.f32c(0x3580_0000); // 2^-20
-            let sc5 = lw.s.m.f32c(0x3600_0000); // 2^-19
-            let den_scale = lw.sel(w11, sc6, sc5);
+            let four = lw.c(4);
+            let five = lw.c(5);
+            let half_shift = lw.sel(w11, four, five);
             let cge = lw.cmp(Pred::ULe, desc.n, ci);
             let is3 = lw.cmpc(Pred::Eq, ci, 3);
             let dflt = lw.sel(is3, one_val, z);
-            FmtComp1 { desc, s0, s1, one_val, off_bytes, off_bits, big, sh, mu, maxu, maxs, w16, w32, mb, mmask, mshift, den_scale, cge, dflt }
+            FmtComp1 { desc, s0, s1, one_val, off_bytes, off_bits, big, sh, mu, norm_max, w16, w32, half_shift, cge, dflt }
         });
         self.fmt_comp1_cache.insert(key, c1);
         c1
@@ -846,24 +834,9 @@ impl Lw {
         let i = self.lshrc(off, 5);
         let s = self.andc(off, 31);
         let lo = self.pick4(r, i);
-        let i1 = self.addc(i, 1);
-        let k3 = self.c(3);
-        let i1 = self.umin(i1, k3);
-        let hi = self.pick4(r, i1);
-        let in3 = self.cmpc(Pred::ULt, i, 3);
-        let hi = {
-            let z = self.c(0);
-            let t = self.lnot(in3);
-            self.sel(t, z, hi)
-        };
-        let a = self.bin(BinOp::LShr, lo, s);
-        let k32 = self.c(32);
-        let inv = self.sub(k32, s);
-        let inv = self.andc(inv, 31);
-        let b = self.bin(BinOp::Shl, hi, inv);
-        let x = self.or(a, b);
-        let sz = self.cmpc(Pred::Eq, s, 0);
-        let v = self.sel(sz, lo, x);
+        // Every component of a supported buffer format fits in one dword
+        // after ld_raw_guarded has aligned the byte stream to the element.
+        let v = self.bin(BinOp::LShr, lo, s);
         let w31 = self.andc(w, 31);
         let one = self.c(1);
         let m = self.bin(BinOp::Shl, one, w31);
@@ -872,77 +845,51 @@ impl Lw {
         let big = self.cmpc(Pred::UGe, w, 32);
         self.sel(big, v, vm)
     }
-    /// Exact IEEE-754 conversion of 10-bit (mb=5) or 11-bit (mb=6) unsigned float to f32 bits.
-    fn uf_small_bits(&mut self, v: Value, mb: Value, mmask: Value, mshift: Value, den_scale: Value) -> Value {
-        let e = self.bin(BinOp::LShr, v, mb);
-        let m = self.and(v, mmask);
-        let mnz = self.nz(m);
-        let qn = self.c(0x7FC0_0000);
-        let inf = self.c(0x7F80_0000);
-        let special = self.sel(mnz, qn, inf);
-        let fm = self.uitof(m);
-        let den = self.fmul(fm, den_scale);
-        let den = self.bits(den);
-        let eb = self.addc(e, 112);
-        let exp_bits = self.shlc(eb, 23);
-        let mant_bits = self.bin(BinOp::Shl, m, mshift);
-        let norm = self.or(exp_bits, mant_bits);
-        let e0 = self.cmpc(Pred::Eq, e, 0);
-        let r = self.sel(e0, den, norm);
-        let e31 = self.cmpc(Pred::Eq, e, 31);
-        self.sel(e31, special, r)
-    }
     /// Decodes raw component bits `v` using pre-computed format parameters.
     #[allow(clippy::too_many_arguments)]
     fn fmt_decode_val(
         &mut self,
         v: Value,
         desc: &FmtDesc,
-        big: Value,
         sh: Value,
-        maxu: Value,
-        maxs: Value,
+        norm_max: Value,
         w16: Value,
         w32: Value,
-        mb: Value,
-        mmask: Value,
-        mshift: Value,
-        den_scale: Value,
+        half_shift: Value,
         cge: Value,
         dflt: Value,
     ) -> Value {
         let x = self.bin(BinOp::Shl, v, sh);
         let x = self.bin(BinOp::AShr, x, sh);
-        let sv = self.sel(big, v, x);
-        let fv = self.uitof(v);
-        let fsv = self.sitof(sv);
-        let zf = self.fc(0.0);
-        let onef = self.fc(1.0);
-        let vz = self.cmpc(Pred::Eq, v, 0);
-        let ge = self.fcmp(Pred::FOGe, fv, maxu);
-        let q = self.fdiv(fv, maxu);
-        let un = self.sel(ge, onef, q);
-        let un = self.sel(vz, zf, un);
-        let f_un = self.bits(un);
-        let svz = self.cmpc(Pred::Eq, sv, 0);
-        let ges = self.fcmp(Pred::FOGe, fsv, maxs);
-        let qs = self.fdiv(fsv, maxs);
+        // The sign-extension shift is zero for unsigned types. Normalized and
+        // scaled components are at most 16 bits, so the signed conversion is
+        // exact for both. Full-width integer and float formats bypass it.
+        let scaled = self.sitof(x);
+        let q = self.fdiv(scaled, norm_max);
         let m1 = self.fc(-1.0);
-        let qs = self.fmax(qs, m1);
-        let sn = self.sel(ges, onef, qs);
-        let sn = self.sel(svz, zf, sn);
-        let f_sn = self.bits(sn);
-        let h = self.s.f16_to_f32(v);
+        let q = self.fmax(q, m1);
+        let full = self.fcmp(Pred::FOGe, scaled, norm_max);
+        let one = self.fc(1.0);
+        let q = self.sel(full, one, q);
+        let zero = self.cmpc(Pred::Eq, x, 0);
+        let z = self.fc(0.0);
+        let norm = self.sel(zero, z, q);
+        // Packed unsigned floats have the binary16 exponent and bias.
+        // Zero-fill the low mantissa bits, preserving even subnormals.
+        let widened = self.bin(BinOp::Shl, v, half_shift);
+        let half = self.sel(w16, v, widened);
+        let h = self.s.f16_to_f32(half);
         let hb = self.bits(h);
-        let ufb = self.uf_small_bits(v, mb, mmask, mshift, den_scale);
-        let flt = self.sel(w16, hb, ufb);
+        let nan = self.cmpc(Pred::UGt, widened, 0x7c00);
+        let packed = self.lnot(w16);
+        let canonical = self.land(packed, nan);
+        let qnan = self.c(0x7fc0_0000);
+        let flt = self.sel(canonical, qnan, hb);
         let flt = self.sel(w32, v, flt);
-        let fvb = self.bits(fv);
-        let fsvb = self.bits(fsv);
-        let mut res = flt;
-        for (k, val) in [(5usize, sv), (4, v), (3, fsvb), (2, fvb), (1, f_sn), (0, f_un)] {
-            res = self.sel(desc.t[k], val, res);
-        }
+        let converted = self.sel(desc.normalized, norm, scaled);
+        let converted = self.bits(converted);
+        let res = self.sel(desc.isint, x, converted);
+        let res = self.sel(desc.float_format, flt, res);
         self.sel(cge, dflt, res)
     }
     fn fmt_comp(&mut self, r: &[Value; 4], desc: &FmtDesc, c: u32) -> Value {
@@ -958,36 +905,21 @@ impl Lw {
         let k32 = self.c(32);
         let sh = self.sub(k32, w);
         let sh = self.andc(sh, 31);
-        let big = self.cmpc(Pred::UGe, w, 32);
         let w31 = self.andc(w, 31);
         let one = self.c(1);
         let mu = self.bin(BinOp::Shl, one, w31);
         let mu = self.sub(mu, one);
-        let maxu = self.uitof(mu);
-        let fmaxu = self.fc(4294967295.0);
-        let maxu = self.sel(big, fmaxu, maxu);
-        let wm1 = self.sub(w, one);
-        let wm1 = self.andc(wm1, 31);
-        let ms = self.bin(BinOp::Shl, one, wm1);
-        let ms = self.sub(ms, one);
-        let maxs = self.uitof(ms);
-        let fmaxs = self.fc(2147483647.0);
-        let maxs = self.sel(big, fmaxs, maxs);
+        let signed = self.nz(desc.sign_bit);
+        let zero = self.c(0);
+        let sh = self.sel(signed, sh, zero);
+        let max = self.bin(BinOp::LShr, mu, desc.sign_bit);
+        let norm_max = self.uitof(max);
         let w11 = self.cmpc(Pred::Eq, w, 11);
         let w16 = self.cmpc(Pred::Eq, w, 16);
         let w32 = self.cmpc(Pred::Eq, w, 32);
-        let k6 = self.c(6);
-        let k5 = self.c(5);
-        let mb = self.sel(w11, k6, k5);
-        let k63 = self.c(63);
-        let k31 = self.c(31);
-        let mmask = self.sel(w11, k63, k31);
-        let k17 = self.c(17);
-        let k18 = self.c(18);
-        let mshift = self.sel(w11, k17, k18);
-        let sc6 = self.s.m.f32c(0x3580_0000);
-        let sc5 = self.s.m.f32c(0x3600_0000);
-        let den_scale = self.sel(w11, sc6, sc5);
+        let four = self.c(4);
+        let five = self.c(5);
+        let half_shift = self.sel(w11, four, five);
         let cge = self.cmpc(Pred::ULe, desc.n, c);
         let dflt = if c == 3 {
             let a = self.c(1);
@@ -996,7 +928,7 @@ impl Lw {
         } else {
             self.c(0)
         };
-        self.fmt_decode_val(v, desc, big, sh, maxu, maxs, w16, w32, mb, mmask, mshift, den_scale, cge, dflt)
+        self.fmt_decode_val(v, desc, sh, norm_max, w16, w32, half_shift, cge, dflt)
     }
     /// Decodes a single dynamically chosen component `ci` (0..3) from `r` (used for
     /// 2- and 3-component `FormatLoad`s so unused channels are not decoded).
@@ -1026,41 +958,27 @@ impl Lw {
         let k32 = self.c(32);
         let sh = self.sub(k32, w);
         let sh = self.andc(sh, 31);
-        let big = self.cmpc(Pred::UGe, w, 32);
         let w31 = self.andc(w, 31);
         let one = self.c(1);
         let mu = self.bin(BinOp::Shl, one, w31);
         let mu = self.sub(mu, one);
-        let maxu = self.uitof(mu);
-        let fmaxu = self.fc(4294967295.0);
-        let maxu = self.sel(big, fmaxu, maxu);
-        let wm1 = self.sub(w, one);
-        let wm1 = self.andc(wm1, 31);
-        let ms = self.bin(BinOp::Shl, one, wm1);
-        let ms = self.sub(ms, one);
-        let maxs = self.uitof(ms);
-        let fmaxs = self.fc(2147483647.0);
-        let maxs = self.sel(big, fmaxs, maxs);
+        let signed = self.nz(desc.sign_bit);
+        let zero = self.c(0);
+        let sh = self.sel(signed, sh, zero);
+        let max = self.bin(BinOp::LShr, mu, desc.sign_bit);
+        let norm_max = self.uitof(max);
         let w11 = self.cmpc(Pred::Eq, w, 11);
         let w16 = self.cmpc(Pred::Eq, w, 16);
         let w32 = self.cmpc(Pred::Eq, w, 32);
-        let k5 = self.c(5);
-        let mb = self.sel(w11, k6, k5);
-        let k63 = self.c(63);
-        let k31 = self.c(31);
-        let mmask = self.sel(w11, k63, k31);
-        let k17 = self.c(17);
-        let k18 = self.c(18);
-        let mshift = self.sel(w11, k17, k18);
-        let sc6 = self.s.m.f32c(0x3580_0000);
-        let sc5 = self.s.m.f32c(0x3600_0000);
-        let den_scale = self.sel(w11, sc6, sc5);
+        let four = self.c(4);
+        let five = self.c(5);
+        let half_shift = self.sel(w11, four, five);
         let cge = self.cmp(Pred::ULe, desc.n, ci);
         let is3 = self.cmpc(Pred::Eq, ci, 3);
         let onef = self.c(0x3F80_0000);
         let one_val = self.sel(desc.isint, one, onef);
         let dflt = self.sel(is3, one_val, z);
-        self.fmt_decode_val(v, desc, big, sh, maxu, maxs, w16, w32, mb, mmask, mshift, den_scale, cge, dflt)
+        self.fmt_decode_val(v, desc, sh, norm_max, w16, w32, half_shift, cge, dflt)
     }
     fn dst_sel(&mut self, c: &[Value; 4], sel: Value, isint: Value) -> Value {
         let k4 = self.c(4);
@@ -1504,16 +1422,11 @@ impl Lw {
                     let dec = self.fmt_decode_val(
                         v,
                         &c1.desc,
-                        c1.big,
                         c1.sh,
-                        c1.maxu,
-                        c1.maxs,
+                        c1.norm_max,
                         c1.w16,
                         c1.w32,
-                        c1.mb,
-                        c1.mmask,
-                        c1.mshift,
-                        c1.den_scale,
+                        c1.half_shift,
                         c1.cge,
                         c1.dflt,
                     );
@@ -2281,7 +2194,11 @@ impl Lw {
                 let a = self.vreg(f("ADDR"));
                 let l = self.swizzle_lane(off16 as u64);
                 let (el, eh) = self.exec_mask();
-                let v = self.read_lane_half(a, l);
+                let v = if self.is_pixel() && (0x8000..0xc000).contains(&off16) {
+                    self.read_quad_permutation(a, off16 & 0xff)
+                } else {
+                    self.read_lane_half(a, l)
+                };
                 let on = self.lanebit_at(el, eh, l);
                 let z = self.c(0);
                 let t = self.sel(on, v, z);

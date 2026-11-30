@@ -709,6 +709,7 @@ impl Lw {
                 .max()
                 .unwrap_or(0),
             exec_cache: HashMap::new(),
+            own_bits: HashMap::new(),
             compact_blk_pc: None,
             compact_lit: None,
             xs: None,

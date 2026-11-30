@@ -212,8 +212,13 @@ impl Lw {
                     let fib = self.b(fi);
                     let ok0 = self.lor(fib, on);
                     let ok = self.land(valid, ok0);
-                    let src_l = self.sel(ok, lc, self.lane);
-                    let r = self.read_lane_half(v, src_l);
+                    let r = if self.is_pixel() && ctrl <= 0xff {
+                        let q = self.read_quad_permutation(v, ctrl as u32);
+                        self.sel(ok, q, v)
+                    } else {
+                        let src_l = self.sel(ok, lc, self.lane);
+                        self.read_lane_half(v, src_l)
+                    };
                     let (rm, bm) = (fv("ROW_MASK") as u32, fv("BANK_MASK") as u32);
                     let lane = self.lane;
                     let row = self.lshrc(lane, 4);
@@ -1337,6 +1342,10 @@ impl Lw {
                 q = self.or(q, sh);
             }
             let (lo, hi) = self.ballot_ps_quad(q);
+            let own_cond = self.vopc_cond(d, opn, ty, ua, ub, m)?;
+            let own_active = self.act();
+            let own_bit = self.land(own_active, own_cond);
+            self.note_own_bit(lo, hi, own_bit);
             if self.wave64 {
                 self.write64(&dst, lo, hi);
             } else {
