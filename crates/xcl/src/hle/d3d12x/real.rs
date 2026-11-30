@@ -5676,6 +5676,48 @@ pub(super) fn big_compile_commit_free(need: u64) -> bool {
     unsafe { GlobalMemoryStatusEx(&mut m) == 0 || m.ullAvailPageFile >= need }
 }
 
+/// The driver compiles of a split program's pieces (`largest`: the biggest one's DXIL) that go
+/// on at once: up to `compile_threads`, as many as the commit left over `dxc::memory_reserve`
+/// has room for at `piece_headroom` each, and one when that is not known.
+pub(crate) fn piece_builds_at_once(count: usize, largest: usize) -> usize {
+    use crate::gpu::recomp::dxc;
+    pieces_at_once(count, dxc::compile_threads(), dxc::commit_free(), dxc::memory_reserve(), piece_headroom(largest))
+}
+
+fn pieces_at_once(count: usize, threads: usize, free: Option<u64>, reserve: u64, each: u64) -> usize {
+    let room = free.map_or(1, |free| (free.saturating_sub(reserve) / each.max(1)).min(usize::MAX as u64) as usize);
+    room.min(count).min(threads).max(1)
+}
+
+/// The commit one piece's driver compile may take, with room to spare: a retail title's biggest
+/// program's nine pieces (108 KB of DXIL each on average) took 897 MiB of commit at their peak
+/// built at once on an NVIDIA driver, 586 MiB one after another (~40 MiB for each one more).
+fn piece_headroom(dxil_len: usize) -> u64 {
+    (128u64 << 20).max(dxil_len as u64 * 1024)
+}
+
+#[cfg(test)]
+mod piece_width_tests {
+    use super::*;
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn piece_builds_follow_the_commit_left_over_the_reserve() {
+        let each = piece_headroom(0);
+        // room for three over the reserve, of nine pieces on sixteen threads
+        assert_eq!(pieces_at_once(9, 16, Some(6 * GIB + 3 * each), 6 * GIB, each), 3);
+        // plenty of commit: the pieces, then the threads
+        assert_eq!(pieces_at_once(9, 16, Some(64 * GIB), 2 * GIB, each), 9);
+        assert_eq!(pieces_at_once(40, 16, Some(64 * GIB), 2 * GIB, each), 16);
+        // under the reserve, or not known: one at a time, never none
+        assert_eq!(pieces_at_once(9, 16, Some(GIB), 6 * GIB, each), 1);
+        assert_eq!(pieces_at_once(9, 16, None, 6 * GIB, each), 1);
+        assert_eq!(pieces_at_once(0, 16, Some(64 * GIB), 0, each), 1);
+        // a bigger piece needs more of it
+        assert!(piece_headroom(4 << 20) > piece_headroom(0));
+    }
+}
+
 #[cfg(test)]
 mod big_compile_tests {
     use super::*;

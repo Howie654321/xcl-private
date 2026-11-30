@@ -427,7 +427,8 @@ pub(super) unsafe fn build(this: *mut c_void, create: PsoFn, desc: &D3D12_COMPUT
         Box::new(move || builder.pipeline(&plan.pieces[i], &iid).map_or(0, |p| p.into_raw() as usize)) as super::super::pso_async::Job
     }).collect();
     // Take ownership of every success, including when a different piece failed.
-    let built: Vec<_> = super::super::pso_async::build_pieces(jobs).into_iter()
+    let largest = plan.pieces.iter().map(Vec::len).max().unwrap_or(0);
+    let built: Vec<_> = super::super::pso_async::build_pieces(jobs, largest).into_iter()
         .map(|p| (p != 0).then(|| ID3D12PipelineState::from_raw(p as *mut c_void))).collect();
     let mut pieces = built.into_iter().collect::<Option<Vec<_>>>()?.into_iter();
     let first = pieces.next()?;

@@ -2389,7 +2389,8 @@ impl Pipelines {
 
     fn make_chain_pieces_required(&self, pieces: &[Vec<u8>], samplers: &[recomp::pso::StaticSampler],
                                   root: PipelineRoot) -> Result<(), String> {
-        let workers = required_piece_workers(pieces.len(), root);
+        let largest = pieces.iter().map(Vec::len).max().unwrap_or(0);
+        let workers = crate::hle::d3d12x::real::piece_builds_at_once(pieces.len(), largest);
         if workers <= 1 {
             for piece in pieces {
                 self.make_required(piece, samplers, root, None, true)?;
