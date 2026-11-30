@@ -6,6 +6,14 @@ use super::lower::Lw;
 use super::module::{BinOp, Pred, Value};
 use super::ops_core::op;
 
+/// Native RDNA float lowering (`XCL_RDNA_FLOAT`, default on, `=0` disables): emits single-op
+/// `dx.op.unary(Frc)` for `v_fract_f32` and eliminates redundant `== 0` checks in `mul_legacy` /
+/// `fma_legacy` whenever an operand is a known finite non-zero (or zero) constant.
+pub fn rdna_float_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_RDNA_FLOAT").map_or(true, |v| v.trim() != "0"))
+}
+
 impl Lw {
     /// `cvt_u32`: NaN / ≤ 0 → 0, ≥ 2^32 → 0xFFFFFFFF.
     pub fn cvt_u32(&mut self, f: Value) -> Value {
@@ -69,10 +77,17 @@ impl Lw {
         let one = self.u(c);
         self.sub(h, one)
     }
+
     /// `fract_f`: x - floor(x), below 1.0.
     pub fn fract_f(&mut self, x: Value) -> Value {
-        let fl = self.un(op::ROUND_NI, x);
-        let r = self.fsub(x, fl);
+        // RDNA's v_fract_f32 never returns 1.0: a tiny negative x gives 0x3F7FFFFF. The native Frc
+        // may round that to 1.0 (NVIDIA does), so its result keeps the same clamp.
+        let r = if rdna_float_enabled() {
+            self.un(op::FRC, x)
+        } else {
+            let fl = self.un(op::ROUND_NI, x);
+            self.fsub(x, fl)
+        };
         let one = self.fc(1.0);
         let ge = self.fcmp(Pred::FOGe, r, one);
         let k = self.s.m.f32c(0x3F7F_FFFF);
@@ -205,6 +220,16 @@ impl Lw {
     }
     /// `mul_legacy`: 0 · anything = 0.
     pub fn mul_legacy(&mut self, a: Value, b: Value) -> Value {
+        if rdna_float_enabled() {
+            let ca = self.s.m.const_f32(a);
+            let cb = self.s.m.const_f32(b);
+            if ca == Some(0.0) || cb == Some(0.0) {
+                return self.fc(0.0);
+            }
+            if ca.is_some_and(|x| x.is_finite() && x != 0.0) || cb.is_some_and(|x| x.is_finite() && x != 0.0) {
+                return self.fmul(a, b);
+            }
+        }
         let z = self.fc(0.0);
         let az = self.fcmp(Pred::FOEq, a, z);
         let bz = self.fcmp(Pred::FOEq, b, z);
@@ -220,6 +245,16 @@ impl Lw {
     }
     /// `fma_legacy`: (a == 0 || b == 0) ? c : mad(a, b, c).
     pub fn fma_legacy(&mut self, a: Value, b: Value, c: Value) -> Value {
+        if rdna_float_enabled() {
+            let ca = self.s.m.const_f32(a);
+            let cb = self.s.m.const_f32(b);
+            if ca == Some(0.0) || cb == Some(0.0) {
+                return c;
+            }
+            if ca.is_some_and(|x| x.is_finite() && x != 0.0) || cb.is_some_and(|x| x.is_finite() && x != 0.0) {
+                return self.fmad(a, b, c);
+            }
+        }
         let z = self.fc(0.0);
         let az = self.fcmp(Pred::FOEq, a, z);
         let bz = self.fcmp(Pred::FOEq, b, z);
@@ -306,6 +341,9 @@ impl Lw {
         self.or(hi, lo)
     }
     pub fn perm_b32(&mut self, s0: Value, s1: Value, sel: Value) -> Value {
+        if let Some(k) = self.s.m.const_u64(sel) {
+            return self.perm_b32_const(s0, s1, k as u32);
+        }
         let mut r = self.c(0);
         for i in 0..4u32 {
             let k = self.lshrc(sel, 8 * i);
@@ -343,6 +381,72 @@ impl Lw {
             r = self.or(r, b);
         }
         r
+    }
+    /// Constant-selector specialization of `v_perm_b32`: coalesces bytes sharing a source
+    /// and shift delta, shares sign-extension fills, and folds constant 0x00 / 0xFF bytes.
+    fn perm_b32_const(&mut self, s0: Value, s1: Value, sel: u32) -> Value {
+        let mut const_bits = 0u32;
+        let mut copy_masks = [[0u32; 7]; 2];
+        let mut sign_masks = [0u32; 4];
+        for i in 0..4u32 {
+            let k = (sel >> (8 * i)) & 0xFF;
+            let byte_mask = 0xFFu32 << (8 * i);
+            match k {
+                0..=7 => {
+                    let src_idx = (k >= 4) as usize;
+                    let delta = i as i32 - (k & 3) as i32;
+                    copy_masks[src_idx][(delta + 3) as usize] |= byte_mask;
+                }
+                8..=11 => sign_masks[(k - 8) as usize] |= byte_mask,
+                12 => {}
+                _ => const_bits |= byte_mask,
+            }
+        }
+        let mut acc: Option<Value> = None;
+        let mut combine = |lw: &mut Self, term: Value| {
+            acc = Some(match acc {
+                Some(prev) => lw.or(prev, term),
+                None => term,
+            });
+        };
+        for (src_idx, src) in [(0, s1), (1, s0)] {
+            for (di, &mask) in copy_masks[src_idx].iter().enumerate() {
+                if mask == 0 {
+                    continue;
+                }
+                let delta = di as i32 - 3;
+                let (shifted, full_mask) = if delta == 0 {
+                    (src, u32::MAX)
+                } else if delta > 0 {
+                    let bits = (delta as u32) * 8;
+                    (self.shlc(src, bits), u32::MAX << bits)
+                } else {
+                    let bits = (-delta as u32) * 8;
+                    (self.lshrc(src, bits), u32::MAX >> bits)
+                };
+                let term = if mask == full_mask { shifted } else { self.andc(shifted, mask) };
+                combine(self, term);
+            }
+        }
+        for (si, &mask) in sign_masks.iter().enumerate() {
+            if mask == 0 {
+                continue;
+            }
+            let src = if si < 2 { s1 } else { s0 };
+            let fill = if si & 1 == 0 {
+                let t = self.shlc(src, 16);
+                self.ashrc(t, 31)
+            } else {
+                self.ashrc(src, 31)
+            };
+            let term = if mask == u32::MAX { fill } else { self.andc(fill, mask) };
+            combine(self, term);
+        }
+        match (acc, const_bits) {
+            (None, k) => self.c(k),
+            (Some(v), 0) => v,
+            (Some(v), k) => self.orc(v, k),
+        }
     }
     /// |a[k..] - b[k..]| of one byte / half (`absd8` / `absd16`).
     pub fn absd(&mut self, a: Value, b: Value, k: u32, mask: u32) -> Value {

@@ -55,6 +55,9 @@ pub enum Cmp {
 /// What the lowering needs from the DXIL module builder. Blocks are numbered in the order
 /// `new_block` creates them, the first being the entry; `And` / `Or` / `Xor` take `i1` or `i32`.
 pub trait Ir: Sink {
+    fn marker(&mut self, var: Var) -> Self::V {
+        self.undef(var)
+    }
     fn new_block(&mut self) -> usize;
     fn at(&mut self, block: usize);
     fn int(&mut self, v: u32) -> Self::V;
@@ -334,6 +337,35 @@ fn coalesced_runs(insts: &[Decoded], range: &std::ops::Range<usize>, guarded: &H
     runs
 }
 
+/// An EXECZ/NZ triangle whose nonempty arm consists entirely of one existing
+/// EXEC-guarded vector run. Thread the wave test directly to the lane test:
+/// an inactive lane can go straight to the join. No scalar state, cross-lane
+/// operation, or other path into the arm can observe that shortcut.
+fn exec_triangles(insts: &[Decoded], sum: &Summary, guarded: &HashSet<u64>) -> (Vec<bool>, Vec<bool>) {
+    let mut branches = vec![false; sum.blocks.len()];
+    let mut arms = branches.clone();
+    for &b in &sum.order {
+        let block = &sum.blocks[b];
+        let [(taken, Edge::Taken), (fall, Edge::NotTaken)] = block.succ.as_slice() else { continue };
+        let (body, join) = match insts[block.insts.end - 1].inst.name {
+            "S_CBRANCH_EXECZ" => (*fall, *taken),
+            "S_CBRANCH_EXECNZ" => (*taken, *fall),
+            _ => continue,
+        };
+        let arm = &sum.blocks[body];
+        if body <= b || join <= b || body == join || arm.preds != [b] || arm.succ != [(join, Edge::Always)] {
+            continue;
+        }
+        let end = block_body_end(insts, &arm.insts);
+        let contents = &insts[arm.insts.start..end];
+        if !contents.is_empty() && contents.iter().all(|d| is_run_noop(d) || can_coalesce(d, guarded)) {
+            branches[b] = true;
+            arms[body] = true;
+        }
+    }
+    (branches, arms)
+}
+
 /// IR block of analysis block b (block 0 is the prologue).
 fn blk(b: usize) -> usize {
     b + 1
@@ -346,6 +378,12 @@ impl<'a, I: Ir> Lower<'a, I> {
 
     fn read(&mut self, b: usize, var: Var) -> I::V {
         self.ssa.read(&mut self.ir, b, var)
+    }
+
+    /// Native wave32 compute keeps every launched lane together for SALU.
+    /// Its physical SGPR word is available on either side of a vector guard.
+    fn scalar_words(&self) -> bool {
+        self.wave_branches && !self.wave64
     }
 
     fn read_num(&mut self, b: usize, r: u8) -> R<I::V> {
@@ -417,7 +455,17 @@ impl<'a, I: Ir> Lower<'a, I> {
     fn write_num(&mut self, b: usize, r: u8, v: I::V) {
         let v = self.own(b, v, false);
         self.ssa.write(b, Var::S(r), v);
-        self.ssa.write(b, Var::M(r), self.bit_marker);
+        if self.scalar_words() {
+            let lane = self.lane();
+            let shifted = self.ir.bin(Bin::LShr, v, lane);
+            let one = self.ir.int(1);
+            let bit = self.ir.bin(Bin::And, shifted, one);
+            let zero = self.ir.int(0);
+            let bit = self.ir.icmp(Cmp::Ne, bit, zero);
+            self.ssa.write(b, Var::M(r), bit);
+        } else {
+            self.ssa.write(b, Var::M(r), self.bit_marker);
+        }
         if self.wave64 && r > 0 {
             // a mask in the pair from s<r - 1> is no longer that mask
             self.ssa.write(b, Var::M(r - 1), self.bit_marker);
@@ -427,7 +475,14 @@ impl<'a, I: Ir> Lower<'a, I> {
     fn write_bit(&mut self, b: usize, r: u8, bit: I::V) {
         let bit = if r != EXEC { self.own(b, bit, true) } else { bit };
         self.ssa.write(b, Var::M(r), bit);
-        self.ssa.write(b, Var::S(r), self.num_marker);
+        let word = if self.scalar_words() && !self.partial[b] {
+            // A mask-producing VALU runs on the uniform backbone. Ballot at
+            // its definition, before a later EXEC guard can separate lanes.
+            self.ir.ballot(bit)[0]
+        } else {
+            self.num_marker
+        };
+        self.ssa.write(b, Var::S(r), word);
         if self.wave64 {
             self.ssa.write(b, Var::S(r + 1), self.num_marker);
             self.ssa.write(b, Var::M(r + 1), self.bit_marker);
@@ -437,8 +492,9 @@ impl<'a, I: Ir> Lower<'a, I> {
         }
     }
 
-    /// Whether s<r> holds a mask here (its bit view is not the marker).
+    /// Whether the operand requires the lane-bit representation to read it.
     fn holds_mask(&mut self, b: usize, r: u8) -> bool {
+        if self.scalar_words() { return false; }
         let m = self.read(b, Var::M(r));
         self.ssa.resolve_value(m) != self.bit_marker
     }
@@ -521,39 +577,19 @@ impl<'a, I: Ir> Lower<'a, I> {
         self.ir.bin(Bin::Xor, a, t)
     }
 
-    /// A bitwise mask op of SALU / saveexec on lane bits.
-    fn bit_op(&mut self, op: &str, a: I::V, e: I::V) -> R<I::V> {
-        Ok(match op {
-            "AND" => self.ir.bin(Bin::And, a, e),
-            "OR" => self.ir.bin(Bin::Or, a, e),
-            "XOR" => self.ir.bin(Bin::Xor, a, e),
-            "ANDN2" => {
-                let ne = self.not(e);
-                self.ir.bin(Bin::And, a, ne)
-            }
-            "ORN2" => {
-                let ne = self.not(e);
-                self.ir.bin(Bin::Or, a, ne)
-            }
-            "ANDN1" => {
-                let na = self.not(a);
-                self.ir.bin(Bin::And, na, e)
-            }
-            "ORN1" => {
-                let na = self.not(a);
-                self.ir.bin(Bin::Or, na, e)
-            }
-            "NAND" | "NOR" | "XNOR" => {
-                let inner = match op {
-                    "NAND" => Bin::And,
-                    "NOR" => Bin::Or,
-                    _ => Bin::Xor,
-                };
-                let x = self.ir.bin(inner, a, e);
-                self.not(x)
-            }
+    /// Bitwise SALU on physical words or individual predicate bits.
+    fn mask_logic(&mut self, op: &str, mut a: I::V, mut b: I::V) -> R<I::V> {
+        let all = if self.scalar_words() { self.ir.int(u32::MAX) } else { self.ir.boolean(true) };
+        if matches!(op, "ANDN1" | "ORN1") { a = self.ir.bin(Bin::Xor, a, all); }
+        if matches!(op, "ANDN2" | "ORN2") { b = self.ir.bin(Bin::Xor, b, all); }
+        let kind = match op {
+            "AND" | "ANDN1" | "ANDN2" | "NAND" => Bin::And,
+            "OR" | "ORN1" | "ORN2" | "NOR" => Bin::Or,
+            "XOR" | "XNOR" => Bin::Xor,
             _ => return Err(format!("mask op {op}")),
-        })
+        };
+        let v = self.ir.bin(kind, a, b);
+        Ok(if matches!(op, "NAND" | "NOR" | "XNOR") { self.ir.bin(Bin::Xor, v, all) } else { v })
     }
 
     /// A mask-producing scalar operation sets SCC from its full result. In the native
@@ -581,6 +617,26 @@ impl<'a, I: Ir> Lower<'a, I> {
         let name = d.inst.name;
         let fv = |f: &str| rdna2::field_value(d.enc, &d.words, f);
         let (s0, s1, sd) = (fv("SSRC0").unwrap_or(0), fv("SSRC1").unwrap_or(0), fv("SDST").unwrap_or(0) as u8);
+        // SALU transforms the entire word, including bits of lanes absent
+        // at launch. Re-balloting WQM or NOT would lose those bits.
+        if self.scalar_words() && name == "S_WQM_B32" {
+            let a = self.src(b, d, s0)?;
+            let one = self.ir.int(1);
+            let two = self.ir.int(2);
+            let shifted = self.ir.bin(Bin::LShr, a, one);
+            let spread = self.ir.bin(Bin::Or, a, shifted);
+            let shifted = self.ir.bin(Bin::LShr, spread, two);
+            let spread = self.ir.bin(Bin::Or, spread, shifted);
+            let starts = self.ir.int(0x1111_1111);
+            let hits = self.ir.bin(Bin::And, spread, starts);
+            let fifteen = self.ir.int(15);
+            let v = self.ir.bin(Bin::Mul, hits, fifteen);
+            self.write_num(b, sd, v);
+            let z = self.ir.int(0);
+            let scc = self.ir.icmp(Cmp::Ne, v, z);
+            self.write_scc(b, scc);
+            return Ok(());
+        }
         if self.wave_salu(b, d)? {
             return Ok(());
         }
@@ -610,42 +666,54 @@ impl<'a, I: Ir> Lower<'a, I> {
             let saveexec = op.strip_suffix("_SAVEEXEC").or_else(|| op.strip_suffix("_WREXEC"));
             // SOP1 has no SSRC1: only the sources the encoding has
             let srcs: Vec<u64> = std::iter::once(s0).chain(d.enc.field("SSRC1").map(|_| s1)).collect();
-            let reads_mask = srcs.iter().any(|&c| c <= 127 && c != 124 && self.holds_mask(b, c as u8));
-            let bitwise = matches!(op, "MOV" | "NOT" | "AND" | "OR" | "XOR" | "ANDN2" | "ORN2" | "NAND" | "NOR" | "XNOR");
+            let words = self.scalar_words();
+            let reads_mask = words || srcs.iter().any(|&c| c <= 127 && c != 124 && self.holds_mask(b, c as u8));
+            let bitwise = matches!(op, "MOV" | "NOT" | "AND" | "OR" | "XOR" | "ANDN2" | "ORN2" | "ANDN1" | "ORN1" | "NAND" | "NOR" | "XNOR");
+            let get = |l: &mut Self, code| if words { l.src(b, d, code) } else { l.src_bit(b, d, code) };
+            let put = |l: &mut Self, reg, v| if words { l.write_num(b, reg, v) } else { l.write_bit(b, reg, v) };
+            let set_scc = |l: &mut Self, v| {
+                let scc = if words {
+                    let z = l.ir.int(0);
+                    l.ir.icmp(Cmp::Ne, v, z)
+                } else { l.mask_nonzero_scc(v) };
+                l.write_scc(b, scc);
+            };
             if let Some(op) = saveexec {
-                let a = self.src_bit(b, d, s0)?;
-                let old = self.read_bit(b, EXEC)?;
-                let new = self.bit_op(op, a, old)?;
-                self.write_bit(b, EXEC, new);
+                let a = get(self, s0)?;
+                let old = get(self, EXEC as u64)?;
+                let new = self.mask_logic(op, a, old)?;
+                put(self, EXEC, new);
                 if sd != 125 {
-                    self.write_bit(b, sd, if base.ends_with("_WREXEC") { new } else { old });
+                    put(self, sd, if base.ends_with("_WREXEC") { new } else { old });
                 }
-                let scc = self.mask_nonzero_scc(new);
-                self.write_scc(b, scc);
+                set_scc(self, new);
                 return Ok(());
             }
             if op == "CSELECT" && (sd == EXEC || reads_mask) {
                 // `s_cselect_b64 s, exec, 0`: the lane's bit of the source SCC picks
-                let (a, c) = (self.src_bit(b, d, s0)?, self.src_bit(b, d, s1)?);
+                let (a, c) = (get(self, s0)?, get(self, s1)?);
                 let scc = self.read_scc(b);
                 let v = self.ir.select(scc, a, c);
-                self.write_bit(b, sd, v);
+                put(self, sd, v);
                 return Ok(());
             }
             if bitwise && (sd == EXEC || reads_mask) {
-                let a = self.src_bit(b, d, s0)?;
+                let a = get(self, s0)?;
                 let v = match op {
                     "MOV" => a,
+                    "NOT" if words => {
+                        let all = self.ir.int(u32::MAX);
+                        self.ir.bin(Bin::Xor, a, all)
+                    }
                     "NOT" => self.not(a),
                     _ => {
-                        let c = self.src_bit(b, d, s1)?;
-                        self.bit_op(op, a, c)?
+                        let c = get(self, s1)?;
+                        self.mask_logic(op, a, c)?
                     }
                 };
-                self.write_bit(b, sd, v);
+                put(self, sd, v);
                 if op != "MOV" {
-                    let scc = self.mask_nonzero_scc(v);
-                    self.write_scc(b, scc);
+                    set_scc(self, v);
                 }
                 return Ok(());
             }
@@ -1056,6 +1124,19 @@ impl<'a, I: Ir> Lower<'a, I> {
 
     /// The condition under which a lane takes the branch ending block b.
     fn cond(&mut self, b: usize, d: &Decoded) -> R<I::V> {
+        if self.scalar_words() {
+            let reg = match d.inst.name {
+                "S_CBRANCH_VCCZ" | "S_CBRANCH_VCCNZ" => Some(VCC),
+                "S_CBRANCH_EXECZ" | "S_CBRANCH_EXECNZ" => Some(EXEC),
+                _ => None,
+            };
+            if let Some(reg) = reg {
+                let word = self.read_num(b, reg)?;
+                let z = self.ir.int(0);
+                let cmp = if d.inst.name.ends_with("NZ") { Cmp::Ne } else { Cmp::Eq };
+                return Ok(self.ir.icmp(cmp, word, z));
+            }
+        }
         Ok(match d.inst.name {
             "S_CBRANCH_SCC1" => self.read_scc(b),
             "S_CBRANCH_SCC0" => {
@@ -1295,10 +1376,21 @@ fn lower_with<I: Ir>(insts: &[Decoded], stage: Stage, wave64: bool, mut ir: I, s
     // program's block b ends in.
     let (exit, sstore, vstore, skip) = (n + 1, n + 2, n + 3, n + 4);
     let guarded: HashSet<u64> = sum.guarded.iter().copied().collect();
+    let (lane_tests, lane_arms) = if wave_branches && !wave64 {
+        exec_triangles(insts, &sum, &guarded)
+    } else {
+        (vec![false; n], vec![false; n])
+    };
     let mut splits: Vec<Vec<(std::ops::Range<usize>, usize, usize)>> = vec![Vec::new(); n]; // (run, body, cont)
     let mut count = n + 5;
     for (b, block) in sum.blocks.iter().enumerate() {
+        if lane_arms[b] { continue; }
         for run in coalesced_runs(insts, &block.insts, &guarded) {
+            // Pure runs can select at the writes. Branching there pays for a
+            // join phi for every live output and can create thousands of blocks.
+            if wave_branches && !wave64 && !insts[run.clone()].iter().any(must_branch) {
+                continue;
+            }
             splits[b].push((run, count, count + 1));
             count += 2;
         }
@@ -1308,7 +1400,7 @@ fn lower_with<I: Ir>(insts: &[Decoded], stage: Stage, wave64: bool, mut ir: I, s
     let mut def_owner: Vec<usize> = (0..count).collect();
     let mut use_owner: Vec<usize> = (0..count).collect();
     for (b, p) in partial_blocks(&sum).into_iter().enumerate() {
-        partial[blk(b)] = p;
+        partial[blk(b)] = p || lane_arms[b];
         for &(_, s, c) in &splits[b] {
             partial[s] = true;
             partial[c] = p;
@@ -1351,8 +1443,8 @@ fn lower_with<I: Ir>(insts: &[Decoded], stage: Stage, wave64: bool, mut ir: I, s
         let id = ir.new_block();
         debug_assert_eq!(id, i);
     }
-    let num_marker = ir.undef(Var::S(0));
-    let bit_marker = ir.undef(Var::M(0));
+    let num_marker = ir.marker(Var::S(0));
+    let bit_marker = ir.marker(Var::M(0));
     let mut l = Lower {
         ssa: Ssa::new(preds.clone()),
         ir,
@@ -1505,7 +1597,12 @@ fn lower_with<I: Ir>(insts: &[Decoded], stage: Stage, wave64: bool, mut ir: I, s
             }
             // every lane that runs is in EXEC
             let t = l.ir.boolean(true);
-            l.write_bit(0, EXEC, t);
+            if l.scalar_words() {
+                let launch = l.ir.ballot(runs)[0];
+                l.write_num(0, EXEC, launch);
+            } else {
+                l.write_bit(0, EXEC, t);
+            }
             l.ir.br_if(runs, blk(0), skip);
             l.ir.at(skip);
             l.ssa.seal(&mut l.ir, skip);
@@ -1557,12 +1654,13 @@ fn lower_with<I: Ir>(insts: &[Decoded], stage: Stage, wave64: bool, mut ir: I, s
         if !sealed[ib] {
             sealed[ib] = seal_ready(&mut l, &done, ib);
         }
-        if b == 0 && !pixel {
+        if b == 0 && !pixel && !l.scalar_words() {
             // the analysis takes the lanes that start the program as its EXEC (a PS keeps the
             // launch EXEC from its start: there the analysis does not know it)
             let t = l.ir.boolean(true);
             l.write_bit(ib, EXEC, t);
         }
+        l.unguarded = lane_arms[b];
         let block = &sum.blocks[b];
         let last = block.insts.end - 1;
         let body_end = block_body_end(insts, &block.insts);
@@ -1604,7 +1702,16 @@ fn lower_with<I: Ir>(insts: &[Decoded], stage: Stage, wave64: bool, mut ir: I, s
                 i += 1;
             }
         }
+        l.unguarded = false;
         match block.succ.as_slice() {
+            [(t, Edge::Taken), (f, Edge::NotTaken)] if lane_tests[b] => {
+                let exec = l.read_bit(cur, EXEC)?;
+                if insts[last].inst.name == "S_CBRANCH_EXECZ" {
+                    l.ir.br_if(exec, blk(*f), blk(*t));
+                } else {
+                    l.ir.br_if(exec, blk(*t), blk(*f));
+                }
+            }
             [] => l.ir.br(exit),
             [(t, Edge::Always)] => l.ir.br(blk(*t)),
             [(t, _), (f, _)] if t == f => l.ir.br(blk(*t)),
@@ -1786,7 +1893,16 @@ impl<I: Ir> Lower<'_, I> {
             None
         };
         if let Some(m) = lane_mask {
-            if m <= 127 && m != 125 {
+            if self.scalar_words() && m <= 126 && m != 125 {
+                // Pass the actual SGPRs. The neighbor can also be a numeric
+                // operand of the same instruction.
+                for r in [m as u8, m as u8 + 1] {
+                    if !inputs.iter().any(|&(var, _)| var == Var::S(r)) {
+                        let w = self.read_num(b, r)?;
+                        inputs.push((Var::S(r), w));
+                    }
+                }
+            } else if m <= 127 && m != 125 {
                 let bit = self.src_bit(b, d, m)?;
                 let lane = self.lane();
                 let one = self.ir.zext(bit);
@@ -1870,6 +1986,14 @@ impl<I: Ir> Lower<'_, I> {
             // a mask (a compare, a carry-out): this lane's bit of the ballot the instruction made
             let base = sw[0];
             let lo = vals[outputs.iter().position(|&v| v == Var::S(base)).unwrap()];
+            if self.scalar_words() && cmp && !self.partial[b] {
+                // A native compare from the bridge has already balloted the
+                // predicate. Keep its word and clear bits outside guest EXEC.
+                let exec = self.read_num(b, EXEC)?;
+                let word = self.ir.bin(Bin::And, lo, exec);
+                self.write_num(b, base, word);
+                return Ok(());
+            }
             let word = match (self.wave64, outputs.iter().position(|&v| v == Var::S(base + 1))) {
                 (true, Some(k)) => {
                     let lane = self.lane();

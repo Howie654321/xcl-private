@@ -343,3 +343,35 @@ fn gpu_direct_image_get_resinfo_d16() {
     assert_eq!(r.vgpr[0][5], 3 | (1 << 16), "MSAA array D16 resinfo v5: {:#x}", r.vgpr[0][5]);
     assert_eq!((r.vgpr[0][6], r.vgpr[0][7]), (0x1122_3344, 0x5566_7788), "MSAA array D16 resinfo clobbered v6/v7");
 }
+
+/// Alternating lanes query two SRVs of different sizes. A scalarized descriptor
+/// index would return one texture's width for the entire wave.
+#[test]
+fn gpu_get_dimensions_follows_the_nonuniform_texture_handle() {
+    if !gpu_ready() {
+        return;
+    }
+    let mut s = Shader::new(Stage::Compute, (6, 6));
+    let output = s.raw_uav(1, 0);
+    let tid = s.flattened_thread_id_in_group();
+    let one = s.m.i32c(1);
+    let parity = s.m.bin(BinOp::And, tid, one);
+    let index = s.m.bin(BinOp::Shl, parity, one); // SRVs at 0 and 2
+    let tex = s.heap_texture(index, TexKind::D2, false, CompType::U32, 1, true);
+    let zero = s.m.i32c(0);
+    let dims = s.get_dimensions(tex.handle, Some(zero));
+    let width = s.m.extract(dims, 0);
+    let four = s.m.i32c(4);
+    let addr = s.m.bin(BinOp::Mul, tid, four);
+    s.raw_store(output, addr, &[width]);
+    let dxil = s.finish([32, 1, 1], None);
+    check(&dxil);
+    let textures = [7, 19].map(|width| TestTexture {
+        dim: TexDim::D2, format: DXGI_FORMAT_R32_UINT, width, height: 1, depth: 1,
+        texel_bytes: 4, data: vec![0; width as usize * 4], uav: false,
+    });
+    let result = runner::run_with(&dxil, &KernelState::default(), &[], &textures, &[]).unwrap();
+    for (lane, width) in result.raw[..32].iter().enumerate() {
+        assert_eq!(*width, textures[lane % 2].width, "lane {lane}");
+    }
+}

@@ -3625,6 +3625,104 @@ fn gpu_static_samplers_from_constants_in_code() {
     }
 }
 
+/// A VS + PS pipeline whose stages both have a static sampler: each stage's start at register 0
+/// (`pso::stage_static_samplers`), so its PS is translated as when linked with any other VS. The
+/// VS samples a texel boundary with its point sampler, the PS with its linear one at the same
+/// register; each must get its own.
+#[test]
+fn gpu_vs_and_ps_static_samplers_share_registers() {
+    use std::mem::transmute_copy;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    if !gpu_ready() {
+        return;
+    }
+    let clamp = 2 | 2 << 3 | 2 << 6;
+    let point = ([clamp, 0x00FF_F000u32, 0, 0], false);
+    let linear = ([clamp, 0x00FF_F000, 1 << 20 | 1 << 22, 0], false);
+    let sample = "Texture2D<float4> t = ResourceDescriptorHeap[0]; float4 s = t.SampleLevel(xcl_ss0, float2(0.5, 0.125), 0);";
+    let vs = super::dxc::compile(
+        &format!("SamplerState xcl_ss0 : register(s0, space1);\nstruct V {{ float4 pos : SV_Position; float4 v : TEXCOORD0; }};\nV main(float2 p : POSITION) {{ {sample} V o; o.pos = float4(p, 0, 1); o.v = s; return o; }}\n"),
+        "main",
+        "vs_6_6",
+        &[],
+    )
+    .unwrap();
+    let ps = super::dxc::compile(
+        &format!("SamplerState xcl_ss0 : register(s0, space1);\nfloat4 main(float4 pos : SV_Position, float4 v : TEXCOORD0) : SV_Target {{ {sample} return float4(v.x, s.x, 0, 1); }}\n"),
+        "main",
+        "ps_6_6",
+        &[],
+    )
+    .unwrap();
+    // 4x4 RGBA32F, texel (x, y) = (x, y, x + 4y, 1)
+    let mut data = Vec::new();
+    for y in 0..4 {
+        for x in 0..4 {
+            for v in [x as f32, y as f32, (x + 4 * y) as f32, 1.0] {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    let tex = runner::ViewTexture {
+        res: D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        },
+        srv: D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+        },
+        data,
+        row_bytes: 64,
+    };
+    let dev = runner::device().unwrap();
+    let rs = super::pso::abi_graphics_root_signature_with(&dev, &[point, linear], 1).expect("root signature with the VS's and the PS's sampler at s0");
+    let names = [c"POSITION"];
+    let elems = [D3D12_INPUT_ELEMENT_DESC {
+        SemanticName: windows::core::PCSTR(names[0].as_ptr() as *const u8),
+        SemanticIndex: 0,
+        Format: DXGI_FORMAT_R32G32_FLOAT,
+        InputSlot: 0,
+        AlignedByteOffset: 0,
+        InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+        InstanceDataStepRate: 0,
+    }];
+    let px = unsafe {
+        let mut pd = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: transmute_copy(&rs),
+            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr() as _, BytecodeLength: vs.len() },
+            PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.as_ptr() as _, BytecodeLength: ps.len() },
+            SampleMask: u32::MAX,
+            InputLayout: D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elems.as_ptr(), NumElements: 1 },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        pd.RasterizerState.DepthClipEnable = true.into();
+        pd.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        let pso: ID3D12PipelineState = dev.CreateGraphicsPipelineState(&pd).expect("graphics PSO");
+        let verts = [-1.0f32, -1.0, -1.0, 3.0, 3.0, -1.0];
+        let draw = runner::Draw { sgprs: vec![], scissor: [0, 0, 4, 4] };
+        runner::draw_on_multi(&dev, &pso, &rs, &verts, 8, &[draw], &[0; 4], &[tex], &[], 4, [0.0; 4]).expect("draw")
+    };
+    for (i, p) in px.iter().enumerate() {
+        assert_eq!(*p, [2.0, 1.5, 0.0, 1.0], "pixel {i}: (VS point sample, PS linear sample)");
+    }
+}
+
 /// A static sampler's S# word that the compiler writes bit-reversed (`s_brev_b32 s26, 40` is
 /// 0x14000000: a constant with only high bits set) is a constant like one from s_mov: the
 /// S# is a static sampler, not the sampler-heap entry its word 3 (0 here) would name.

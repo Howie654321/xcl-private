@@ -122,7 +122,7 @@ impl ComputeBuildKey {
         let shader_len = shader.len();
         Self {
             device,
-            node_mask,
+            node_mask: super::canonical_node_mask(node_mask),
             flags,
             shader,
             shader_digest,

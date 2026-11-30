@@ -4309,7 +4309,10 @@ unsafe extern "system" fn cl_reset(this: *mut c_void, allocator: *mut c_void, in
         std::mem::transmute(orig_fn(this, pc_slot!("ID3D12GraphicsCommandList", "Reset")));
     let prepared = super::bind::PreparedNativePipeline::new(initial_state as usize);
     let resolved = prepared.raw();
-    let hr = f(this, allocator, resolved as *mut c_void);
+    let hr = {
+        let _in_reset = super::late_release::InListReset::enter();
+        f(this, allocator, resolved as *mut c_void)
+    };
     preserve_vtable(this, ext);
     if hr >= 0 {
         if !super::title_textures::is_own_work() && !super::present::presenting() {
@@ -5429,17 +5432,28 @@ static ABI_RS_SAMPLERS: Mutex<Option<HashMap<(usize, Vec<u32>), usize>>> = Mutex
 
 /// The XCL ABI root signature with a pipeline's static samplers (the plain one without).
 unsafe fn abi_rs_for(this: *mut c_void, samplers: &[crate::gpu::recomp::pso::StaticSampler]) -> Option<*mut c_void> {
+    abi_rs_for_stages(this, samplers, 0)
+}
+
+/// `abi_rs_for` of a VS + PS pipeline: `samplers` are the VS's first `vs`, then the PS's, each
+/// stage's from register 0 (`pso::stage_static_samplers`).
+unsafe fn abi_rs_for_stages(this: *mut c_void, samplers: &[crate::gpu::recomp::pso::StaticSampler], vs: usize) -> Option<*mut c_void> {
     if samplers.is_empty() {
         return abi_rs_raw(this);
     }
-    let key = (this as usize, samplers.iter().flat_map(|(w, c)| w.iter().copied().chain([*c as u32])).collect::<Vec<_>>());
+    let vs = if vs < samplers.len() { vs } else { 0 };
+    // (a split set has one word more than five per sampler: its VS count)
+    let mut key = (this as usize, samplers.iter().flat_map(|(w, c)| w.iter().copied().chain([*c as u32])).collect::<Vec<_>>());
+    if vs > 0 {
+        key.1.push(vs as u32);
+    }
     let mut g = ABI_RS_SAMPLERS.lock().unwrap();
     let map = g.get_or_insert_with(HashMap::new);
     if let Some(&rs) = map.get(&key) {
         return Some(rs as *mut c_void);
     }
     let dev = ID3D12Device::from_raw_borrowed(&this)?;
-    match crate::gpu::recomp::pso::abi_root_signature_with(dev, true, samplers) {
+    match crate::gpu::recomp::pso::abi_graphics_root_signature_with(dev, samplers, vs) {
         Ok(rs) => {
             let raw = rs.into_raw();
             map.insert(key, raw as usize);
@@ -5544,8 +5558,8 @@ fn env_count(v: Option<&str>, default: usize, min: usize, max: usize) -> usize {
     v.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(default).clamp(min, max)
 }
 
-/// A counting semaphore: background driver compiles of big programs at once (`most` 0: the
-/// `huge_pso_concurrency` of the environment; `wanted_most` 0: `huge_pso_wanted_concurrency`).
+/// A counting semaphore: background driver compiles of big programs at once (`most` 0:
+/// `big_compiles_at_once`; `wanted_most` 0: the same for a wanted one).
 struct Slots {
     n: Mutex<usize>,
     cv: std::sync::Condvar,
@@ -5568,12 +5582,42 @@ impl Slots {
     }
 
     fn most(&self) -> usize {
-        if self.most == 0 { huge_pso_concurrency() } else { self.most }
+        if self.most == 0 { big_compiles_at_once(false) } else { self.most }
     }
 
     fn wanted_most(&self) -> usize {
-        if self.wanted_most == 0 { huge_pso_wanted_concurrency() } else { self.wanted_most }
+        if self.wanted_most == 0 { big_compiles_at_once(true) } else { self.wanted_most }
     }
+}
+
+/// Big (`huge_pso_bytes` to `GIANT_DRIVER_COMPILE`) driver compiles at once in the background
+/// (`wanted`: with a bind waiting for one). `XCL_HUGE_PSO_CONCURRENCY` and
+/// `XCL_HUGE_PSO_WANTED_CONCURRENCY` fix these numbers when either one is set. Otherwise there is
+/// one compile for every `BIG_COMPILE_COMMIT` of commit left over DXC's reserve, up to the
+/// compile threads, and never fewer than 1 and 2. A wanted compile gets one more slot than the
+/// background ones. With 20 GiB of commit free a retail title's 300 KB light-proxy, clearcoat and
+/// material-heavy mesh pipelines (2.5 - 3.6 s each in an NVIDIA driver) went one at a time, two
+/// when a bind waited.
+fn big_compiles_at_once(wanted: bool) -> usize {
+    use crate::gpu::recomp::dxc;
+    static FIXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let fixed = *FIXED.get_or_init(|| {
+        std::env::var_os("XCL_HUGE_PSO_CONCURRENCY").is_some() || std::env::var_os("XCL_HUGE_PSO_WANTED_CONCURRENCY").is_some()
+    });
+    let base = if wanted { huge_pso_wanted_concurrency() } else { huge_pso_concurrency() };
+    if fixed {
+        return base;
+    }
+    big_slots(base, wanted, dxc::commit_free(), dxc::memory_reserve(), BIG_COMPILE_COMMIT, dxc::compile_threads())
+}
+
+/// The commit one big driver compile is given room for: the 3 GB the class waits for to start
+/// (`big_compile_headroom`), half of it once it runs.
+const BIG_COMPILE_COMMIT: u64 = 3 << 29;
+
+fn big_slots(base: usize, wanted: bool, free: Option<u64>, reserve: u64, each: u64, threads: usize) -> usize {
+    let room = free.map_or(0, |free| (free.saturating_sub(reserve) / each.max(1)).min(threads as u64) as usize);
+    base.max(room + usize::from(wanted))
 }
 
 pub(super) struct SlotGuard(&'static Slots);
@@ -5824,6 +5868,69 @@ pub(super) fn big_compile_commit_free(need: u64) -> bool {
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     unsafe { GlobalMemoryStatusEx(&mut m) == 0 || m.ullAvailPageFile >= need }
+}
+
+/// The driver compiles of a split program's pieces (`largest`: the biggest one's DXIL) that go
+/// on at once: up to `compile_threads`, as many as the commit left over `dxc::memory_reserve`
+/// has room for at `piece_headroom` each, and one when that is not known.
+pub(crate) fn piece_builds_at_once(count: usize, largest: usize) -> usize {
+    use crate::gpu::recomp::dxc;
+    pieces_at_once(count, dxc::compile_threads(), dxc::commit_free(), dxc::memory_reserve(), piece_headroom(largest))
+}
+
+fn pieces_at_once(count: usize, threads: usize, free: Option<u64>, reserve: u64, each: u64) -> usize {
+    let room = free.map_or(1, |free| (free.saturating_sub(reserve) / each.max(1)).min(usize::MAX as u64) as usize);
+    room.min(count).min(threads).max(1)
+}
+
+/// The commit one piece's driver compile may take, with room to spare: a retail title's biggest
+/// program's nine pieces (108 KB of DXIL each on average) took 897 MiB of commit at their peak
+/// built at once on an NVIDIA driver, 586 MiB one after another (~40 MiB for each one more).
+fn piece_headroom(dxil_len: usize) -> u64 {
+    (128u64 << 20).max(dxil_len as u64 * 1024)
+}
+
+#[cfg(test)]
+mod big_slot_tests {
+    use super::*;
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn big_compiles_follow_the_commit_left_over_the_reserve() {
+        let each = BIG_COMPILE_COMMIT;
+        // 20 GiB free, 6 GiB reserved: nine at 1.5 GiB each, ten with a bind waiting
+        assert_eq!(big_slots(1, false, Some(20 * GIB), 6 * GIB, each, 31), 9);
+        assert_eq!(big_slots(2, true, Some(20 * GIB), 6 * GIB, each, 31), 10);
+        // the compile threads cap it
+        assert_eq!(big_slots(1, false, Some(200 * GIB), 6 * GIB, each, 15), 15);
+        // short of commit, or not known: one and two, as before
+        assert_eq!(big_slots(1, false, Some(7 * GIB), 6 * GIB, each, 31), 1);
+        assert_eq!(big_slots(2, true, Some(7 * GIB), 6 * GIB, each, 31), 2);
+        assert_eq!(big_slots(1, false, None, 6 * GIB, each, 31), 1);
+        assert_eq!(big_slots(2, true, None, 6 * GIB, each, 31), 2);
+    }
+}
+
+#[cfg(test)]
+mod piece_width_tests {
+    use super::*;
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn piece_builds_follow_the_commit_left_over_the_reserve() {
+        let each = piece_headroom(0);
+        // room for three over the reserve, of nine pieces on sixteen threads
+        assert_eq!(pieces_at_once(9, 16, Some(6 * GIB + 3 * each), 6 * GIB, each), 3);
+        // plenty of commit: the pieces, then the threads
+        assert_eq!(pieces_at_once(9, 16, Some(64 * GIB), 2 * GIB, each), 9);
+        assert_eq!(pieces_at_once(40, 16, Some(64 * GIB), 2 * GIB, each), 16);
+        // under the reserve, or not known: one at a time, never none
+        assert_eq!(pieces_at_once(9, 16, Some(GIB), 6 * GIB, each), 1);
+        assert_eq!(pieces_at_once(9, 16, None, 6 * GIB, each), 1);
+        assert_eq!(pieces_at_once(0, 16, Some(64 * GIB), 0, each), 1);
+        // a bigger piece needs more of it
+        assert!(piece_headroom(4 << 20) > piece_headroom(0));
+    }
 }
 
 #[cfg(test)]
@@ -6374,57 +6481,34 @@ enum ComputeBuild {
     CachedWhole,
     // The chain root signature has a separate on-disk namespace.
     DirectChain,
-    IndirectChain,
 }
 
-fn uses_prepared_compute_node(node: u32, device: &ID3D12Device) -> bool {
-    node == 1 && unsafe { device.GetNodeCount() } == 1
+/// On single-GPU D3D12 adapters, `NodeMask = 0` and `NodeMask = 1` both mean node 0.
+/// Canonicalize `1 -> 0` so offline-precompiled driver blobs (`NodeMask = 0`) hit at runtime
+/// when console titles pass `NodeMask = 1`.
+fn canonical_node_mask(node_mask: u32) -> u32 {
+    if node_mask == 1 { 0 } else { node_mask }
 }
 
+/// (`compute_container_exact` canonicalizes a single node's `NodeMask = 1` to 0, so a blob
+/// prepared with 0 is found for a console title's 1 in every build mode)
 unsafe fn compute_container(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE_PIPELINE_STATE_DESC, rs: *mut c_void,
     dxil: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], record: u64, riid: *const GUID,
     ppv: *mut *mut c_void, mode: ComputeBuild) -> (HRESULT, std::time::Duration, bool, Option<usize>) {
-    let cached_only = mode == ComputeBuild::CachedWhole;
-    if ID3D12Device::from_raw_borrowed(&this)
-        .is_some_and(|device| uses_prepared_compute_node(d.NodeMask, device))
-    {
-        // The console names its only node explicitly. The prepared Windows descriptor uses zero.
-        // Keep each chain's root identity and accept old blobs built with the original mask.
-        let mut single_node = std::ptr::read(d);
-        single_node.NodeMask = 0;
-        let prepared = compute_container_exact(this, f, &single_node, rs, dxil, samplers, record, riid, ppv, mode, true);
-        if prepared.0 >= 0 && matches!(mode, ComputeBuild::DirectChain | ComputeBuild::IndirectChain)
-            && dxil.len() >= huge_pso_bytes()
-        {
-            static NOTED: AtomicBool = AtomicBool::new(false);
-            if !NOTED.swap(true, Ordering::Relaxed) {
-                crate::xlog_info!("D3D12.X: reused a single-node preload for compute chain record {record:016x}");
-            }
-        }
-        if prepared.0 >= 0 || !stale_cached_pso_refusal(prepared.0) {
-            return prepared;
-        }
-        let legacy = compute_container_exact(this, f, d, rs, dxil, samplers, record, riid, ppv, mode, true);
-        if legacy.0 >= 0 || !stale_cached_pso_refusal(legacy.0) || cached_only {
-            return legacy;
-        }
-        return compute_container_exact(this, f, &single_node, rs, dxil, samplers, record, riid, ppv, mode, false);
-    }
-    compute_container_exact(this, f, d, rs, dxil, samplers, record, riid, ppv, mode, cached_only)
+    compute_container_exact(this, f, d, rs, dxil, samplers, record, riid, ppv, mode, mode == ComputeBuild::CachedWhole)
 }
 
 unsafe fn compute_container_exact(this: *mut c_void, f: PsoFn, d: &D3D12_COMPUTE_PIPELINE_STATE_DESC, rs: *mut c_void,
     dxil: &[u8], samplers: &[crate::gpu::recomp::pso::StaticSampler], record: u64, riid: *const GUID,
     ppv: *mut *mut c_void, mode: ComputeBuild, cached_only: bool) -> (HRESULT, std::time::Duration, bool, Option<usize>) {
     let mut copy: D3D12_COMPUTE_PIPELINE_STATE_DESC = std::ptr::read(d);
+    copy.NodeMask = canonical_node_mask(copy.NodeMask);
     copy.pRootSignature = std::mem::transmute::<*mut c_void, std::mem::ManuallyDrop<Option<ID3D12RootSignature>>>(rs);
     copy.CS = bytecode(dxil);
     copy.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
     let library_name = match mode {
         ComputeBuild::DirectChain => driver_cache::name_for_chain_root_node(
             dxil, copy.Flags.0, driver_cache::ChainRoot::DirectConstants, samplers, copy.NodeMask),
-        ComputeBuild::IndirectChain => driver_cache::name_for_chain_root_node(
-            dxil, copy.Flags.0, driver_cache::ChainRoot::IndirectCbv, samplers, copy.NodeMask),
         _ => driver_cache::name_for_root_node(dxil, copy.Flags.0, false, samplers, copy.NodeMask),
     };
     let use_history = matches!(mode, ComputeBuild::Whole | ComputeBuild::CachedWhole)
@@ -6645,6 +6729,7 @@ pub(crate) mod driver_cache {
         dxil: &[u8], flags: i32, samplers: &[StaticSampler], node_mask: u32, ext: &str,
     ) -> String {
         let mut base = format!("{:016x}-{:x}-{:x}", crate::gpu::shader::fnv64(dxil), dxil.len(), flags);
+        let node_mask = super::canonical_node_mask(node_mask);
         if node_mask != 0 {
             base += &format!("-n{node_mask:x}");
         }
@@ -6693,13 +6778,6 @@ pub(crate) mod driver_cache {
 
     pub fn path_for_name(name: &str) -> Option<PathBuf> {
         enabled().then(|| crate::gpu::recomp::dxc::cache_dir().join("driver").join(name))
-    }
-
-    pub fn path_for_chain_root_node(
-        dxil: &[u8], flags: i32, root: ChainRoot, samplers: &[StaticSampler], node_mask: u32,
-    ) -> Option<PathBuf> {
-        enabled().then(|| crate::gpu::recomp::dxc::cache_dir().join("driver")
-            .join(name_for_chain_root_node(dxil, flags, root, samplers, node_mask)))
     }
 
     pub fn graphics_path(hash: u64, bytes: usize) -> Option<PathBuf> {
@@ -8195,12 +8273,13 @@ unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, desc: *const
         }
     };
     let mut samplers = vs_c.samplers;
+    let vs_samplers = samplers.len();
     let vs_dxil = vs_c.dxil;
     let ps_started = std::time::Instant::now();
     let vs_took = ps_started - vs_started;
     let rt32 = rt32_mask_d3d12(d.NumRenderTargets, &d.RTVFormats);
     let ps_dxil = match shader_bytes(&d.PS) {
-        Some(p) if is_console(p) => match crate::gpu::recomp::pso::console_ps_to_dxil_for(p, samplers.len() as u32, split, rt32) {
+        Some(p) if is_console(p) => match crate::gpu::recomp::pso::console_ps_to_dxil_for(p, 0, split, rt32) {
             Ok(b) => {
                 samplers.extend(b.samplers);
                 Some(b.dxil)
@@ -8214,7 +8293,7 @@ unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, desc: *const
         None => None,
     };
     let ps_took = ps_started.elapsed();
-    let rs = abi_rs_for(this, &samplers)?;
+    let rs = abi_rs_for_stages(this, &samplers, vs_samplers)?;
     let mut copy: D3D12_GRAPHICS_PIPELINE_STATE_DESC = std::ptr::read(d);
     copy.pRootSignature = std::mem::transmute::<*mut c_void, std::mem::ManuallyDrop<Option<ID3D12RootSignature>>>(rs);
     copy.VS = bytecode(&vs_dxil);
@@ -8834,9 +8913,11 @@ unsafe fn warm_graphics(dev: Dev, d: &OwnedDesc) {
         return;
     }
     let split = graphics_wave32(this);
-    let Ok(vs_c) = console_to_dxil_for(vs, Stage::Vertex, 0, split) else { return };
+    if console_to_dxil_for(vs, Stage::Vertex, 0, split).is_err() {
+        return;
+    }
     if let Some(ps) = shader_bytes(&desc.PS).filter(|p| is_console(p)) {
-        let _ = console_to_dxil_for(ps, Stage::Pixel, vs_c.samplers.len() as u32, split);
+        let _ = console_to_dxil_for(ps, Stage::Pixel, 0, split);
     }
 }
 
@@ -9620,6 +9701,7 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
             }
         }
     }
+    let node_mask = canonical_node_mask(node_mask);
     let fc: PsoFn = std::mem::transmute(orig_fn(this, slot_of(this, "CreateComputePipelineState")));
     let mut cdesc = D3D12_COMPUTE_PIPELINE_STATE_DESC::default();
     cdesc.NodeMask = node_mask;
@@ -11071,11 +11153,12 @@ unsafe fn translated_graphics_stream_once(this: *mut c_void, desc: *const c_void
     let split = graphics_wave32(this);
     let vs_c = match console_to_dxil_for(vs, Stage::Vertex, 0, split) { Ok(b) => b, Err(e) => { note_translation_error(format!("VS: {e}")); return Some(E_INVALIDARG); } };
     let mut samplers = vs_c.samplers;
+    let vs_samplers = samplers.len();
     let console_ps = subs.iter().find(|s| s.0 == 2).and_then(|s| payload_shader(s.1));
     let (rt_count, rt_formats) = stream_rt_formats(&subs);
     let rt32 = rt32_mask_d3d12(rt_count, &rt_formats);
     let ps_dxil = match console_ps {
-        Some(p) if is_console(p) => match crate::gpu::recomp::pso::console_ps_to_dxil_for(p, samplers.len() as u32, split, rt32) {
+        Some(p) if is_console(p) => match crate::gpu::recomp::pso::console_ps_to_dxil_for(p, 0, split, rt32) {
             Ok(b) => { samplers.extend(b.samplers); Some(b.dxil) }
             Err(e) => { note_translation_error(format!("PS: {e}")); return Some(E_INVALIDARG); }
         },
@@ -11084,7 +11167,7 @@ unsafe fn translated_graphics_stream_once(this: *mut c_void, desc: *const c_void
     };
     let is_rect = subs.iter().find(|s| s.0 == 14 && s.1.len() >= 4).is_some_and(|s| i32::from_le_bytes(s.1[0..4].try_into().unwrap()) == RECT_LIST_TYPE);
     let rect_gs = if is_rect && !subs.iter().any(|s| s.0 == 5 && payload_shader(s.1).is_some()) { rect_list_gs(vs, console_ps).map_err(|e| note_translation_error(format!("rect list drawn as triangles: {e}"))).ok() } else { None };
-    let Some(rs) = abi_rs_for(this, &samplers) else { return Some(E_INVALIDARG) };
+    let Some(rs) = abi_rs_for_stages(this, &samplers, vs_samplers) else { return Some(E_INVALIDARG) };
     let ps_hash = console_ps.map_or(0, crate::gpu::shader::fnv64);
     let (no_stencil, no_cull) = (debug_pso_switch("XCL_DEBUG_NO_STENCIL", ps_hash), debug_pso_switch("XCL_DEBUG_NO_CULL", ps_hash));
     let fs: PsoFn = std::mem::transmute(orig_fn(this, slot_of(this, "CreatePipelineState")));
@@ -13923,6 +14006,19 @@ mod map_tests {
         let mut stream = StreamOut::default();
         stream.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK, &4u32);
         assert_eq!(stream_node_mask(&stream_subobjects(&stream.0).unwrap()), 4);
+    }
+
+    #[test]
+    fn node_mask_one_canonicalizes_to_zero_for_driver_cache() {
+        let dxil = b"DXBC_TEST";
+        assert_eq!(
+            driver_cache::name_for_root_node(dxil, 0, false, &[], 0),
+            driver_cache::name_for_root_node(dxil, 0, false, &[], 1),
+        );
+        assert_ne!(
+            driver_cache::name_for_root_node(dxil, 0, false, &[], 0),
+            driver_cache::name_for_root_node(dxil, 0, false, &[], 2),
+        );
     }
 
     #[test]

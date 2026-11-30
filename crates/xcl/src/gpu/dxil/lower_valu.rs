@@ -5,6 +5,7 @@ use super::lower::{err, ext_encoding, Dst, LResult, Lw, Mods, VAR_VGPR};
 use super::module::{BinOp, Pred, Value};
 use super::ops_core::op;
 use crate::gpu::rdna2::{self, Decoded, Encoding, Operand, Variant};
+use crate::gpu::recomp::ps_masks::Form as PsForm;
 
 /// A source operand: one dword, or a mask pair (SGPR pair / VCC).
 #[derive(Clone, Copy)]
@@ -212,8 +213,13 @@ impl Lw {
                     let fib = self.b(fi);
                     let ok0 = self.lor(fib, on);
                     let ok = self.land(valid, ok0);
-                    let src_l = self.sel(ok, lc, self.lane);
-                    let r = self.read_lane_half(v, src_l);
+                    let r = if self.is_pixel() && ctrl <= 0xff {
+                        let q = self.read_quad_permutation(v, ctrl as u32);
+                        self.sel(ok, q, v)
+                    } else {
+                        let src_l = self.sel(ok, lc, self.lane);
+                        self.read_lane_half(v, src_l)
+                    };
                     let (rm, bm) = (fv("ROW_MASK") as u32, fv("BANK_MASK") as u32);
                     let lane = self.lane;
                     let row = self.lshrc(lane, 4);
@@ -1301,6 +1307,26 @@ impl Lw {
             if matches!(dst, Dst::Null) && matches!(ty, "f32" | "i32" | "u32") {
                 return Ok(());
             }
+            // the forms `recomp::ps_masks` found enough for this mask
+            let form = if self.split { None } else { self.ps_masks.get(&d.pc).copied() };
+            if let Some(form) = form {
+                let c = self.vopc_cond(d, opn, ty, ua, ub, m)?;
+                let (lo, hi) = if form == PsForm::Uniform {
+                    let (el, eh) = self.exec_mask();
+                    let z = self.c(0);
+                    (self.sel(c, el, z), self.sel(c, eh, z))
+                } else {
+                    let a = self.act();
+                    let c = self.land(a, c);
+                    self.ballot_ps_local(c, form == PsForm::Own)
+                };
+                if self.wave64 {
+                    self.write64(&dst, lo, hi);
+                } else {
+                    self.write32(&dst, lo);
+                }
+                return Ok(());
+            }
             let is_vgpr = |o: &Operand| match o.field {
                 Some("LITERAL") | None => false,
                 Some(f) => {
@@ -1336,7 +1362,18 @@ impl Lw {
                 let sh = self.shlc(up, p);
                 q = self.or(q, sh);
             }
-            let (lo, hi) = self.ballot_ps_quad(q);
+            let (mut lo, mut hi) = self.ballot_ps_quad(q);
+            let own_cond = self.vopc_cond(d, opn, ty, ua, ub, m)?;
+            let own_active = self.act();
+            let own_bit = self.land(own_active, own_cond);
+            // the quad's live lanes read this lane's EXEC bit from their own copy of EXEC,
+            // which a compare in the local form may have left without it (`recomp::ps_masks`)
+            if !self.ps_masks.is_empty() && !self.split {
+                let (ol, oh) = self.ballot_ps_local(own_bit, true);
+                lo = self.or(lo, ol);
+                hi = self.or(hi, oh);
+            }
+            self.note_own_bit(lo, hi, own_bit);
             if self.wave64 {
                 self.write64(&dst, lo, hi);
             } else {
@@ -1384,8 +1421,31 @@ impl Lw {
         })
     }
 
-    /// The recompiler's `float_compare`: NaN tested explicitly.
+    /// Float compare: single-instruction IEEE-754 ordered/unordered `fcmp` for `f32`,
+    /// explicit `isnan_d` for `f64`.
     pub fn float_compare(&mut self, opn: &str, a: Value, b: Value) -> Option<Value> {
+        let is_f32 = self.s.m.type_of(a) == self.s.m.f32();
+        if is_f32 {
+            return Some(match opn {
+                "f" => self.b(false),
+                "t" | "tru" => self.b(true),
+                "lt" => self.fcmp(Pred::FOLt, a, b),
+                "eq" => self.fcmp(Pred::FOEq, a, b),
+                "le" => self.fcmp(Pred::FOLe, a, b),
+                "gt" => self.fcmp(Pred::FOGt, a, b),
+                "ge" => self.fcmp(Pred::FOGe, a, b),
+                "lg" => self.fcmp(Pred::FONe, a, b),
+                "o" => self.fcmp(Pred::FOrd, a, b),
+                "u" => self.fcmp(Pred::FUno, a, b),
+                "nlt" => self.fcmp(Pred::FUGe, a, b),
+                "neq" => self.fcmp(Pred::FUNe, a, b),
+                "nle" => self.fcmp(Pred::FUGt, a, b),
+                "ngt" => self.fcmp(Pred::FULe, a, b),
+                "nge" => self.fcmp(Pred::FULt, a, b),
+                "nlg" => self.fcmp(Pred::FUEq, a, b),
+                _ => return None,
+            });
+        }
         let rel = |s: &mut Self, r: &str| -> Option<Value> {
             Some(match r {
                 "lt" => s.fcmp(Pred::FOLt, a, b),

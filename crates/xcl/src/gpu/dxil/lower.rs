@@ -292,6 +292,9 @@ pub struct Lw {
     pub static_used: Vec<([u32; 4], bool, super::ops::Sampler)>,
     pub sampler_base: u32,
     pub exec_cache: HashMap<(Block, Value, Value), Value>,
+    /// masks (lo, hi; wave32: lo, lo) made from a lane predicate, with this lane's bit of
+    /// each: that predicate, defined before the mask ([`Lw::lanebit`] need not read the word)
+    pub own_bits: HashMap<(Value, Value), Value>,
     /// dynamic block-start PC `(blk_pc_val, rep_blk_pc)` when lowering compact `S_GETPC_B64` blocks
     pub compact_blk_pc: Option<(Value, u64)>,
     /// dynamic 32-bit literal value when lowering a single-literal parameterized compact block
@@ -335,6 +338,8 @@ pub struct Lw {
     pub gfx_half: Option<Value>,
     /// split form: SGPRs whole-live after each instruction (`recomp::x64_masks::by_pc`)
     pub whole_live: std::collections::BTreeMap<u64, u128>,
+    /// pixel shaders: compares whose mask needs less than the per-quad form (`recomp::ps_masks`)
+    pub ps_masks: std::collections::BTreeMap<u64, crate::gpu::recomp::ps_masks::Form>,
     /// set when an exchange was needed where it is not supported
     pub exchange_error: Option<String>,
     pub pc: u64,
@@ -730,6 +735,9 @@ impl Lw {
         self.selc(none, u32::MAX, s)
     }
     pub fn reversebits(&mut self, a: Value) -> Value {
+        if let Some(v) = self.s.m.const_u64(a) {
+            return self.c((v as u32).reverse_bits());
+        }
         self.s.bfrev(a)
     }
     pub fn uitof(&mut self, a: Value) -> Value {

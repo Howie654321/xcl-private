@@ -771,6 +771,16 @@ pub fn set_memory_reserve(gb: u64) {
     RESERVE_GB.store(gb, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The commit in bytes `wait_for_memory` keeps free besides the compiles.
+pub fn memory_reserve() -> u64 {
+    RESERVE_GB.load(Ordering::Relaxed) << 30
+}
+
+/// Available page-file commit bytes from Windows, or `None` if the query fails.
+pub fn commit_free() -> Option<u64> {
+    avail_page_file()
+}
+
 /// Compiles running on the DXC workers (`wait_for_memory` lets them in).
 struct MemoryGate {
     gate: Mutex<()>,

@@ -275,6 +275,7 @@ impl Default for Module {
     }
 }
 
+
 impl Module {
     pub fn new() -> Self {
         Module {
@@ -1666,6 +1667,42 @@ impl Module {
             }
         }
         (has_double_fma, has_res_heap, has_smp_heap, has_i64_atomic_gs, has_i64_atomic_res, has_uav_tex_load)
+    }
+    /// The `f32` value of a float constant (also unwraps `bitcast i32_const to float`).
+    pub fn const_f32(&self, v: Value) -> Option<f32> {
+        match v {
+            Value::Const(c) => match &self.consts[c as usize] {
+                ConstDef::Float(t, bits) if matches!(self.types[t.0 as usize], TypeDef::Float) => Some(f32::from_bits(*bits as u32)),
+                _ => None,
+            },
+            Value::Inst(i) => match self.insts[i as usize].op {
+                Op::Cast(CastOp::BitCast, src, to) if matches!(self.types[to.0 as usize], TypeDef::Float) => {
+                    self.const_u64(src).map(|b| f32::from_bits(b as u32))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    /// The operator and operands of `v` if it is a binary instruction.
+    pub fn bin_of(&self, v: Value) -> Option<(BinOp, Value, Value)> {
+        match v {
+            Value::Inst(i) => match self.insts[i as usize].op {
+                Op::Bin(op, a, b, _) => Some((op, a, b)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    /// The condition and arms of `v` if it is a `select`.
+    pub fn select_of(&self, v: Value) -> Option<(Value, Value, Value)> {
+        match v {
+            Value::Inst(i) => match self.insts[i as usize].op {
+                Op::Select(c, t, f) => Some((c, t, f)),
+                _ => None,
+            },
+            _ => None,
+        }
     }
     /// The integer value of a constant (zero-extended from its width).
     pub fn const_u64(&self, v: Value) -> Option<u64> {

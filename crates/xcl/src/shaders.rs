@@ -13,6 +13,7 @@ use std::sync::Mutex;
 
 use crate::gpu::{dxbc, pack, rdna2, recomp, shader, xbox};
 use crate::hle::d3d12x::gfx_records;
+use crate::hle::d3d12x::pso_async::WORKER_STACK;
 pub(crate) mod pso_corpus;
 pub(crate) mod pipeline_library;
 pub(crate) mod history_compute;
@@ -1273,7 +1274,9 @@ pub fn run(path: &Path, args: &[String]) -> i32 {
         }
     };
     if let Some((manifest, cutoff)) = milestone {
-        return match milestone::run(&input, manifest, cutoff, runtime_windows(), opts.split) {
+        // it translates and builds on its thread: the workers' stack
+        let windows = runtime_windows();
+        return match on_worker_stack("xcl-milestone", || milestone::run(&input, manifest, cutoff, windows, opts.split)) {
             Ok(()) => 0,
             Err(e) => { eprintln!("xcl shaders: {e}"); 2 }
         };
@@ -1458,12 +1461,106 @@ enum MeasureError {
     Failed(String),
 }
 
+/// A thread for offline pipeline builds, named (an overflow message names it) and with the stack
+/// of the runtime's pipeline workers (`WORKER_STACK`): the driver compiles on the calling thread,
+/// and on the main thread's 1 MB or a default thread's 2 MB a build the workers make could
+/// overflow (RADV under Wine on the compact form's biggest programs, #1269)
+pub(crate) fn worker_thread(name: String) -> std::thread::Builder {
+    std::thread::Builder::new().name(name).stack_size(WORKER_STACK)
+}
+
+/// `f` on a `worker_thread`
+fn on_worker_stack<T: Send>(name: &str, f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        let h = worker_thread(name.into()).spawn_scoped(s, f).expect("a pipeline thread");
+        h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
+    })
+}
+
+/// `f` on `n` `worker_thread`s (`{name}-{k}`) at once, all joined when it returns
+fn on_worker_threads(name: &str, n: usize, f: impl Fn() + Sync) {
+    std::thread::scope(|s| {
+        for k in 0..n {
+            worker_thread(format!("{name}-{k}")).spawn_scoped(s, &f).expect("a pipeline thread");
+        }
+    });
+}
+
+#[cfg(test)]
+mod worker_stack_tests {
+    use super::{on_worker_stack, WORKER_STACK};
+
+    fn stack_reserve() -> usize {
+        let (mut lo, mut hi) = (0usize, 0usize);
+        unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut lo, &mut hi) };
+        hi - lo
+    }
+
+    #[test]
+    fn offline_builds_run_on_the_runtime_workers_stack() {
+        assert!(on_worker_stack("xcl-test", stack_reserve) >= WORKER_STACK);
+        assert_eq!(on_worker_stack("xcl-test", || 7), 7);
+    }
+
+    /// (stack reserve, name) of every `precompile` thread that ran, from every test
+    static PRECOMPILE_THREADS: std::sync::Mutex<Vec<(usize, Option<String>)>> = std::sync::Mutex::new(Vec::new());
+
+    /// called on `precompile`'s threads
+    pub(super) fn note_precompile_thread() {
+        let name = std::thread::current().name().map(String::from);
+        PRECOMPILE_THREADS.lock().unwrap().push((stack_reserve(), name));
+    }
+
+    #[test]
+    fn precompile_threads_are_named_and_get_the_workers_stack() {
+        // (a missing file: no translation, no device, nothing written to a cache)
+        let missing = std::env::temp_dir().join(format!("xcl-precompile-stack-{}.bin", std::process::id()));
+        let input = super::Input::Files(vec![missing]);
+        super::precompile(&input, 1, 4, Some(false), None, false, None, None, None, std::time::Instant::now(), None, None, None).unwrap();
+        let seen = PRECOMPILE_THREADS.lock().unwrap();
+        assert!(!seen.is_empty());
+        for (stack, name) in seen.iter() {
+            assert!(*stack >= WORKER_STACK, "{name:?}: {stack} B");
+            assert!(name.as_deref().is_some_and(|n| n.starts_with("xcl-precompile-")), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn deferred_pipeline_jobs_build_on_the_workers_stack() {
+        let stacks = std::sync::Mutex::new(Vec::new());
+        super::run_pipeline_jobs(vec![0, 1, 2], 2, |_| stacks.lock().unwrap().push(stack_reserve()));
+        let stacks = stacks.into_inner().unwrap();
+        assert_eq!(stacks.len(), 3);
+        assert!(stacks.iter().all(|&s| s >= WORKER_STACK));
+    }
+
+    // (the graphics and corpus builders' own call sites need a device; this pins their helper)
+    #[test]
+    fn worker_threads_are_named_and_get_the_workers_stack() {
+        let seen = std::sync::Mutex::new(Vec::new());
+        super::on_worker_threads("xcl-graphics-pipeline", 3, || {
+            seen.lock().unwrap().push((stack_reserve(), std::thread::current().name().map(String::from)));
+        });
+        let mut seen = seen.into_inner().unwrap();
+        seen.sort_by(|a, b| a.1.cmp(&b.1));
+        assert!(seen.iter().all(|&(s, _)| s >= WORKER_STACK));
+        let names: Vec<_> = seen.into_iter().filter_map(|(_, n)| n).collect();
+        assert_eq!(names, ["xcl-graphics-pipeline-0", "xcl-graphics-pipeline-1", "xcl-graphics-pipeline-2"]);
+    }
+
+    #[test]
+    fn a_panic_on_the_worker_reaches_the_caller() {
+        let r = std::panic::catch_unwind(|| on_worker_stack("xcl-test", || panic!("build")));
+        assert!(r.is_err());
+    }
+}
+
 /// Compile one exact console compute shader through DXC, then time only the driver's
 /// `CreateComputePipelineState`. The implicit D3D and driver caches must both be disabled;
 /// refusing to do that is an error rather than a misleading warm-cache measurement.
 /// This is the HLSL path the runtime uses by default (not `XCL_DIRECT_DXIL`).
 fn measure_pso(input: &Input, hash: u64, repeat: usize, windows: u32, split: Option<bool>) -> i32 {
-    match measure_pso_result(input, hash, repeat, windows, split) {
+    match on_worker_stack("xcl-measure-pso", || measure_pso_result(input, hash, repeat, windows, split)) {
         Ok(()) => 0,
         Err(MeasureError::Unavailable(e) | MeasureError::Failed(e)) => {
             eprintln!("xcl shaders --measure-pso: {e}");
@@ -1713,16 +1810,19 @@ fn split_piece_roots(prewarm_indirect: bool) -> &'static [PipelineRoot] {
     }
 }
 
+/// Whether startup preparation builds a split program's dispatch chain once its whole form was
+/// tried: not when the whole was built and its driver blob is on disk. The runtime then takes the
+/// whole (`CachedWhole`) and never builds the chain, for direct and indirect dispatches alike.
+fn chain_needed(whole_built: bool, blob_on_disk: bool) -> bool {
+    !(whole_built && blob_on_disk)
+}
+
 fn split_whole_roots(prewarm_indirect: bool) -> &'static [PipelineRoot] {
     if prewarm_indirect {
         &[PipelineRoot::DirectChain, PipelineRoot::IndirectChain]
     } else {
         &[]
     }
-}
-
-fn required_piece_workers(piece_count: usize, root: PipelineRoot) -> usize {
-    if root == PipelineRoot::IndirectChain { piece_count.min(2) } else { 1 }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -1827,15 +1927,6 @@ mod inflight_build_tests {
             super::split_whole_roots(true),
             &[PipelineRoot::DirectChain, PipelineRoot::IndirectChain],
         );
-    }
-
-    #[test]
-    fn required_indirect_piece_preparation_is_capped_at_two_workers() {
-        assert_eq!(super::required_piece_workers(0, PipelineRoot::IndirectChain), 0);
-        assert_eq!(super::required_piece_workers(1, PipelineRoot::IndirectChain), 1);
-        assert_eq!(super::required_piece_workers(2, PipelineRoot::IndirectChain), 2);
-        assert_eq!(super::required_piece_workers(25, PipelineRoot::IndirectChain), 2);
-        assert_eq!(super::required_piece_workers(25, PipelineRoot::DirectChain), 1);
     }
 
     #[test]
@@ -2370,6 +2461,100 @@ mod pipeline_cap_tests {
             assert_eq!(pipelines.reused.load(Ordering::Relaxed), reused_before + 1);
         }
     }
+
+    #[test]
+    fn a_split_programs_chain_is_prepared_only_without_its_whole() {
+        use super::chain_needed;
+        assert!(!chain_needed(true, true), "the runtime takes the whole");
+        assert!(chain_needed(true, false), "built but not kept: the runtime would not find it");
+        assert!(chain_needed(false, false), "refused or over the cap");
+        assert!(chain_needed(false, true), "a blob the build did not take");
+    }
+
+    /// Startup preparation (`prepare_compiled_compute`) of a split program builds its whole once,
+    /// under the ABI root, and no chain; with the whole over the cap it builds the pieces instead.
+    #[test]
+    fn startup_preparation_builds_a_split_programs_whole_and_no_chain() {
+        use super::{Pipelines, recomp};
+        use crate::hle::d3d12x::real::driver_cache;
+        use std::sync::Arc;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let _serial = crate::shaders::pipeline_library::BUILD_TEST.lock().unwrap_or_else(|e| e.into_inner());
+
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        if let Err(reason) = recomp::dxc::location() {
+            recomp::runner::skip_test(&format!("no DXC: {reason}"));
+            return;
+        }
+        let mut pipelines = match Pipelines::new() {
+            Ok(pipelines) => pipelines,
+            Err(reason) => {
+                recomp::runner::skip_test(&format!("no D3D12 device: {reason}"));
+                return;
+            }
+        };
+        let compile = |src: &str| recomp::dxc::compile(src, "main", "cs_6_6", &[]).expect("DXC compile");
+        let piece = |n: u32| compile(&format!(
+            "RWByteAddressBuffer mem : register(u2); RWByteAddressBuffer sc : register(u0, space2); \
+             cbuffer ch : register(b0, space2) {{ uint4 meta; }}; \
+             [numthreads(1,1,1)] void main() {{ sc.Store(0, meta.w + {n}); mem.Store({}, meta.x); }}", n * 4));
+        let (piece0, piece1) = (piece(1), piece(2));
+        let whole = compile(
+            "RWByteAddressBuffer mem : register(u2); \
+             [numthreads(1,1,1)] void main() { \
+             uint x = mem.Load(0); uint y = mem.Load(4); uint z = mem.Load(8); uint w = mem.Load(12); \
+             mem.Store(0, x ^ y ^ z ^ w ^ 0x12345678u); mem.Store(4, (x + y) * (z + w) + 7u); \
+             mem.Store(8, (x * 3u) ^ (y * 5u) ^ (z * 7u)); mem.Store(12, x + y + z + w); \
+             uint a = mem.Load(16); uint b = mem.Load(20); uint c = mem.Load(24); uint d = mem.Load(28); \
+             mem.Store(16, (a ^ x) * (b + y) + 11u); mem.Store(20, (c * 13u) ^ (d + z) ^ w); \
+             mem.Store(24, (a + b + c + d) * 17u); mem.Store(28, (a * b) ^ (c * d) ^ 0x9e3779b9u); }",
+        );
+        let compiled = recomp::pso::Compiled {
+            dispatch_chain: Some(Arc::new(crate::gpu::dxil::kernel::DispatchChain {
+                pieces: vec![piece0.clone(), piece1.clone()],
+                dwords_per_group: 4,
+            })),
+            dxil: whole.clone(),
+            samplers: vec![],
+            dispatch_remap: None,
+        };
+        let blobs = |dir: &std::path::Path| {
+            let mut names: Vec<String> = std::fs::read_dir(dir).unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".pso"))
+                .collect();
+            names.sort();
+            names
+        };
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let scratch = |side: &str| {
+            let dir = std::env::temp_dir().join(format!("xcl-prep-whole-{side}-{}-{nonce}", std::process::id()));
+            std::fs::create_dir(&dir).expect("scratch cache directory");
+            Scratch(dir)
+        };
+
+        // the whole is built and kept: nothing else, an indirect dispatch included
+        let kept = scratch("kept");
+        pipelines.cache_dir = Some(kept.0.clone());
+        pipelines.max_dxil = 0;
+        for prewarm_indirect in [false, true] {
+            pipelines.prepare_compiled_compute(&compiled, false, prewarm_indirect).expect("prepared");
+            assert_eq!(blobs(&kept.0), [driver_cache::name_for(&whole, 0, false)], "the whole only (indirect: {prewarm_indirect})");
+        }
+
+        // the whole over the cap: the record is prepared with its pieces, and no whole is tried again
+        let capped = scratch("capped");
+        pipelines.cache_dir = Some(capped.0.clone());
+        pipelines.max_dxil = piece0.len().max(piece1.len());
+        assert!(whole.len() > pipelines.max_dxil);
+        pipelines.prepare_compiled_compute(&compiled, false, false).expect("prepared with its chain");
+        let mut want = vec![driver_cache::name_for(&piece0, 0, true), driver_cache::name_for(&piece1, 0, true)];
+        want.sort();
+        assert_eq!(blobs(&capped.0), want, "the pieces only");
+    }
 }
 
 // D3D12 devices and root signatures are free-threaded
@@ -2468,15 +2653,28 @@ impl Pipelines {
             self.make_required(dxil, &program.samplers, root, None, true)
         };
         let pieces = |pieces: &[Vec<u8>], root| self.make_chain_pieces_required(pieces, &program.samplers, root);
-        if prepare_compute_variants(program, defer_chains, prewarm_indirect, make, pieces)? {
+        let on_disk = || self.whole_blob_path(&program.dxil, &program.samplers).is_some_and(|p| p.is_file());
+        if prepare_compute_variants(program, defer_chains, prewarm_indirect, make, pieces, on_disk)? {
             self.deferred_chains.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
     }
 
+    /// Where `make_required` keeps the driver blob of `dxil` under the ABI root: the blob the
+    /// runtime's `CachedWhole` loads for a split program.
+    fn whole_blob_path(&self, dxil: &[u8], samplers: &[recomp::pso::StaticSampler]) -> Option<PathBuf> {
+        use crate::hle::d3d12x::real::driver_cache;
+        #[cfg(test)]
+        if let Some(dir) = self.cache_dir.as_deref() {
+            return Some(dir.join(driver_cache::name_for_root(dxil, 0, false, samplers)));
+        }
+        driver_cache::path_for_name(&driver_cache::name_for_root(dxil, 0, false, samplers))
+    }
+
     fn make_chain_pieces_required(&self, pieces: &[Vec<u8>], samplers: &[recomp::pso::StaticSampler],
                                   root: PipelineRoot) -> Result<(), String> {
-        let workers = required_piece_workers(pieces.len(), root);
+        let largest = pieces.iter().map(Vec::len).max().unwrap_or(0);
+        let workers = crate::hle::d3d12x::real::piece_builds_at_once(pieces.len(), largest);
         if workers <= 1 {
             for piece in pieces {
                 self.make_required(piece, samplers, root, None, true)?;
@@ -2487,8 +2685,9 @@ impl Pipelines {
         let next = AtomicUsize::new(0);
         let failure = Mutex::new(None);
         std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| loop {
+            for k in 0..workers {
+                // the driver builds each piece on this thread: the workers' stack too
+                worker_thread(format!("xcl-pipeline-piece-{k}")).spawn_scoped(scope, || loop {
                     if failure.lock().unwrap_or_else(|e| e.into_inner()).is_some() { break }
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(piece) = pieces.get(i) else { break };
@@ -2497,7 +2696,7 @@ impl Pipelines {
                         if first.is_none() { *first = Some(error) }
                         break;
                     }
-                });
+                }).expect("a pipeline piece thread");
             }
         });
         failure.into_inner().unwrap_or_else(|e| e.into_inner()).map_or(Ok(()), Err)
@@ -2512,12 +2711,13 @@ impl Pipelines {
         } else {
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
-                for _ in 0..workers {
-                    s.spawn(|| loop {
+                for k in 0..workers {
+                    // the driver builds each piece on this thread: the workers' stack too
+                    worker_thread(format!("xcl-pipeline-piece-{k}")).spawn_scoped(s, || loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(piece) = pieces.get(i) else { break };
                         self.make_one(piece, samplers, root, None);
-                    });
+                    }).expect("a pipeline piece thread");
                 }
             });
         }
@@ -2745,22 +2945,35 @@ impl Pipelines {
 /// `prewarm_indirect`: an earlier run's ExecuteIndirect used the split program, which wants the
 /// whole program under the split roots at its first dispatch (`split_whole_roots`), and with the
 /// pieces built, the indirect root's pieces too (`split_piece_roots`). True: the pieces were left.
+/// `whole_on_disk`: whether the whole form's driver blob is kept (asked only once it was built):
+/// then the runtime takes the whole (`CachedWhole`) and never builds the chain (`chain_needed`).
+/// A whole the driver refuses or the cap leaves out gets its chain instead.
 fn prepare_compute_variants(program: &recomp::pso::Compiled, defer_chains: bool, prewarm_indirect: bool,
     mut make: impl FnMut(&[u8], PipelineRoot) -> Result<bool, String>,
     mut make_pieces: impl FnMut(&[Vec<u8>], PipelineRoot) -> Result<(), String>,
+    whole_on_disk: impl FnOnce() -> bool,
 ) -> Result<bool, String> {
-    let reusable = make(&program.dxil, PipelineRoot::Whole)?;
-    let Some(chain) = program.dispatch_chain.as_deref().filter(|c| c.pieces.len() >= 2) else { return Ok(false) };
-    if defer_chains && reusable {
+    let whole = make(&program.dxil, PipelineRoot::Whole);
+    let Some(chain) = program.dispatch_chain.as_deref().filter(|c| c.pieces.len() >= 2) else { return whole.map(|_| false) };
+    if defer_chains && matches!(whole, Ok(true)) {
         // (a whole form that fails here is made again at its first dispatch)
         for &root in split_whole_roots(prewarm_indirect) {
             let _ = make(&program.dxil, root);
         }
         return Ok(true);
     }
+    if !chain_needed(whole.is_ok(), whole.is_ok() && whole_on_disk()) {
+        return Ok(false);
+    }
+    if let Err(e) = &whole {
+        crate::xlog_info!("Shader preparation: {e}; the program's dispatch chain is prepared instead");
+    }
     for &root in split_piece_roots(prewarm_indirect) {
         make_pieces(&chain.pieces, root)?;
-        make(&program.dxil, root)?;
+        // (a whole refused or over the cap under the ABI root is that under a chain root too)
+        if whole.is_ok() {
+            make(&program.dxil, root)?;
+        }
     }
     Ok(false)
 }
@@ -3022,13 +3235,14 @@ fn run_pipeline_jobs<T: Send>(jobs: Vec<T>, workers: usize, build: impl Fn(&T) +
     let workers = workers.min(jobs.len());
     let jobs = Mutex::new(jobs.into_iter());
     std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| loop {
+        for k in 0..workers {
+            // the driver builds on this thread: the workers' stack
+            worker_thread(format!("xcl-pipeline-{k}")).spawn_scoped(scope, || loop {
                 let job = jobs.lock().unwrap().next();
                 let Some(job) = job else { break };
                 // Release the job's buffers as soon as its driver build returns.
                 build(&job);
-            });
+            }).expect("a pipeline thread");
         }
     });
 }
@@ -3849,6 +4063,24 @@ impl GraphicsHistoryRecord {
     }
 }
 
+/// The distinct (VS, GS) shader keys (`real::shader_key`) of the GS pipelines among graphics
+/// history `payloads` (`gfx_records`); with `selected`, of the pipelines whose key it holds only.
+fn recorded_geometry_pairs(payloads: &[Vec<u8>], selected: Option<&HashSet<u64>>) -> Vec<(u64, u64)> {
+    let mut seen = HashSet::new();
+    payloads
+        .iter()
+        .filter_map(|p| match gfx_records::decode(p)? {
+            gfx_records::Entry::Pipeline(r) => Some(r),
+            _ => None,
+        })
+        // (VS, PS, DS, HS, GS; with HS / DS the runtime makes no GS pipeline)
+        .filter(|r| r.shaders[0] != 0 && r.shaders[4] != 0 && r.shaders[2] == 0 && r.shaders[3] == 0)
+        .filter(|r| selected.is_none_or(|s| s.contains(&r.key)))
+        .map(|r| (r.shaders[0], r.shaders[4]))
+        .filter(|pair| seen.insert(*pair))
+        .collect()
+}
+
 /// The records (by their index) whose shaders are all in `shaders` and make their set's key, and
 /// how many are not.
 fn buildable<'a>(records: impl Iterator<Item = &'a GraphicsHistoryRecord>, shaders: &HashMap<u64, Vec<u8>>) -> (Vec<usize>, usize) {
@@ -3939,42 +4171,39 @@ fn graphics_worker(job: &Path, windows: u32, requested: Option<usize>) -> i32 {
     let verified = AtomicUsize::new(0);
     let (next, made, failed) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(missing));
     let t0 = std::time::Instant::now();
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(&index) = ready.get(i) else { break };
-                let r = &records[index];
-                let code = |key| shaders.get(&key).map(Vec::as_slice);
-                // (a pipeline that panics fails; the others are built)
-                let key = recipe_keys[index];
-                let run = || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match r {
-                    GraphicsHistoryRecord::Legacy(record) => {
-                        let desc = record.desc(record.shaders.map(code));
-                        unsafe { real::prepare_graphics(device, &desc, record.depth_bounds) }
-                    }
-                    GraphicsHistoryRecord::Mesh(record) => {
-                        unsafe { real::replay_mesh_record(device, record, record.shaders.map(code)).is_ok() }
-                    }
-                })).unwrap_or(false);
-                let ok = if let Some(book) = &book {
-                    if !pipeline_library::building() && book.can_defer(key) {
-                        verified.fetch_add(1, Ordering::Relaxed);
-                        true
-                    } else {
-                        let (ok, files) = warm_replay::capture(run);
-                        if ok { book.add(key, files, matches!(r, GraphicsHistoryRecord::Mesh(_))); }
-                        ok
-                    }
-                } else { run() };
-                if ok {
-                    let d = made.fetch_add(1, Ordering::Relaxed) + 1;
-                    eprintln!("  {d}/{n} ({:.0} s)", t0.elapsed().as_secs_f64());
-                } else {
-                    failed.fetch_add(1, Ordering::Relaxed);
-                    eprintln!("xcl shaders: failed graphics record {} (shader set {:016x})", index + 1, r.identity().0);
-                }
-            });
+    // the driver builds on these threads: the workers' stack
+    on_worker_threads("xcl-graphics-pipeline", threads, || loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        let Some(&index) = ready.get(i) else { break };
+        let r = &records[index];
+        let code = |key| shaders.get(&key).map(Vec::as_slice);
+        // (a pipeline that panics fails; the others are built)
+        let key = recipe_keys[index];
+        let run = || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match r {
+            GraphicsHistoryRecord::Legacy(record) => {
+                let desc = record.desc(record.shaders.map(code));
+                unsafe { real::prepare_graphics(device, &desc, record.depth_bounds) }
+            }
+            GraphicsHistoryRecord::Mesh(record) => {
+                unsafe { real::replay_mesh_record(device, record, record.shaders.map(code)).is_ok() }
+            }
+        })).unwrap_or(false);
+        let ok = if let Some(book) = &book {
+            if !pipeline_library::building() && book.can_defer(key) {
+                verified.fetch_add(1, Ordering::Relaxed);
+                true
+            } else {
+                let (ok, files) = warm_replay::capture(run);
+                if ok { book.add(key, files, matches!(r, GraphicsHistoryRecord::Mesh(_))); }
+                ok
+            }
+        } else { run() };
+        if ok {
+            let d = made.fetch_add(1, Ordering::Relaxed) + 1;
+            eprintln!("  {d}/{n} ({:.0} s)", t0.elapsed().as_secs_f64());
+        } else {
+            failed.fetch_add(1, Ordering::Relaxed);
+            eprintln!("xcl shaders: failed graphics record {} (shader set {:016x})", index + 1, r.identity().0);
         }
     });
     if let Some(book) = book { book.save(); }
@@ -4079,6 +4308,17 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
     };
     let extra_compute = (only == Some("cs") && startup.is_some_and(|p| p.history_only))
         .then(compute_preload_source_floor).flatten();
+    // The (VS, GS) pairs of the GS pipelines earlier runs used, when the DXIL cache has their
+    // records (`gfx_records`): their compute pass after the records, with the shaders found among
+    // them. Not in a title's preparation, which builds those pipelines whole
+    // (`graphics_in_workers`), nor in a slice or a stage filter.
+    let geometry_pairs = if !mandatory && slice.is_none() && only.is_none() {
+        recorded_geometry_pairs(&gfx_records::read(&gfx_records::path()), selected)
+    } else {
+        Vec::new()
+    };
+    let geometry_keys: HashSet<u64> = geometry_pairs.iter().flat_map(|&(vs, gs)| [vs, gs]).collect();
+    let geometry_blobs: Mutex<HashMap<u64, Vec<u8>>> = Mutex::default();
     if let Some(selected) = selected {
         println!("selection: {} record hashes or pipeline keys requested", selected.len());
     }
@@ -4118,8 +4358,13 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
         if split { ", split wave64 for a GPU with 32-lane waves" } else { "" }
     );
     std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| loop {
+        for k in 0..threads {
+            // translation and `--pipelines`' driver builds run here: the stack of the runtime's
+            // pipeline workers, not a default thread's
+            worker_thread(format!("xcl-precompile-{k}")).spawn_scoped(s, || loop {
+                // (a test checks that each of these threads has the workers' stack and its name)
+                #[cfg(test)]
+                worker_stack_tests::note_precompile_thread();
                 if startup.is_some_and(|p| p.cancel.load(Ordering::Relaxed)) { break; }
                 let position = next.fetch_add(1, Ordering::Relaxed);
                 if position >= n {
@@ -4144,6 +4389,10 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                     record_done();
                     continue;
                 };
+                if !geometry_keys.is_empty() {
+                    let key = crate::hle::d3d12x::real::shader_key(&blob);
+                    if geometry_keys.contains(&key) { geometry_blobs.lock().unwrap().insert(key, blob.clone()); }
+                }
                 // Within each priority group, recorded first-use order leads size-only candidates.
                 let mut rank = usize::MAX;
                 if let Some(selected) = selected {
@@ -4231,6 +4480,43 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                     record_done();
                     continue;
                 }
+                // A console mesh shader's compute producer pass (`console_mesh_cs_in`) is independent
+                // of the linked PS and fixed-function state: translate it directly into `translated/v2`
+                // and (with `--pipelines`) precompile its driver compute PSO offline so `finish_two_pass`
+                // hits the cache at runtime.
+                if sh.fssm.iter().any(|f| {
+                    f.stages.first().is_some_and(|s| s.hw == 7)
+                        && matches!(recomp::interface(&blob, &sh, f), Some(recomp::Mode::Mesh(_)))
+                }) {
+                    match recomp::pso::console_mesh_cs_in(&blob, split, windows) {
+                        Ok(c) => {
+                            if let Some(p) = pipelines {
+                                if mandatory {
+                                    if let Err(e) = p.prepare_compiled_compute(&c, false, false) {
+                                        failed.fetch_add(1, Ordering::Relaxed);
+                                        let mut logs = errors.lock().unwrap();
+                                        if logs.len() < 10 { logs.push(format!("{name}: {e}")); }
+                                        record_done();
+                                        continue;
+                                    }
+                                } else {
+                                    let used = used_earlier.contains(&pipeline_key(&blob));
+                                    pipeline_jobs.lock().unwrap().push(PipelineJob { used, prewarm_indirect: false, compiled: c });
+                                }
+                            }
+                            compiled.fetch_add(1, Ordering::Relaxed)
+                        }
+                        Err(e) => {
+                            let mut g = errors.lock().unwrap();
+                            if g.len() < 10 {
+                                g.push(format!("{name}: {}", e.lines().find(|l| l.contains("error")).unwrap_or(e.lines().next().unwrap_or(""))));
+                            }
+                            failed.fetch_add(1, Ordering::Relaxed)
+                        }
+                    };
+                    record_done();
+                    continue;
+                }
                 let mut stage_outputs = Vec::new();
                 let mut complete = true;
                 for (stage, sampler_base, split, windows) in standalone_graphics_variants(&blob, &sh, graphics_split, windows) {
@@ -4309,9 +4595,32 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                 }
                 if let Some(proof) = pack_proof.as_ref().filter(|_| complete) { proof.record(i, stage_outputs); }
                 record_done();
-            });
+            }).expect("a precompile thread");
         }
     });
+    if !geometry_pairs.is_empty() {
+        let blobs = geometry_blobs.into_inner().unwrap();
+        let (mut made, mut absent) = (0, 0);
+        for (vs, gs) in &geometry_pairs {
+            let (Some(vs), Some(gs)) = (blobs.get(vs), blobs.get(gs)) else { absent += 1; continue };
+            // as `real::translated_gs_pso` makes it: the compute split form (`wave32_only`)
+            match recomp::pso::console_geometry_cs_in(vs, gs, split, windows) {
+                Ok(c) => {
+                    made += 1;
+                    compiled.fetch_add(1, Ordering::Relaxed);
+                    if pipelines.is_some() {
+                        pipeline_jobs.lock().unwrap().push(PipelineJob { used: true, prewarm_indirect: false, compiled: c });
+                    }
+                }
+                Err(e) => {
+                    failed.fetch_add(1, Ordering::Relaxed);
+                    let mut g = errors.lock().unwrap();
+                    if g.len() < 10 { g.push(format!("GS pipeline {:016x} + {:016x}: {}", crate::hle::d3d12x::real::shader_key(vs), crate::hle::d3d12x::real::shader_key(gs), e.lines().next().unwrap_or(""))); }
+                }
+            }
+        }
+        println!("GS pipelines of earlier runs: {} (VS, GS) pairs, {made} compute passes translated, {absent} without their shaders here", geometry_pairs.len());
+    }
     if let Some(selected) = selected {
         let matched = matched.into_inner().unwrap();
         let mut unmatched: Vec<_> = selected.difference(&matched).copied().collect();
@@ -4808,6 +5117,28 @@ mod tests {
     }
 
     #[test]
+    fn recorded_geometry_pairs_are_the_gs_pipelines_once_each() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_GRAPHICS_PIPELINE_STATE_DESC;
+        let payload = |key, shaders, mask| unsafe {
+            gfx_records::encode(key, shaders, &D3D12_GRAPHICS_PIPELINE_STATE_DESC { SampleMask: mask, ..Default::default() })
+        };
+        let payloads = vec![
+            payload(1, [10, 20, 0, 0, 30], 1),
+            // the same VS + GS with another PS or state
+            payload(2, [10, 21, 0, 0, 30], 1),
+            payload(3, [10, 20, 0, 0, 30], 2),
+            payload(4, [11, 20, 0, 0, 30], 1),
+            // no GS; tessellation (not a GS pipeline at runtime)
+            payload(5, [10, 20, 0, 0, 0], 1),
+            payload(6, [10, 20, 40, 41, 30], 1),
+            vec![0xff],
+        ];
+        assert_eq!(recorded_geometry_pairs(&payloads, None), [(10, 30), (11, 30)]);
+        assert_eq!(recorded_geometry_pairs(&payloads, Some(&HashSet::from([2, 5]))), [(10, 30)]);
+        assert!(recorded_geometry_pairs(&payloads, Some(&HashSet::from([6]))).is_empty());
+    }
+
+    #[test]
     fn exact_graphics_history_selection_preserves_manifest_order() {
         use windows::Win32::Graphics::Direct3D12::D3D12_GRAPHICS_PIPELINE_STATE_DESC;
         let payload = |mask| unsafe {
@@ -4987,6 +5318,7 @@ mod tests {
                     made.borrow_mut().extend(pieces.iter().map(|piece| (piece[0], root)));
                     Ok(())
                 },
+                || false,
             ).unwrap();
             assert_eq!(deferred, allow_defer && reusable);
             let mut expected = vec![(1, PipelineRoot::Whole)];
@@ -5001,6 +5333,43 @@ mod tests {
             }
             assert_eq!(made.into_inner(), expected, "defer {allow_defer}, reusable {reusable}, indirect {prewarm_indirect}");
         }
+    }
+
+    /// A whole form built and kept on disk needs no chain (the runtime takes the whole), deferred
+    /// or not; a whole the driver refuses gets its chain, and no whole under the chain roots.
+    #[test]
+    fn a_kept_whole_needs_no_chain_and_a_refused_one_gets_its_chain() {
+        let program = recomp::pso::Compiled {
+            dxil: vec![1],
+            samplers: Vec::new(),
+            dispatch_remap: None,
+            dispatch_chain: Some(std::sync::Arc::new(crate::gpu::dxil::kernel::DispatchChain {
+                dwords_per_group: 1,
+                pieces: vec![vec![2], vec![3]],
+            })),
+        };
+        for allow_defer in [false, true] {
+            let made = std::cell::RefCell::new(Vec::new());
+            let deferred = prepare_compute_variants(&program, allow_defer, true,
+                |dxil, root| { made.borrow_mut().push((dxil[0], root)); Ok(false) },
+                |pieces, root| { made.borrow_mut().extend(pieces.iter().map(|piece| (piece[0], root))); Ok(()) },
+                || true,
+            ).unwrap();
+            assert!(!deferred);
+            assert_eq!(made.into_inner(), vec![(1, PipelineRoot::Whole)], "defer {allow_defer}: the whole alone");
+        }
+        let made = std::cell::RefCell::new(Vec::new());
+        let asked = std::cell::Cell::new(false);
+        let deferred = prepare_compute_variants(&program, true, false,
+            |dxil, root| { made.borrow_mut().push((dxil[0], root)); Err("refused".to_string()) },
+            |pieces, root| { made.borrow_mut().extend(pieces.iter().map(|piece| (piece[0], root))); Ok(()) },
+            || { asked.set(true); true },
+        ).unwrap();
+        assert!(!deferred && !asked.get(), "a refused whole's blob is not looked for");
+        assert_eq!(made.into_inner(), vec![(1, PipelineRoot::Whole), (2, PipelineRoot::DirectChain), (3, PipelineRoot::DirectChain)]);
+        let plain = recomp::pso::Compiled { dispatch_chain: None, ..program };
+        assert!(prepare_compute_variants(&plain, true, false, |_, _| Err("refused".to_string()), |_, _| Ok(()), || true).is_err(),
+            "with no chain, the whole's failure is the program's");
     }
 
     #[test]

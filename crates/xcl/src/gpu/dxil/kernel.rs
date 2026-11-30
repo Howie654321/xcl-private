@@ -709,6 +709,7 @@ impl Lw {
                 .max()
                 .unwrap_or(0),
             exec_cache: HashMap::new(),
+            own_bits: HashMap::new(),
             compact_blk_pc: None,
             compact_lit: None,
             xs: None,
@@ -730,6 +731,7 @@ impl Lw {
             gfx: None,
             gfx_half: None,
             whole_live: Default::default(),
+            ps_masks: Default::default(),
             guard_override: None,
             mask_override: None,
             local_masks: false,
@@ -782,6 +784,9 @@ impl Lw {
         }
         if split && std::env::var_os("XCL_X64_ALL_MASKS").is_none() {
             lw.whole_live = crate::gpu::recomp::x64_masks::by_pc(insts, kernel);
+        }
+        if matches!(entry, Entry::Pixel(_)) && !split {
+            lw.ps_masks = crate::gpu::recomp::ps_masks::forms(insts);
         }
         // (before the storage: the spin exchange has its own slots and counters)
         if let (Some(t), true) = (group_threads, split) {

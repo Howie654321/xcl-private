@@ -1710,10 +1710,28 @@ pub(crate) fn dispatch_split_by(
     dispatch_split_samples(chain, groups, &[], mem, most, 1, false).map(|(m, _)| m)
 }
 
+/// `dispatch_split_by` as an indirect dispatch (`dispatch_chain::execute_indirect`): the groups
+/// in an argument buffer, the slicer's rounds (one for each slab) run by the same pieces.
+#[cfg(test)]
+pub(crate) fn dispatch_split_indirect_by(
+    chain: &crate::gpu::dxil::kernel::DispatchChain, groups: [u32; 3], mem: &[u32], most: u64,
+) -> Result<Vec<u32>, String> {
+    dispatch_split_forms(chain, groups, &[], mem, most, 1, false, true).map(|(m, _)| m)
+}
+
 #[cfg(test)]
 pub(crate) fn dispatch_split_samples(
     chain: &crate::gpu::dxil::kernel::DispatchChain, groups: [u32; 3], sgprs: &[u32], mem: &[u32],
     most: u64, reps: usize, timed: bool,
+) -> Result<(Vec<u32>, Vec<f64>), String> {
+    dispatch_split_forms(chain, groups, sgprs, mem, most, reps, timed, false)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_split_forms(
+    chain: &crate::gpu::dxil::kernel::DispatchChain, groups: [u32; 3], sgprs: &[u32], mem: &[u32],
+    most: u64, reps: usize, timed: bool, indirect: bool,
 ) -> Result<(Vec<u32>, Vec<f64>), String> {
     let mut g = GPU.lock().unwrap();
     let gpu = g.get_or_insert_with(init).as_mut().map_err(|e| e.clone())?;
@@ -1726,7 +1744,7 @@ pub(crate) fn dispatch_split_samples(
         }).map_err(e)
     }).collect::<Result<_,_>>()?;
     dispatch_with(&gpu.dev, &gpu.queue, &gpu.fence, &mut gpu.value, &pieces[0], &rs, groups, sgprs, mem, reps, timed,
-                  Some((&pieces, chain.dwords_per_group, most)))
+                  Some((&pieces, chain.dwords_per_group, most, indirect)))
 }
 
 /// `dispatch` run `reps` times in one command list (a UAV barrier between them, memory not
@@ -1781,7 +1799,7 @@ pub(crate) fn profile_buffer_forms(
                 let i = variant - 1;
                 let words = chains[i].dwords_per_group;
                 let most = (budget / (u64::from(words) * 4)).max(1);
-                (&pieces[i][0], &rs, Some((pieces[i].as_slice(), words, most)))
+                (&pieces[i][0], &rs, Some((pieces[i].as_slice(), words, most, false)))
             };
             let (out, times) = dispatch_with(&gpu.dev, &gpu.queue, &gpu.fence, &mut gpu.value, pso, signature,
                 groups, sgprs, mem, 12, true, chain)?;
@@ -1822,7 +1840,8 @@ fn dispatch_with(
     mem: &[u32],
     reps: usize,
     timed: bool,
-    chain: Option<(&[ID3D12PipelineState], u32, u64)>,
+    // (pieces, scratch words per group, groups at once, dispatched indirectly)
+    chain: Option<(&[ID3D12PipelineState], u32, u64, bool)>,
 ) -> Result<(Vec<u32>, Vec<f64>), String> {
     let mut io = sgprs.to_vec();
     io.resize(KERNEL_SGPRS, 0);
@@ -1875,14 +1894,32 @@ fn dispatch_with(
             dev.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&raw_window_uav(4)), h);
         }
         list.SetDescriptorHeaps(&[Some(dh.clone()), Some(bound._heaps[1].clone())]);
-        list.SetComputeRootSignature(rs);
-        list.SetComputeRootUnorderedAccessView(0, io_buf.GetGPUVirtualAddress());
-        list.SetComputeRootUnorderedAccessView(1, res_buf.GetGPUVirtualAddress());
-        // every window (u2..u5) is `mem`, as in the heap above
-        for k in 2..6 {
-            list.SetComputeRootUnorderedAccessView(k, mem_buf.GetGPUVirtualAddress());
-        }
-        let scratch = chain.map(|(_, words, most)| {
+        let bind_root = || {
+            list.SetComputeRootSignature(rs);
+            list.SetComputeRootUnorderedAccessView(0, io_buf.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(1, res_buf.GetGPUVirtualAddress());
+            // every window (u2..u5) is `mem`, as in the heap above
+            for k in 2..6 {
+                list.SetComputeRootUnorderedAccessView(k, mem_buf.GetGPUVirtualAddress());
+            }
+        };
+        bind_root();
+        // an indirect chain: the groups in an argument buffer, the slicer's commands (a round for
+        // each slab) and the pieces' command signature
+        let indirect = match chain {
+            Some((_, _, most, true)) => {
+                let rounds = super::pso::dispatch_slabs(groups, most).len() as u32;
+                let args = buffer(dev, 12, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false)?;
+                let mut a = std::ptr::null_mut();
+                args.Map(0, None, Some(&mut a)).map_err(e)?;
+                std::ptr::copy_nonoverlapping(groups.as_ptr(), a as *mut u32, 3);
+                args.Unmap(0, None);
+                let commands = super::pso::chain_commands_storage(dev, super::pso::chain_tail_offset(rounds) + 12).ok_or("chain commands")?;
+                Some((rounds, args, commands, super::pso::chain_command_signature(dev, rs)?))
+            }
+            _ => None,
+        };
+        let scratch = chain.map(|(_, words, most, _)| {
             let first = super::pso::dispatch_slabs(groups, most)[0].1;
             let bytes = first.iter().fold(4 * u64::from(words), |n, &g| n * u64::from(g));
             buffer(dev, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true)
@@ -1905,7 +1942,12 @@ fn dispatch_with(
             if let Some((heap, _)) = &queries {
                 list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * k);
             }
-            if let (Some((pieces, _, most)), Some(scratch)) = (chain, &scratch) {
+            if let (Some((pieces, _, most, _)), Some(scratch), Some((rounds, args, commands, sig))) = (chain, &scratch, &indirect) {
+                super::pso::record_indirect_slicer(&list, args.GetGPUVirtualAddress(), *rounds, most, commands, |slicer| list.SetPipelineState(slicer))?;
+                bind_root();
+                super::pso::record_dispatch_chain_indirect(&list, sig, commands, *rounds, scratch, pieces, |piece| list.SetPipelineState(piece));
+                super::pso::restore_indirect_commands(&list, commands);
+            } else if let (Some((pieces, _, most, _)), Some(scratch)) = (chain, &scratch) {
                 super::pso::record_dispatch_chain(
                     &list, groups, most, scratch, k > 0, pieces,
                     |piece| list.SetPipelineState(piece),
