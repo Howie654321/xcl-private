@@ -1006,7 +1006,7 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
         };
         driver_cache::note_vendor(vendor);
         ADAPTER_VENDOR.store(vendor, Ordering::Release);
-        STREAM_TEXTURE_LEVELS.store(vendor == 0x10de && (1..=(8 << 30)).contains(&dedicated_memory), Ordering::Release);
+        STREAM_TEXTURE_LEVELS.store(streams_texture_levels(vendor, dedicated_memory), Ordering::Release);
         if debug {
             // the debug layer's messages into XCL's log (they otherwise go to a debugger only)
             match device.cast::<ID3D12InfoQueue1>().and_then(|q| {
@@ -1039,6 +1039,28 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
 
 pub(super) fn prefers_streamed_texture_levels() -> bool {
     STREAM_TEXTURE_LEVELS.load(Ordering::Acquire)
+}
+
+/// Texture level pages by default (`vram::level_pages`) on an NVIDIA adapter of at most 8 GiB of
+/// dedicated memory, where a title's streamed textures at full size overflow it; a size of 0
+/// (not reported) says nothing.
+fn streams_texture_levels(vendor: u32, dedicated_memory: usize) -> bool {
+    vendor == 0x10de && (1..=(8 << 30)).contains(&dedicated_memory)
+}
+
+#[cfg(test)]
+#[test]
+fn texture_level_pages_default_on_nvidia_adapters_of_8_gib_or_less() {
+    const GIB: usize = 1 << 30;
+    assert!(streams_texture_levels(0x10de, 8017 << 20), "an RTX 3070 Ti (8017 MiB)");
+    assert!(streams_texture_levels(0x10de, 8 * GIB), "8 GiB exactly");
+    assert!(streams_texture_levels(0x10de, 4 * GIB));
+    assert!(!streams_texture_levels(0x10de, 8 * GIB + 1), "more than 8 GiB");
+    assert!(!streams_texture_levels(0x10de, 12 * GIB));
+    assert!(!streams_texture_levels(0x10de, 0), "no size reported");
+    for other in [0x1002, 0x8086, 0x1414] {
+        assert!(!streams_texture_levels(other, 8 * GIB), "vendor {other:#x}");
+    }
 }
 
 #[derive(Clone)]
