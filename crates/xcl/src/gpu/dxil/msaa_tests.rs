@@ -311,6 +311,12 @@ fn gpu_direct_image_get_resinfo_d16() {
     // T# 0: 2D 64x32 R32_UINT (s[16:23], SRSRC 4); T# 1: 2D MSAA array 4x4x3 (s[24:31], SRSRC 6)
     code.extend(mimg("IMAGE_GET_RESINFO", &[("VDATA", 0), ("VADDR", 10), ("SRSRC", 4), ("DMASK", 0xF), ("DIM", 1), ("D16", 1)]));
     code.extend(mimg("IMAGE_GET_RESINFO", &[("VDATA", 4), ("VADDR", 10), ("SRSRC", 6), ("DMASK", 0xF), ("DIM", 7), ("D16", 1)]));
+    // The kernel loads and stores only the registers its instructions name, and a D16 resinfo
+    // names two of its four (`vgpr_uses`): `v_mov_b32 vN, vN` names the trailing ones, so what
+    // the resinfos left in them is what comes back.
+    for v in [2, 3, 6, 7] {
+        code.extend(encode("V_MOV_B32", "ENC_VOP1", &[("VDST", v), ("SRC0", 256 + v)], None).unwrap());
+    }
     code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
     if !gpu_ready() {
         return;
