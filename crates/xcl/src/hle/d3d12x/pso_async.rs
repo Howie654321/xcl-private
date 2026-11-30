@@ -6035,6 +6035,7 @@ mod used_tests {
 
     #[test]
     fn dormant_restoration_coordinator_has_one_stable_identity() {
+        let _global = pipeline_restoration_test_guard();
         let first = pipeline_restoration_coordinator() as *const _;
         let second = pipeline_restoration_coordinator() as *const _;
         assert_eq!(first, second);
@@ -6052,6 +6053,7 @@ mod used_tests {
 
     #[test]
     fn emission_resolves_the_retained_recipe_after_title_address_reuse() {
+        let _global = pipeline_restoration_test_guard();
         let original = 0x7E57_D013usize;
         let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
         let mut native = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
@@ -6167,6 +6169,7 @@ mod used_tests {
 
     #[test]
     fn retained_native_lazy_choice_ignores_address_reuse_and_shares_promotion() {
+        let _global = pipeline_restoration_test_guard();
         let original = 0x7E57_D030usize;
         let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
         let mut native = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
@@ -6418,6 +6421,7 @@ mod used_tests {
 
     #[test]
     fn indirect_resolution_rejects_released_and_stale_initial_fallbacks() {
+        let _global = pipeline_restoration_test_guard();
         let released_build = Arc::new(Build::new(Box::new(|| panic!("released build ran")), false));
         let released_pending = structured_pending(released_build.clone(), true);
         let released = PipelineResolution(
@@ -6527,6 +6531,7 @@ mod used_tests {
 
     #[test]
     fn unavailable_initial_resolution_remains_retryable_until_exact_publication() {
+        let _global = pipeline_restoration_test_guard();
         let original = 0x7E57_D01Ausize;
         let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
         let mut native = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
@@ -6663,6 +6668,7 @@ mod used_tests {
 
     #[test]
     fn emission_ready_choice_keeps_the_bind_generation_after_rebuild() {
+        let _global = pipeline_restoration_test_guard();
         let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
         let mut first = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
         let mut second = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
@@ -7959,6 +7965,7 @@ mod used_tests {
 
     #[test]
     fn retained_ready_use_refreshes_and_journals_its_exact_old_build_once() {
+        let _global = pipeline_restoration_test_guard();
         let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
         let mut native = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
         let raw = &mut native as *mut RebuildFakePso as usize;
@@ -10720,6 +10727,7 @@ mod used_tests {
 
     #[test]
     fn released_queued_pipeline_drops_job_immediately_before_workers_drain() {
+        let _global = pipeline_restoration_test_guard();
         let _sat = WORKER_SATURATION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::sync::atomic::AtomicBool;
         use std::time::{Duration, Instant};
