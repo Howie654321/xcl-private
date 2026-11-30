@@ -4217,9 +4217,11 @@ mod tests {
         unsafe {
             let old = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize;
             *(old as *mut u32) = 7;
-            // an address with nothing reserved: committing there fails
-            let at = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
-            mem::VirtualFree(at as *mut c_void, 0, mem::MEM_RELEASE);
+            // an address committing at always fails: kernel space. (A range reserved and released
+            // here could be reserved again by another test's thread before the move: the commit
+            // then succeeded and the test failed under the parallel suite.)
+            let at = 0xFFFF_8000_0000_0000usize;
+            assert!(mem::VirtualAlloc(at as *const c_void, PHYS_PAGE, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
             let page = 0x7E57_0000usize;
             let mut away = Away { at: Default::default(), page: Default::default(), gone: Vec::new(), ready: Default::default(), ..Default::default() };
             away.at.insert(old, page);
