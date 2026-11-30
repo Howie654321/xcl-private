@@ -461,8 +461,12 @@ impl VlcTable {
 /// Precomputed twiddle tables for one power-of-two IMDCT-half size (`N = 64, 128, 256, 512`).
 struct ImdctPlan {
     n: usize,
-    exp: Vec<(f32, f32)>,
-    fft_twiddles: Vec<(f32, f32)>, // size N/4: exp(+i * 2*PI * k / (N/2)) for inverse FFT
+    exp_r: Vec<f32>,
+    exp_i: Vec<f32>,
+    // Stage-contiguous inverse FFT twiddles W_M^{+k} = cos(2*PI*k/M) + i*sin(2*PI*k/M).
+    // Stage `half` (1, 2, 4, ..., N/4) occupies slice `[half - 1 .. 2 * half - 1]`.
+    stage_tw_r: Vec<f32>,
+    stage_tw_i: Vec<f32>,
     bitrev: Vec<usize>,
 }
 
@@ -474,56 +478,80 @@ impl ImdctPlan {
         let s_sqrt = scale.sqrt();
 
         // Matches ff_tx_mdct_gen_exp (scale > 0, theta = 1/8).
-        let mut exp = Vec::with_capacity(len2);
+        let mut exp_r = Vec::with_capacity(len2);
+        let mut exp_i = Vec::with_capacity(len2);
         for i in 0..len2 {
             let alpha = (PI * 0.5) * (i as f64 + 0.125) / (len2 as f64);
-            exp.push(((alpha.cos() * s_sqrt) as f32, (alpha.sin() * s_sqrt) as f32));
+            exp_r.push((alpha.cos() * s_sqrt) as f32);
+            exp_i.push((alpha.sin() * s_sqrt) as f32);
         }
 
-        // Inverse FFT twiddles for size `len2`: W_M^{+k} = cos(2*PI*k/M) + i*sin(2*PI*k/M).
-        let mut fft_twiddles = Vec::with_capacity(len2 / 2);
-        for k in 0..len2 / 2 {
-            let angle = (2.0 * PI * k as f64) / (len2 as f64);
-            fft_twiddles.push((angle.cos() as f32, angle.sin() as f32));
+        // Contiguous inverse FFT twiddles per radix-2 stage for unit-stride SIMD loads.
+        let mut stage_tw_r = Vec::with_capacity(len2.saturating_sub(1));
+        let mut stage_tw_i = Vec::with_capacity(len2.saturating_sub(1));
+        let mut half = 1usize;
+        while half < len2 {
+            let step = half * 2;
+            for j in 0..half {
+                let angle = (2.0 * PI * j as f64) / (step as f64);
+                stage_tw_r.push(angle.cos() as f32);
+                stage_tw_i.push(angle.sin() as f32);
+            }
+            half = step;
         }
 
         let log_m = len2.trailing_zeros();
         let bitrev = (0..len2).map(|i| i.reverse_bits() >> (usize::BITS - log_m)).collect();
 
-        Self { n, exp, fft_twiddles, bitrev }
+        Self { n, exp_r, exp_i, stage_tw_r, stage_tw_i, bitrev }
     }
 
     /// Computes FFmpeg's `AV_TX_FLOAT_MDCT` inverse (`imdct_half`): `src[0..N] -> dst[0..N]`.
     fn imdct_half(&self, src: &[f32], dst: &mut [f32]) {
+        #[cfg(target_arch = "x86_64")]
+        if self.n >= 32 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: `avx2` and `fma` support verified at runtime; `n >= 32` guarantees len4 >= 8.
+            unsafe { self.imdct_half_avx2(src, dst) };
+            return;
+        }
+        self.imdct_half_scalar(src, dst);
+    }
+
+    fn imdct_half_scalar(&self, src: &[f32], dst: &mut [f32]) {
         let n = self.n;
         let len2 = n / 2;
         let len4 = n / 4;
         debug_assert!(src.len() >= n && dst.len() >= n);
 
         // Pre-rotation with bit-reversed store directly into `z`.
-        let mut z = [(0.0f32, 0.0f32); 256]; // max len2 = 512 / 2 = 256
+        let mut zr = [0.0f32; 256]; // max len2 = 512 / 2 = 256
+        let mut zi = [0.0f32; 256];
         for i in 0..len2 {
             let re_in = src[n - 1 - 2 * i];
             let im_in = src[2 * i];
-            let (er, ei) = self.exp[i];
-            // CMUL3(z, tmp, exp)
-            z[self.bitrev[i]] = (re_in * er - im_in * ei, re_in * ei + im_in * er);
+            let (er, ei) = (self.exp_r[i], self.exp_i[i]);
+            let dst_idx = self.bitrev[i];
+            zr[dst_idx] = re_in * er - im_in * ei;
+            zi[dst_idx] = re_in * ei + im_in * er;
         }
 
         // Iterative radix-2 inverse FFT of size `len2`.
         let mut half = 1usize;
         while half < len2 {
             let step = half * 2;
-            let tw_stride = len2 / step;
+            let tw_r = &self.stage_tw_r[half - 1..2 * half - 1];
+            let tw_i = &self.stage_tw_i[half - 1..2 * half - 1];
             for base in (0..len2).step_by(step) {
                 for j in 0..half {
-                    let (wr, wi) = self.fft_twiddles[j * tw_stride];
-                    let (ur, ui) = z[base + j];
-                    let (vr, vi) = z[base + j + half];
+                    let (wr, wi) = (tw_r[j], tw_i[j]);
+                    let (ur, ui) = (zr[base + j], zi[base + j]);
+                    let (vr, vi) = (zr[base + j + half], zi[base + j + half]);
                     let tr = vr * wr - vi * wi;
                     let ti = vr * wi + vi * wr;
-                    z[base + j] = (ur + tr, ui + ti);
-                    z[base + j + half] = (ur - tr, ui - ti);
+                    zr[base + j] = ur + tr;
+                    zi[base + j] = ui + ti;
+                    zr[base + j + half] = ur - tr;
+                    zi[base + j + half] = ui - ti;
                 }
             }
             half = step;
@@ -533,15 +561,165 @@ impl ImdctPlan {
         for i in 0..len4 {
             let i0 = len4 + i;
             let i1 = len4 - i - 1;
-            let (s1r, s1i) = (z[i1].1, z[i1].0);
-            let (s0r, s0i) = (z[i0].1, z[i0].0);
-            let (e1r, e1i) = self.exp[i1];
-            let (e0r, e0i) = self.exp[i0];
+            let (s1r, s1i) = (zi[i1], zr[i1]);
+            let (s0r, s0i) = (zi[i0], zr[i0]);
+            let (e1r, e1i) = (self.exp_r[i1], self.exp_i[i1]);
+            let (e0r, e0i) = (self.exp_r[i0], self.exp_i[i0]);
 
             dst[2 * i1] = s1r * e1i - s1i * e1r;
             dst[2 * i0 + 1] = s1r * e1r + s1i * e1i;
             dst[2 * i0] = s0r * e0i - s0i * e0r;
             dst[2 * i1 + 1] = s0r * e0r + s0i * e0i;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn imdct_half_avx2(&self, src: &[f32], dst: &mut [f32]) {
+        use std::arch::x86_64::{
+            _mm256_add_ps, _mm256_castps_si256, _mm256_castsi256_ps, _mm256_fmadd_ps, _mm256_fmsub_ps,
+            _mm256_load_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_permute2f128_ps, _mm256_permute4x64_epi64,
+            _mm256_permutevar8x32_ps, _mm256_setr_epi32, _mm256_shuffle_ps, _mm256_store_ps, _mm256_storeu_ps,
+            _mm256_sub_ps, _mm256_unpackhi_ps, _mm256_unpacklo_ps, _mm_add_ps, _mm_fmadd_ps, _mm_fmsub_ps,
+            _mm_load_ps, _mm_loadu_ps, _mm_mul_ps, _mm_store_ps, _mm_sub_ps,
+        };
+
+        let n = self.n;
+        let len2 = n / 2;
+        let len4 = n / 4;
+        debug_assert!(n >= 32 && n <= 512 && src.len() >= n && dst.len() >= n);
+
+        #[repr(align(32))]
+        struct Aligned([f32; 256]);
+        let mut zr = Aligned([0.0f32; 256]);
+        let mut zi = Aligned([0.0f32; 256]);
+        let zrp = zr.0.as_mut_ptr();
+        let zip = zi.0.as_mut_ptr();
+        let exp_r = self.exp_r.as_ptr();
+        let exp_i = self.exp_i.as_ptr();
+        let rev = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+
+        // 1. Pre-rotation (8 complex values/iter) with bit-reversed store into SoA `zr`/`zi`.
+        let src_p = src.as_ptr();
+        for i in (0..len2).step_by(8) {
+            let f0 = _mm256_loadu_ps(src_p.add(2 * i));
+            let f1 = _mm256_loadu_ps(src_p.add(2 * i + 8));
+            let im_in = _mm256_castsi256_ps(_mm256_permute4x64_epi64(
+                _mm256_castps_si256(_mm256_shuffle_ps(f0, f1, 0x88)),
+                0xD8,
+            ));
+            let b0 = _mm256_loadu_ps(src_p.add(n - 16 - 2 * i));
+            let b1 = _mm256_loadu_ps(src_p.add(n - 8 - 2 * i));
+            let re_fwd = _mm256_castsi256_ps(_mm256_permute4x64_epi64(
+                _mm256_castps_si256(_mm256_shuffle_ps(b0, b1, 0xDD)),
+                0xD8,
+            ));
+            let re_in = _mm256_permutevar8x32_ps(re_fwd, rev);
+            let er = _mm256_loadu_ps(exp_r.add(i));
+            let ei = _mm256_loadu_ps(exp_i.add(i));
+            let out_r = _mm256_fmsub_ps(re_in, er, _mm256_mul_ps(im_in, ei));
+            let out_i = _mm256_fmadd_ps(re_in, ei, _mm256_mul_ps(im_in, er));
+            let mut tr = [0.0f32; 8];
+            let mut ti = [0.0f32; 8];
+            _mm256_storeu_ps(tr.as_mut_ptr(), out_r);
+            _mm256_storeu_ps(ti.as_mut_ptr(), out_i);
+            for m in 0..8 {
+                let idx = *self.bitrev.get_unchecked(i + m);
+                *zrp.add(idx) = tr[m];
+                *zip.add(idx) = ti[m];
+            }
+        }
+
+        // 2a. Fused multiply-free stages `half = 1` (W = 1) and `half = 2` (W = 1, +i).
+        for base in (0..len2).step_by(4) {
+            let (r0, r1, r2, r3) = (*zrp.add(base), *zrp.add(base + 1), *zrp.add(base + 2), *zrp.add(base + 3));
+            let (i0, i1, i2, i3) = (*zip.add(base), *zip.add(base + 1), *zip.add(base + 2), *zip.add(base + 3));
+            let (ar0, ai0) = (r0 + r1, i0 + i1);
+            let (ar1, ai1) = (r0 - r1, i0 - i1);
+            let (ar2, ai2) = (r2 + r3, i2 + i3);
+            let (ar3, ai3) = (r2 - r3, i2 - i3);
+            *zrp.add(base) = ar0 + ar2;
+            *zip.add(base) = ai0 + ai2;
+            *zrp.add(base + 2) = ar0 - ar2;
+            *zip.add(base + 2) = ai0 - ai2;
+            *zrp.add(base + 1) = ar1 - ai3;
+            *zip.add(base + 1) = ai1 + ar3;
+            *zrp.add(base + 3) = ar1 + ai3;
+            *zip.add(base + 3) = ai1 - ar3;
+        }
+
+        // 2b. Stage `half = 4`: 4-wide VEX 128-bit FMA butterflies (twiddles loaded once).
+        let wr4 = _mm_loadu_ps(self.stage_tw_r.as_ptr().add(3));
+        let wi4 = _mm_loadu_ps(self.stage_tw_i.as_ptr().add(3));
+        for base in (0..len2).step_by(8) {
+            let ur = _mm_load_ps(zrp.add(base));
+            let ui = _mm_load_ps(zip.add(base));
+            let vr = _mm_load_ps(zrp.add(base + 4));
+            let vi = _mm_load_ps(zip.add(base + 4));
+            let tr = _mm_fmsub_ps(vr, wr4, _mm_mul_ps(vi, wi4));
+            let ti = _mm_fmadd_ps(vr, wi4, _mm_mul_ps(vi, wr4));
+            _mm_store_ps(zrp.add(base), _mm_add_ps(ur, tr));
+            _mm_store_ps(zip.add(base), _mm_add_ps(ui, ti));
+            _mm_store_ps(zrp.add(base + 4), _mm_sub_ps(ur, tr));
+            _mm_store_ps(zip.add(base + 4), _mm_sub_ps(ui, ti));
+        }
+
+        // 2c. Stages `half = 8, 16, ..., len2 / 2`: 8-wide AVX2+FMA aligned butterflies.
+        let mut half = 8usize;
+        while half < len2 {
+            let step = half * 2;
+            let tw_r = self.stage_tw_r.as_ptr().add(half - 1);
+            let tw_i = self.stage_tw_i.as_ptr().add(half - 1);
+            for base in (0..len2).step_by(step) {
+                for j in (0..half).step_by(8) {
+                    let wr = _mm256_loadu_ps(tw_r.add(j));
+                    let wi = _mm256_loadu_ps(tw_i.add(j));
+                    let ur = _mm256_load_ps(zrp.add(base + j));
+                    let ui = _mm256_load_ps(zip.add(base + j));
+                    let vr = _mm256_load_ps(zrp.add(base + j + half));
+                    let vi = _mm256_load_ps(zip.add(base + j + half));
+                    let tr = _mm256_fmsub_ps(vr, wr, _mm256_mul_ps(vi, wi));
+                    let ti = _mm256_fmadd_ps(vr, wi, _mm256_mul_ps(vi, wr));
+                    _mm256_store_ps(zrp.add(base + j), _mm256_add_ps(ur, tr));
+                    _mm256_store_ps(zip.add(base + j), _mm256_add_ps(ui, ti));
+                    _mm256_store_ps(zrp.add(base + j + half), _mm256_sub_ps(ur, tr));
+                    _mm256_store_ps(zip.add(base + j + half), _mm256_sub_ps(ui, ti));
+                }
+            }
+            half = step;
+        }
+
+        // 3. Post-rotation & interleave (16 output samples per iteration).
+        let dst_p = dst.as_mut_ptr();
+        for i in (0..len4).step_by(8) {
+            let b0 = len4 + i;
+            let b1 = len4 - i - 8;
+            let s0r = _mm256_load_ps(zip.add(b0));
+            let s0i = _mm256_load_ps(zrp.add(b0));
+            let e0r = _mm256_loadu_ps(exp_r.add(b0));
+            let e0i = _mm256_loadu_ps(exp_i.add(b0));
+
+            let s1r = _mm256_load_ps(zip.add(b1));
+            let s1i = _mm256_load_ps(zrp.add(b1));
+            let e1r = _mm256_loadu_ps(exp_r.add(b1));
+            let e1i = _mm256_loadu_ps(exp_i.add(b1));
+
+            let p0_even = _mm256_fmsub_ps(s0r, e0i, _mm256_mul_ps(s0i, e0r));
+            let p0_odd = _mm256_fmadd_ps(s0r, e0r, _mm256_mul_ps(s0i, e0i));
+            let p1_even = _mm256_fmsub_ps(s1r, e1i, _mm256_mul_ps(s1i, e1r));
+            let p1_odd = _mm256_fmadd_ps(s1r, e1r, _mm256_mul_ps(s1i, e1i));
+
+            let p1_odd_rev = _mm256_permutevar8x32_ps(p1_odd, rev);
+            let lo0 = _mm256_unpacklo_ps(p0_even, p1_odd_rev);
+            let hi0 = _mm256_unpackhi_ps(p0_even, p1_odd_rev);
+            _mm256_storeu_ps(dst_p.add(2 * b0), _mm256_permute2f128_ps(lo0, hi0, 0x20));
+            _mm256_storeu_ps(dst_p.add(2 * b0 + 8), _mm256_permute2f128_ps(lo0, hi0, 0x31));
+
+            let p0_odd_rev = _mm256_permutevar8x32_ps(p0_odd, rev);
+            let lo1 = _mm256_unpacklo_ps(p1_even, p0_odd_rev);
+            let hi1 = _mm256_unpackhi_ps(p1_even, p0_odd_rev);
+            _mm256_storeu_ps(dst_p.add(2 * b1), _mm256_permute2f128_ps(lo1, hi1, 0x20));
+            _mm256_storeu_ps(dst_p.add(2 * b1 + 8), _mm256_permute2f128_ps(lo1, hi1, 0x31));
         }
     }
 }
@@ -1582,12 +1760,13 @@ impl StreamDecoder {
 
             if num_bits_prev_frame > 0 {
                 let remaining_packet_bits = buf_bit_size.saturating_sub(pgb.bits_count());
+                let continuation_complete = num_bits_prev_frame <= remaining_packet_bits;
                 if num_bits_prev_frame >= remaining_packet_bits {
                     num_bits_prev_frame = remaining_packet_bits;
                     self.packet_done = true;
                 }
                 self.save_bits(&mut pgb, num_bits_prev_frame, true);
-                if !self.packet_loss {
+                if !self.packet_loss && continuation_complete {
                     let (_, gf) = self.decode_frame(out_frame);
                     got_frame = gf;
                 }
@@ -1923,6 +2102,38 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn incomplete_continuation_remains_buffered_for_the_next_packet() {
+        let mut decoder = StreamDecoder::new(Version::Xma2, 1, 48_000);
+        decoder.packet_loss = false;
+        decoder.packet_done = true;
+        decoder.reservoir.put_bits(15, 300);
+        decoder.num_saved_bits = 15;
+        let mut packet = BitWriter::new();
+        packet.put_bits(6, 0);
+        packet.put_bits(15, 200); // more continuation bits than fit in this packet
+        packet.put_bits(3, 0);
+        packet.put_bits(8, 0);
+        let mut output = [[0.0; SAMPLES_PER_FRAME]; MAX_CHANNELS_PER_STREAM];
+        let result = decoder.decode_packet_step(&packet.buf[..16], &mut output);
+        assert_eq!(result, Ok((16, false)));
+        assert_eq!(decoder.num_saved_bits, 15 + 96);
+        assert_eq!(decoder.reservoir.bit_pos, 15 + 96);
+        assert!(decoder.packet_done);
+        assert!(!decoder.packet_loss);
+
+        let mut next = BitWriter::new();
+        next.put_bits(6, 0);
+        next.put_bits(15, 104); // 200 - 96: this packet still cannot finish the frame
+        next.put_bits(3, 0);
+        next.put_bits(8, 0);
+        assert_eq!(decoder.decode_packet_step(&next.buf[..16], &mut output), Ok((16, false)));
+        assert_eq!(decoder.num_saved_bits, 15 + 2 * 96);
+        assert_eq!(decoder.reservoir.bit_pos, 15 + 2 * 96);
+        assert!(decoder.packet_done);
+        assert!(!decoder.packet_loss);
+    }
+
     // FFmpeg-verified synthetic XMA2/XMA1 test packets (copyright-free spectral tones;
     // zero-padded to 2048-byte packets). Every vector's output was cross-checked against
     // FFmpeg's `xma2`/`xma1` decoders to < 1.5e-7 f32 (0-1 LSB i16).
@@ -2155,6 +2366,33 @@ pub(crate) mod tests {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
             assert!(max_err < 1e-5, "IMDCT size {n}: max_err={max_err}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_imdct_matches_scalar_for_all_xma_sizes() {
+        if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
+            return;
+        }
+        for bits in BLOCK_MIN_BITS..=BLOCK_MAX_BITS {
+            let n = 1usize << bits;
+            let plan = ImdctPlan::new(n, 16);
+            for seed in 0..4usize {
+                let src: Vec<f32> = (0..n)
+                    .map(|k| (((k + seed * 17) as f32 * 0.73).sin() * 12345.0) - (((k * 3 + seed) as f32 * 0.19).cos() * 4000.0))
+                    .collect();
+                let mut scalar = vec![0.0f32; n];
+                let mut simd = vec![0.0f32; n];
+                plan.imdct_half_scalar(&src, &mut scalar);
+                unsafe { plan.imdct_half_avx2(&src, &mut simd) };
+                let max_err = scalar
+                    .iter()
+                    .zip(simd.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(max_err < 1e-5, "AVX2 vs scalar IMDCT size {n} seed {seed}: max_err={max_err}");
+            }
         }
     }
 

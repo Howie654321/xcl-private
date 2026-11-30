@@ -51,8 +51,10 @@ const OPEN_ALWAYS: u32 = 4;
 const TRUNCATE_EXISTING: u32 = 5;
 
 const GENERIC_WRITE: u32 = 0x4000_0000;
+const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 const WRITE_ACCESS: u32 = GENERIC_WRITE
     | 0x1000_0000 // GENERIC_ALL
+    | MAXIMUM_ALLOWED // can grant write rights even without an explicit write bit
     | 0x0000_0002 // FILE_WRITE_DATA / ADD_FILE
     | 0x0000_0004 // FILE_APPEND_DATA / ADD_SUBDIRECTORY
     | 0x0000_0010 // FILE_WRITE_EA
@@ -99,6 +101,27 @@ fn norm(s: &str) -> String {
 
 fn trim_sep(s: &str) -> String {
     s.trim_end_matches('\\').to_string()
+}
+
+/// `rest` (what follows a mount's prefix) below the mount's `target`, its `.` and `..` resolved
+/// inside it: a `..` stops at the mount's root, as one does at a drive's root on Windows
+/// (`G:\..\x` is `G:\x`) – so no console path names a file outside the folder it is mounted on.
+fn below_mount(target: &str, rest: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for s in rest.split('\\') {
+        match s {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    if parts.is_empty() {
+        target.to_string()
+    } else {
+        format!("{target}\\{}", parts.join("\\"))
+    }
 }
 
 fn strip_verbatim(p: &str) -> String {
@@ -235,8 +258,7 @@ impl Vfs {
                 let after = at + needle.len();
                 let rest = &p[after..];
                 if rest.is_empty() || rest.starts_with('\\') {
-                    let tail = rest.trim_start_matches('\\');
-                    return Some(if tail.is_empty() { target.clone() } else { format!("{target}\\{tail}") });
+                    return Some(below_mount(target, rest));
                 }
                 from = after;
             }
@@ -251,8 +273,7 @@ impl Vfs {
             if !(prefix.ends_with(':') || rest.is_empty() || rest.starts_with('\\')) {
                 continue;
             }
-            let tail = rest.trim_start_matches('\\');
-            return Some(if tail.is_empty() { target.clone() } else { format!("{target}\\{tail}") });
+            return Some(below_mount(target, rest));
         }
         None
     }
@@ -756,6 +777,13 @@ mod tests {
         let real = f.game().join("data").join("hello.txt");
         assert_eq!(v.classify(&real.to_string_lossy()), Target::Game { rel: "data\\hello.txt".into() });
         assert!(matches!(v.classify("T:\\scratch.bin"), Target::Translated(p) if p.ends_with("xcldata\\temp\\scratch.bin")));
+        // a `..` stops at a mount's root, as at a drive's: no console path leaves its folder
+        assert_eq!(v.classify("G:\\..\\data\\hello.txt"), Target::Game { rel: "data\\hello.txt".into() });
+        assert_eq!(v.classify("G:\\data\\..\\..\\..\\save.dat"), Target::Game { rel: "save.dat".into() });
+        assert_eq!(v.classify("GAME:\\.\\..\\data\\.\\hello.txt"), Target::Game { rel: "data\\hello.txt".into() });
+        assert_eq!(v.classify("G:\\.."), Target::Game { rel: String::new() });
+        assert!(matches!(v.classify("T:\\..\\..\\escape.bin"), Target::Translated(p) if p.ends_with("xcldata\\temp\\escape.bin")));
+        assert_eq!(v.classify(&format!("{}\\GAME:\\..\\save.dat", f.game().display())), Target::Game { rel: "save.dat".into() });
         assert_eq!(v.classify("CONOUT$"), Target::Pass);
         assert_eq!(v.classify("\\\\.\\pipe\\x"), Target::Pass);
         assert_eq!(v.classify("C:\\Windows\\notepad.exe"), Target::Pass);
@@ -842,6 +870,20 @@ mod tests {
         // CREATE_NEW on an existing file fails
         assert_eq!(v.open_decision("G:\\data\\hello.txt", 0x4000_0000, CREATE_NEW, 0), Decision::Fail(ERROR_FILE_EXISTS));
         assert_eq!(v.redirected_writes(), vec!["data\\hello.txt".to_string(), "data\\new.bin".to_string()]);
+    }
+
+    #[test]
+    fn maximum_allowed_open_uses_an_overlay_copy() {
+        let f = Fixture::new("maximum_allowed");
+        let orig = f.game().join("data").join("hello.txt");
+        let overlay = f.dir.join("xcldata").join("overlay").join("data").join("hello.txt");
+
+        assert_eq!(
+            f.vfs.open_decision("G:\\data\\hello.txt", MAXIMUM_ALLOWED, OPEN_EXISTING, 0),
+            Decision::Use(overlay.to_string_lossy().to_string()),
+        );
+        assert_eq!(std::fs::read(&overlay).unwrap(), b"original");
+        assert_eq!(std::fs::read(&orig).unwrap(), b"original");
     }
 
     #[test]

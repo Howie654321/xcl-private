@@ -377,9 +377,10 @@ pub unsafe fn xma_info(fmt: *const WaveFormatEx) -> XmaInfo {
     i
 }
 
-/// PCM16 format with the channel count and sample rate of a voice.
+/// PCM16 format with the channel count and sample rate of a voice (up to
+/// XAUDIO2_MAX_AUDIO_CHANNELS: Windows takes a plain WAVEFORMATEX of 64 channels).
 pub fn pcm16_for_rate(channels: u16, rate: u32) -> WaveFormatEx {
-    let ch = channels.clamp(1, 8);
+    let ch = channels.clamp(1, 64);
     let block = ch * 2;
     WaveFormatEx {
         tag: WAVE_FORMAT_PCM,
@@ -578,6 +579,8 @@ struct DecodedVoiceState {
     rate: u32,
     avg_bytes: u32,
     title_cb: usize,
+    /// The title submits XMA (not Opus): its BytesRequired is always 0
+    xma: bool,
     /// Maps stable token (`&*DecodedBuffer as usize`) → owned `DecodedBuffer`.
     live_buffers: Mutex<HashMap<usize, Box<DecodedBuffer>>>,
 }
@@ -617,10 +620,12 @@ unsafe fn title_cb_vtbl(cb: usize) -> Option<(*mut c_void, *const VoiceCallbackV
     Some((obj, vtbl))
 }
 
+/// `bytes` counts the PCM16 the Windows voice needs. For XMA the title submitted, BytesRequired
+/// is always 0 (IXAudio2VoiceCallback::OnVoiceProcessingPassStart docs); Opus keeps the count.
 unsafe extern "system" fn decoded_cb_pass_start(this: *mut c_void, bytes: u32) {
     let cb = &*(this as *const DecodedCallback);
     if let Some((obj, vt)) = title_cb_vtbl(cb.state.title_cb) {
-        ((*vt).pass_start)(obj, bytes);
+        ((*vt).pass_start)(obj, if cb.state.xma { 0 } else { bytes });
     }
 }
 
@@ -876,6 +881,7 @@ unsafe fn create_decoded_voice(
     label: &str,
 ) -> HRESULT {
     let pcm = pcm16_for_rate(channels, rate);
+    let xma = matches!(decoder, VoiceDecoder::Xma { .. });
     let state = Arc::new(DecodedVoiceState {
         decoder: Mutex::new(decoder),
         block_align,
@@ -883,6 +889,7 @@ unsafe fn create_decoded_voice(
         rate: pcm.rate,
         avg_bytes,
         title_cb: cb as usize,
+        xma,
         live_buffers: Mutex::new(HashMap::new()),
     });
     let wrapped_cb = Box::into_raw(Box::new(DecodedCallback {
@@ -966,6 +973,8 @@ unsafe extern "system" fn create_source_voice(
         match cfg_res.and_then(xma2::Decoder::new) {
             Ok(dec) => {
                 let pcm_ch = dec.channels();
+                // silence for an undecodable buffer is sized by `info`: the voice's channels, not xma_info's 8
+                let info = XmaInfo { channels: pcm_ch, ..info };
                 let pcm_rate = dec.sample_rate();
                 let label = if tag == WAVE_FORMAT_XMA2 { "XMA2" } else { "XMA" };
                 let hr = create_decoded_voice(
@@ -1378,6 +1387,70 @@ mod tests {
     }
 
     #[test]
+    fn pcm16_keeps_up_to_64_channels() {
+        // XMA2 decodes up to 16 channels; Windows XAudio2 takes plain PCM16 voices of up to
+        // XAUDIO2_MAX_AUDIO_CHANNELS (64).
+        let p = pcm16_for_rate(10, 48_000);
+        assert_eq!((p.channels, p.block_align, p.avg_bytes), (10, 20, 960_000));
+        assert_eq!((pcm16_for_rate(16, 48_000).channels, pcm16_for_rate(16, 48_000).block_align), (16, 32));
+        assert_eq!({ pcm16_for_rate(65, 48_000).channels }, 64);
+        assert_eq!({ pcm16_for_rate(0, 48_000).channels }, 1);
+    }
+
+    #[test]
+    fn xma_voice_keeps_the_decoders_ten_channels() {
+        unsafe {
+            let mut eng: *mut c_void = std::ptr::null_mut();
+            assert_eq!(XAudio2Create(&mut eng, 0, 1), S_OK);
+            let vt_eng = vtable(eng);
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(vt_eng.add(2).read());
+            let create_master: CreateMasteringVoiceFn = std::mem::transmute(vt_eng.add(ENGINE_CREATE_MASTERING_VOICE).read());
+            let mut master: *mut c_void = std::ptr::null_mut();
+            if create_master(eng, &mut master, 0, 0, 0, std::ptr::null(), std::ptr::null(), AUDIO_CATEGORY_GAME_EFFECTS) < 0 {
+                release(eng);
+                eprintln!("skipping: no audio device");
+                return;
+            }
+            let create_src: CreateSourceVoiceFn = std::mem::transmute(vt_eng.add(ENGINE_CREATE_SOURCE_VOICE).read());
+            let mut xma_fmt = xma2(10, 48_000, 6080, 2048, 1);
+            xma_fmt.num_streams = 5;
+            let mut voice: *mut c_void = std::ptr::null_mut();
+            let fmt = &xma_fmt as *const Xma2WaveFormatEx as *const WaveFormatEx;
+            assert_eq!(create_src(eng, &mut voice, fmt, 0, 2.0, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()), S_OK);
+            let vt_v = vtable(voice);
+
+            // IXAudio2Voice::GetVoiceDetails (slot 0): InputChannels is the PCM16 voice's channel count
+            let details: unsafe extern "system" fn(*mut c_void, *mut [u32; 4]) = std::mem::transmute(vt_v.read());
+            let mut d = [0u32; 4];
+            details(voice, &mut d);
+            assert_eq!(d[2], 10, "PCM16 voice channels of a 10-channel XMA2 voice");
+
+            // a buffer that does not decode becomes silence in 10-channel frames
+            let bad_pkt = vec![0x5Au8; xma2::PACKET_SIZE];
+            let b = XAudio2Buffer {
+                flags: XAUDIO2_END_OF_STREAM,
+                audio_bytes: bad_pkt.len() as u32,
+                audio_data: bad_pkt.as_ptr(),
+                play_begin: 0,
+                play_length: 480,
+                loop_begin: 0,
+                loop_length: 0,
+                loop_count: 0,
+                context: std::ptr::null_mut(),
+            };
+            let submit: SubmitSourceBufferFn = std::mem::transmute(vt_v.add(VOICE_SUBMIT_SOURCE_BUFFER).read());
+            let hr = submit(voice, &b, std::ptr::null());
+            assert_eq!(hr, S_OK, "SubmitSourceBuffer(undecodable XMA2) → {:#x}", hr as u32);
+
+            let destroy: DestroyVoiceFn = std::mem::transmute(vt_v.add(VOICE_DESTROY).read());
+            destroy(voice);
+            let destroy_master: DestroyVoiceFn = std::mem::transmute(vtable(master).add(VOICE_DESTROY).read());
+            destroy_master(master);
+            release(eng);
+        }
+    }
+
+    #[test]
     fn opus_format_detection_and_region_clamping() {
         // Plain WAVE_FORMAT_OPUS (0x704F) with OpusHead extra data
         let head = opus::build_opus_head(2, 48_000, 312, 0);
@@ -1755,6 +1828,56 @@ mod tests {
             let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(vt_eng.add(2).read());
             release(eng);
         }
+    }
+
+    #[test]
+    fn decoded_voice_reports_no_bytes_required_to_the_title() {
+        static SEEN: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+        unsafe extern "system" fn on_pass_start(_: *mut c_void, bytes: u32) {
+            SEEN.store(bytes as usize, Ordering::SeqCst);
+        }
+        unsafe extern "system" fn on_nothing(_: *mut c_void) {}
+        unsafe extern "system" fn on_ctx(_: *mut c_void, _: *mut c_void) {}
+        unsafe extern "system" fn on_err(_: *mut c_void, _: *mut c_void, _: HRESULT) {}
+
+        static TEST_VTBL: VoiceCallbackVtbl = VoiceCallbackVtbl {
+            pass_start: on_pass_start,
+            pass_end: on_nothing,
+            stream_end: on_nothing,
+            buffer_start: on_ctx,
+            buffer_end: on_ctx,
+            loop_end: on_ctx,
+            voice_error: on_err,
+        };
+        #[repr(C)]
+        struct TestCb {
+            vtbl: &'static VoiceCallbackVtbl,
+        }
+        static TEST_CB: TestCb = TestCb { vtbl: &TEST_VTBL };
+
+        let f = xma2(2, 48_000, 0, 0x8000, 1);
+        let fmt = &f as *const Xma2WaveFormatEx as *const WaveFormatEx;
+        let (cfg, info) = unsafe { (xma_stream_config(fmt).unwrap().unwrap(), xma_info(fmt)) };
+        let decoder = VoiceDecoder::Xma { decoder: xma2::Decoder::new(cfg).unwrap(), info };
+        let state = Arc::new(DecodedVoiceState {
+            decoder: Mutex::new(decoder),
+            block_align: 1,
+            channels: 2,
+            rate: 48_000,
+            avg_bytes: 0,
+            title_cb: &TEST_CB as *const TestCb as usize,
+            xma: true,
+            live_buffers: Mutex::new(HashMap::new()),
+        });
+        let mut wrapped = DecodedCallback { vtbl: &DECODED_CALLBACK_VTBL, state };
+        // The Windows PCM16 voice asks for 1920 bytes (10 ms of 48 kHz stereo).
+        unsafe { (wrapped.vtbl.pass_start)(&mut wrapped as *mut DecodedCallback as *mut c_void, 1920) };
+        assert_eq!(SEEN.load(Ordering::SeqCst), 0);
+        // a voice that is not XMA (Opus) keeps the count
+        let mut opus = DecodedCallback { vtbl: &DECODED_CALLBACK_VTBL, state: Arc::new(DecodedVoiceState { xma: false, ..Arc::try_unwrap(wrapped.state).ok().unwrap() }) };
+        unsafe { (opus.vtbl.pass_start)(&mut opus as *mut DecodedCallback as *mut c_void, 1920) };
+        assert_eq!(SEEN.load(Ordering::SeqCst), 1920);
     }
 
     #[test]

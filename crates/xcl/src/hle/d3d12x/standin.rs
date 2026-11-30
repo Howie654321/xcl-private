@@ -446,6 +446,8 @@ mod tests {
     fn concurrent_shell_miss_reuses_winner_and_releases_loser_pipeline() {
         let (rs, p1, p2, barrier) = (counted(), counted(), counted(), Arc::new(std::sync::Barrier::new(2)));
         let k = key(rs, 41);
+        // (the winner's pipeline is let go with the last shell: kept here, not held)
+        let_go_taken();
         let run = |p: usize| {
             let (b, k) = (barrier.clone(), k.clone());
             std::thread::spawn(move || unsafe { let (s, d) = shell(k, || { b.wait(); Ok(p) }).unwrap(); (s as usize, d) })
@@ -455,11 +457,9 @@ mod tests {
         assert!(s1 != s2 && d1 == d2);
         let (winner, loser) = if d1 == at(p1) { (p1, p2) } else { (p2, p1) };
         assert_eq!((refs(winner), refs(loser), refs(rs)), (1, 0, 2));
-        // the winner is let go with the last shell (held until the queues are past it): kept here
-        let_go_taken();
         unsafe { release(s1 as *mut c_void); release(s2 as *mut c_void); }
-        assert_eq!(let_go_taken(), vec![at(winner)], "the winner is let go once, with the last shell");
-        unsafe { unref(at(winner)); }
+        assert_eq!(let_go_taken(), vec![at(winner)]);
+        unsafe { unref(at(winner)) };
         assert_eq!((refs(p1), refs(p2), refs(rs)), (0, 0, 1));
         LET_GO.with(|l| l.borrow_mut().take());
     }

@@ -2155,7 +2155,8 @@ impl Em {
         let soff = self.code32(f("SOFFSET"), None, false).ok_or("op")?;
         let (offen, idxen) = (f("OFFEN") != 0, f("IDXEN") != 0);
         let (d0, d1, d2, d3) = (self.sreg(srsrc), self.sreg(srsrc + 1), self.sreg(srsrc + 2), self.sreg(srsrc + 3));
-        let index = if idxen { self.vreg(vaddr) } else { "0u".into() };
+        // ADD_TID_ENABLE (V# word 3 bit 23) without IDXEN: the lane is the index (RDNA2, AnyPS5#21970)
+        let index = if idxen { self.vreg(vaddr) } else { format!("select((({d3} >> 23) & 1u) != 0u, lane_id, 0u)") };
         let voff = if offen { self.vreg(vaddr + idxen as u64) } else { "0u".into() };
         let t = self.t();
         let is_store = small.map_or(matches!(kind, BufKind::Store | BufKind::FormatStore), |(_, _, s)| s);
@@ -2353,6 +2354,19 @@ impl Em {
                     }
                 }
             }
+            (Mode::Vertex(vs), 13) if vs.outputs.iter().any(|e| matches!(e.system_value, 4 | 5)) => {
+                // the misc vector, exported right after the position when the VS has a layer or
+                // viewport index: layer in z[10:0], viewport index in z[19:16] (`out_struct`)
+                if enabled(2) {
+                    let z = Self::exp_comp(srcs, compr, 2);
+                    if vs.outputs.iter().any(|e| e.system_value == 4) {
+                        st.push(format!("xo.xcl_layer = {z} & 0x7FFu;"));
+                    }
+                    if vs.outputs.iter().any(|e| e.system_value == 5) {
+                        st.push(format!("xo.xcl_viewport = ({z} >> 16) & 0xFu;"));
+                    }
+                }
+            }
             (Mode::Vertex(_), 13..=15) => {} // misc vector / clip distances: SV_ClipDistance comes from its param
             (Mode::Vertex(vs), 32..=63) => {
                 // param N is a register: channel c goes to component c of every element there
@@ -2504,6 +2518,23 @@ impl Em {
     }
 
     // ---------------------------------------------------------------- images (MIMG)
+
+    /// SM 6.6 has no comparison sample with gradients. For each pixel in a quad, build a
+    /// footprint centered at its coordinate and let SampleCmp do its usual filtering.
+    /// Evaluate all four samples before selecting so the texture derivatives see the whole quad.
+    fn sample_cmp_grad(&mut self, t: &str, ty: &str, coord: &str, dx: &str, dy: &str, args: &str) -> String {
+        self.line(&format!("int2 {t}_xy = int2(xi.xcl_pos.x > QuadReadAcrossX(xi.xcl_pos.x), xi.xcl_pos.y > QuadReadAcrossY(xi.xcl_pos.y));"));
+        self.line(&format!("float4 {t}_values; [unroll] for (uint {t}_q = 0; {t}_q < 4; ++{t}_q) {{"));
+        self.line(&format!("    int2 {t}_delta = {t}_xy - int2({t}_q & 1u, {t}_q >> 1);"));
+        self.line(&format!("    {ty} {t}_p = QuadReadLaneAt({coord}, {t}_q);"));
+        self.line(&format!("    {ty} {t}_dx = QuadReadLaneAt({dx}, {t}_q), {t}_dy = QuadReadLaneAt({dy}, {t}_q);"));
+        // Keep the coordinate on each stationary axis even for a nonfinite gradient (0 * inf is NaN).
+        self.line(&format!("    {t}_p = {t}_delta.x == 0 ? {t}_p : {t}_p + {t}_delta.x * {t}_dx;"));
+        self.line(&format!("    {t}_p = {t}_delta.y == 0 ? {t}_p : {t}_p + {t}_delta.y * {t}_dy;"));
+        self.line(&format!("    {t}_values[{t}_q] = {t}_T.SampleCmp({t}_S, {args});"));
+        self.line("}");
+        format!("{t}_values[{t}_xy.x + 2 * {t}_xy.y].xxxx")
+    }
 
     /// MIMG → SM 6.6 dynamic resources. XCL image descriptors (T#, 8 dwords) keep the GFX10
     /// layout, but BASE_ADDRESS (word 0) holds the index of the SRV in the CBV/SRV/UAV heap
@@ -2823,6 +2854,15 @@ impl Em {
                 };
                 match (&cmp, &grads, &lod, &bias) {
                     (Some(z), _, _, _) if has_lz || !ps => format!("float4({t}_T.SampleCmpLevelZero({t}_S, {coord}, {z}).xxxx)"),
+                    (Some(z), _, _, Some(b)) => {
+                        // Bias is added to log2(footprint), so scale both screen derivatives by 2^bias.
+                        // A texel offset moves the lookup, not its footprint. Cubes use direction space.
+                        let unmoved = if dim == 3 { &coord } else { &coord0 };
+                        let ty = ["float", "float2", "float3", "float4", "float2", "float3"][dim as usize];
+                        let dx = format!("(ddx({unmoved}) * exp2({b}))");
+                        let dy = format!("(ddy({unmoved}) * exp2({b}))");
+                        self.sample_cmp_grad(&t, ty, &coord, &dx, &dy, &tail(format!("{t}_p, {z}")))
+                    }
                     (Some(z), _, _, _) => format!("float4({t}_T.SampleCmp({t}_S, {}).xxxx)", tail(format!("{coord}, {z}"))),
                     // cube maps: RDNA takes face-space 2D gradients, HLSL wants direction-space 3D
                     // ones (and has no clamp form) – the LOD from the gradients and the face size
@@ -4044,8 +4084,25 @@ impl Em {
             "v_lshlrev_b32" => format!("{b} << ({a} & 31u)"),
             "v_lshrrev_b32" => format!("{b} >> ({a} & 31u)"),
             "v_ashrrev_i32" => format!("(uint)((int){b} >> ({a} & 31u))"),
-            "v_lshl_add_u32" => format!("({a} << ({b} & 31u)) + {c}"),
-            "v_add_lshl_u32" => format!("({a} + {b}) << ({c} & 31u)"),
+            // VOP3 abs / neg act on the sources' sign bit, as on a float (RDNA2, AnyPS5#25964)
+            "v_lshl_add_u32" | "v_add_lshl_u32" => {
+                let sb = |i: usize, x: &str| -> String {
+                    let mut x = x.to_string();
+                    if m.abs[i] {
+                        x = format!("({x} & 0x7FFFFFFFu)");
+                    }
+                    if m.neg[i] {
+                        x = format!("({x} ^ 0x80000000u)");
+                    }
+                    x
+                };
+                let (sa, sbv, sc) = (sb(0, &a), sb(1, &b), sb(2, &c));
+                if name == "v_lshl_add_u32" {
+                    format!("({sa} << ({sbv} & 31u)) + {sc}")
+                } else {
+                    format!("({sa} + {sbv}) << ({sc} & 31u)")
+                }
+            }
             "v_lshl_or_b32" => format!("({a} << ({b} & 31u)) | {c}"),
             "v_and_or_b32" => format!("({a} & {b}) | {c}"),
             "v_or3_b32" => format!("{a} | {b} | {c}"),
@@ -4059,8 +4116,25 @@ impl Em {
             "v_bfm_b32" => format!("select(({a} & 31u) == 0u, 0u, 0xFFFFFFFFu >> (32u - ({a} & 31u))) << ({b} & 31u)"),
             "v_bcnt_u32_b32" => format!("countbits({a}) + {b}"),
             "v_perm_b32" => format!("perm_b32({a}, {b}, {c})"),
-            "v_alignbit_b32" => format!("alignbit({a}, {b}, {c})"),
-            "v_alignbyte_b32" => format!("alignbit({a}, {b}, ({c} & 3u) * 8u)"),
+            // abs / neg on the sources' sign bit (RDNA2, AnyPS5#25799: on src1 it reaches the result)
+            "v_alignbit_b32" | "v_alignbyte_b32" => {
+                let sb = |i: usize, x: &str| -> String {
+                    let mut x = x.to_string();
+                    if m.abs[i] {
+                        x = format!("({x} & 0x7FFFFFFFu)");
+                    }
+                    if m.neg[i] {
+                        x = format!("({x} ^ 0x80000000u)");
+                    }
+                    x
+                };
+                let (sa, sbv, sc) = (sb(0, &a), sb(1, &b), sb(2, &c));
+                if name == "v_alignbit_b32" {
+                    format!("alignbit({sa}, {sbv}, {sc})")
+                } else {
+                    format!("alignbit({sa}, {sbv}, ({sc} & 3u) * 8u)")
+                }
+            }
             "v_min_u32" => format!("min({a}, {b})"),
             "v_max_u32" => format!("max({a}, {b})"),
             "v_min_i32" => format!("(uint)min((int){a}, (int){b})"),
@@ -4340,7 +4414,9 @@ impl Em {
         let soff = self.code32(f("SOFFSET"), None, false).ok_or("op")?;
         let (offen, idxen) = (f("OFFEN") != 0, f("IDXEN") != 0);
         let (d0, d1, d2) = (self.sreg(srsrc), self.sreg(srsrc + 1), self.sreg(srsrc + 2));
-        let index = if idxen { self.vreg(vaddr) } else { "0u".into() };
+        let d3 = self.sreg(srsrc + 3);
+        // ADD_TID_ENABLE (V# word 3 bit 23) without IDXEN: the lane is the index (RDNA2, AnyPS5#21970)
+        let index = if idxen { self.vreg(vaddr) } else { format!("select((({d3} >> 23) & 1u) != 0u, lane_id, 0u)") };
         let voff = if offen { self.vreg(vaddr + idxen as u64) } else { "0u".into() };
         let t = self.t();
         let x2 = op.ends_with("_x2");
@@ -4398,7 +4474,9 @@ impl Em {
         let soff = self.code32(f("SOFFSET"), None, false).ok_or("op")?;
         let (offen, idxen) = (f("OFFEN") != 0, f("IDXEN") != 0);
         let (d0, d1, d2) = (self.sreg(srsrc), self.sreg(srsrc + 1), self.sreg(srsrc + 2));
-        let index = if idxen { self.vreg(vaddr) } else { "0u".into() };
+        let d3 = self.sreg(srsrc + 3);
+        // ADD_TID_ENABLE (V# word 3 bit 23) without IDXEN: the lane is the index (RDNA2, AnyPS5#21970)
+        let index = if idxen { self.vreg(vaddr) } else { format!("select((({d3} >> 23) & 1u) != 0u, lane_id, 0u)") };
         let voff = if offen { self.vreg(vaddr + idxen as u64) } else { "0u".into() };
         let t = self.t();
         self.line(&format!("uint {t}_stride = ({d1} >> 16) & 0x3FFFu;"));
@@ -5587,13 +5665,21 @@ static uint xcl_cap = 1u << 16;
 }
 
 /// Vertex output struct shared by the VS mode and the mesh pass-through: SV_Position, then
-/// the params in `exp param` order (non-system OSG1 elements, then clip/cull distances).
+/// the params in `exp param` order (non-system OSG1 elements, then clip/cull distances), then
+/// the layer / viewport index when the VS has them (from the misc vector, `exp pos1`; last, so
+/// the params keep their places in the signature).
 fn out_struct(h: &mut String, name: &str, outputs: &[SigElement]) {
     let _ = writeln!(h, "struct {name} {{\n    float4 pos : SV_Position;");
     for (k, e) in ranked(outputs, true).iter().enumerate() {
         let n = out_comps(e);
         let ty = if n == 1 { hlsl_type(e).to_string() } else { format!("{}{n}", hlsl_type(e)) };
         let _ = writeln!(h, "    {ty} p{k} : {};", e.semantic());
+    }
+    if outputs.iter().any(|e| e.system_value == 4) {
+        h.push_str("    uint xcl_layer : SV_RenderTargetArrayIndex;\n");
+    }
+    if outputs.iter().any(|e| e.system_value == 5) {
+        h.push_str("    uint xcl_viewport : SV_ViewportArrayIndex;\n");
     }
     h.push_str("};\n");
 }

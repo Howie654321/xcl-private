@@ -1867,6 +1867,28 @@ fn buffer_format_table_matches_llvm() {
     assert!(checked >= 10, "{checked}");
 }
 
+/// A V# with ADD_TID_ENABLE (word 3 bit 23) and no IDXEN takes the lane as the index: lane l
+/// reads base + l * stride (AnyPS5#21970 / #24781, gfx1036). Stride 4, no offsets.
+#[test]
+fn gpu_buffer_add_tid_indexes_by_lane() {
+    if !gpu_ready() {
+        return;
+    }
+    let ident = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+    let code = prog(&[("BUFFER_LOAD_DWORD", "ENC_MUBUF", &[("VDATA", 10), ("SRSRC", 3), ("SOFFSET", 128)], None)]);
+    let mut mem = vec![0u32; 512];
+    for l in 0..64 {
+        mem[0x100 / 4 + l] = 0xA000 + l as u32;
+    }
+    let mut st = KernelState::default();
+    // stride 4 in word 1 [29:16], num_records 64, ADD_TID_ENABLE in word 3 bit 23
+    st.sgpr[12..16].copy_from_slice(&[0x100, 4 << 16, 64, ident | 20 << 12 | 1 << 23]);
+    let r = runner::run_code(&code, &st, &mem).unwrap();
+    let got: Vec<u32> = (0..64).map(|l| r.vgpr[l][10]).collect();
+    let want: Vec<u32> = (0..64).map(|l| 0xA000 + l as u32).collect();
+    assert_eq!(got, want, "lane l reads element l");
+}
+
 #[test]
 fn buffer_format_d16_packs_and_unpacks_halves() {
     let code = prog(&[
@@ -2612,6 +2634,44 @@ fn gpu_ps_p0_reads_flat_integer_selectors() {
     }
 }
 
+/// LOD 0 plus one and LOD 1 minus one must select opposite mips. Bias zero is the control.
+#[test]
+fn gpu_ps_compare_mip_bias() {
+    if !gpu_ready() {
+        return;
+    }
+    let mut failures = Vec::new();
+    // At the final slope column zero supplies bias 0.25, its neighbor 0.75.
+    for (op, scale, bias, min_lod, mip, slope) in [
+        ("IMAGE_SAMPLE_C_B", 0.125f32, 0.0f32, 0.0f32, 0, 0.0f32),
+        ("IMAGE_SAMPLE_C_B", 0.125, 1.0, 0.0, 1, 0.0),
+        ("IMAGE_SAMPLE_C_B_CL", 0.25, -1.0, 0.0, 0, 0.0),
+        ("IMAGE_SAMPLE_C_B_O", 0.125, 1.0, 0.0, 1, 0.0),
+        ("IMAGE_SAMPLE_C_B_CL_O", 0.25, -1.0, 1.0, 1, 0.0),
+        ("IMAGE_SAMPLE_C_B", 0.125, 0.0, 0.0, 0, 0.5),
+    ] {
+        let ps = prog(&[
+            // Screen derivatives need coordinates from uncovered neighbors in a partial quad.
+            ("S_WQM_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 126)], None),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 255)], Some(bias.to_bits())),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 9), ("SRC0", 240)], None), // compare 0.5
+            ("V_MUL_F32", "ENC_VOP2", &[("VDST", 10), ("SRC0", 255), ("VSRC1", 2)], Some(scale.to_bits())),
+            ("V_MUL_F32", "ENC_VOP2", &[("VDST", 11), ("SRC0", 255), ("VSRC1", 3)], Some(scale.to_bits())),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)], None), // zero texel offset for _O
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 255)], Some(min_lod.to_bits())),
+            ("V_MUL_F32", "ENC_VOP2", &[("VDST", 16), ("SRC0", 255), ("VSRC1", 2)], Some(slope.to_bits())),
+            ("V_ADD_F32", "ENC_VOP2", &[("VDST", 8), ("SRC0", V + 16), ("VSRC1", 8)], None),
+            (op, "ENC_MIMG", &[("VDATA", 20), ("VADDR", if op.ends_with("_O") { 7 } else { 8 }), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 1), ("DIM", 1)], None),
+            ("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 1), ("VSRC0", 20), ("DONE", 1), ("VM", 1)], None),
+        ]);
+        let want = |x| if slope == 0.0 { mip } else { u32::from(x > 0) };
+        if let Err(error) = check_ps_depth_mip(&ps, scale, want) {
+            failures.push(format!("{op}, scale {scale}, slope {slope}: {error}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// Draw console wave64 VS + PS (`vs` None: position and COLOR passed through; `ps` None:
 /// COLOR interpolated) with triangles given in pixels of a 16 × 16 target, cleared to -1.
 /// Translated for this adapter (`runner::options`: on a GPU with 32-lane waves only, the
@@ -2656,6 +2716,58 @@ fn draw_console_views(
         runner::VertexElement { semantic: "COLOR", index: 0, format: DXGI_FORMAT_R32G32B32A32_FLOAT, offset: 8 },
     ];
     runner::draw_views(&vsb, &psb, &layout, &verts, 24, sgprs, &[], textures, samplers, 16, [-1.0; 4]).unwrap()
+}
+
+/// Both depth mips contain a checkerboard, in opposite phases. Check the comparison result at
+/// each pixel so that selecting a neighbor's coordinates is distinguishable from selecting its mip.
+fn check_ps_depth_mip(ps: &[u8], coord_scale: f32, mip_at: impl Fn(usize) -> u32) -> Result<(), String> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC};
+    let mut data = Vec::new();
+    for level in 0..2 {
+        let size = 8 >> level;
+        for y in 0..size {
+            for x in 0..size {
+                let depth = if (x + y + level) % 2 == 0 { 0.25f32 } else { 0.75f32 };
+                data.extend_from_slice(&depth.to_le_bytes());
+            }
+        }
+    }
+    let res = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 8, Height: 8, DepthOrArraySize: 1, MipLevels: 2,
+        Format: DXGI_FORMAT_R32_TYPELESS, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..Default::default()
+    };
+    let mut srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_FLOAT, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, ..Default::default()
+    };
+    srv.Anonymous.Texture2D = D3D12_TEX2D_SRV { MipLevels: 2, ..Default::default() };
+    let tex = runner::ViewTexture { res, srv, data, row_bytes: 8 * 4 };
+    // Clamp U/V/W, LESS_EQUAL, point min/mag/mip, LOD range 0..15.99.
+    let sampler = [2 | 2 << 3 | 2 << 6 | 3 << 12, 0xFFF << 12, 1 << 26, 0];
+    let mut sgprs = [0; 32];
+    sgprs[16..24].copy_from_slice(&tsharp(0, 77, 9));
+    sgprs[24..28].copy_from_slice(&sampler);
+    let samplers = [crate::gpu::desc::sampler_d3d12(&sampler, true)];
+    // The second triangle cuts through 2x2 quads. Its diagonal is 4*x + 3*y = 48;
+    // no pixel center lies exactly on it. Uncovered pixels must retain the clear value.
+    for (width, height) in [(32.0, 32.0), (12.0, 16.0)] {
+        let tri = [[0.0, 0.0], [0.0, height], [width, 0.0]];
+        let pixels = draw_console_views(None, Some(ps), &tri, &sgprs, std::slice::from_ref(&tex), &samplers);
+        for (i, pixel) in pixels.iter().enumerate() {
+            let (x, y) = (i % 16, i / 16);
+            let mip = mip_at(x);
+            let size = 8u32 >> mip;
+            let texel = |p: usize| (((p as f32 + 0.5) * coord_scale * size as f32) as u32).min(size - 1);
+            let covered = (x as f32 + 0.5) * height + (y as f32 + 0.5) * width < width * height;
+            let expected = if covered { ((texel(x) + texel(y) + mip) % 2) as f32 } else { -1.0 };
+            if pixel[0] != expected {
+                return Err(format!("{width}x{height} triangle, pixel ({x},{y}): {} instead of {expected} at mip {mip}", pixel[0]));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `image_sample_o` in a pixel shader, implicit LOD between two mips (trilinear): the console
@@ -6157,6 +6269,59 @@ fn vs_system_values_in_isg1_registers() {
     let t = translate(&code, &Options { mode: Mode::Vertex(vs), wave64: true, ..Default::default() }).unwrap();
     assert!(t.hlsl.contains("uint v8 = xi.xcl_iid;") && t.hlsl.contains("uint v12 = xi.xcl_vid;"), "{}", t.hlsl);
     assert!(t.hlsl.contains("uint v4 = asuint(xi.a0[0]);"), "{}", t.hlsl);
+}
+
+/// A VS that exports pos0, then pos1 with EN `pos1_en` from v4..v7 (z from v5), then param0
+/// and param1, translated with these outputs.
+fn vs_pos1_hlsl(outputs: Vec<crate::gpu::dxbc::SigElement>, pos1_en: u64) -> String {
+    let code = prog(&[
+        ("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 0xF), ("VSRC0", 0), ("VSRC1", 1), ("VSRC2", 2), ("VSRC3", 3)], None),
+        ("EXP", "ENC_EXP", &[("TGT", 13), ("EN", pos1_en), ("VSRC0", 4), ("VSRC1", 6), ("VSRC2", 5), ("VSRC3", 7), ("DONE", 1)], None),
+        ("EXP", "ENC_EXP", &[("TGT", 32), ("EN", 0xF), ("VSRC0", 8), ("VSRC1", 9), ("VSRC2", 10), ("VSRC3", 11)], None),
+        ("EXP", "ENC_EXP", &[("TGT", 33), ("EN", 0x7), ("VSRC0", 12), ("VSRC1", 13), ("VSRC2", 14), ("VSRC3", 15)], None),
+    ]);
+    let vs = super::VsInterface { outputs, attr_base: 4, ..Default::default() };
+    let t = translate(&code, &Options { mode: Mode::Vertex(vs), wave64: true, ..Default::default() }).unwrap();
+    assert!(t.complete(), "{:?}", t.unsupported);
+    t.hlsl
+}
+
+/// SV_RenderTargetArrayIndex / SV_ViewportArrayIndex of a VS are the misc vector, `exp pos1`
+/// right after the position: the layer in z[10:0], the viewport index in z[19:16] (Mesa,
+/// `ac_nir_export_position`). Both reach the PC's rasteriser from the output struct.
+#[test]
+fn vs_layer_and_viewport_index_from_the_misc_vector() {
+    let pos = el("SV_Position", 0, 1, 3, 0, 0xF);
+    let h = vs_pos1_hlsl(vec![pos.clone(), el("SV_RenderTargetArrayIndex", 0, 4, 1, 1, 1), el("TEXCOORD", 0, 0, 3, 2, 0xF)], 0x4);
+    assert!(h.contains("uint xcl_layer : SV_RenderTargetArrayIndex;") && !h.contains("SV_ViewportArrayIndex"), "{h}");
+    assert!(h.contains("xo.xcl_layer = v5 & 0x7FFu;") && h.contains("xo.p0[0] = asfloat(v8);"), "{h}");
+    let h = vs_pos1_hlsl(vec![pos.clone(), el("SV_ViewportArrayIndex", 0, 5, 1, 1, 1)], 0x4);
+    assert!(h.contains("uint xcl_viewport : SV_ViewportArrayIndex;") && !h.contains("SV_RenderTargetArrayIndex"), "{h}");
+    assert!(h.contains("xo.xcl_viewport = (v5 >> 16) & 0xFu;"), "{h}");
+    let both = vec![pos, el("SV_RenderTargetArrayIndex", 0, 4, 1, 1, 1), el("SV_ViewportArrayIndex", 0, 5, 1, 1, 2)];
+    let h = vs_pos1_hlsl(both.clone(), 0x4);
+    assert!(h.contains("xo.xcl_layer = v5 & 0x7FFu; xo.xcl_viewport = (v5 >> 16) & 0xFu;"), "{h}");
+    // a rect list's GS passes them on with the rest of the struct
+    let g = super::emit::rect_list_gs(&both);
+    if super::dxc::location().is_ok() {
+        super::dxc::compile(&h, "main", "vs_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{h}"));
+        super::dxc::compile(&g, "main", "gs_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{g}"));
+    }
+}
+
+/// Without a layer or viewport index there is no misc vector and pos1 holds clip / cull
+/// distances, which come from their param: nothing is taken from pos1, whichever channels it has.
+#[test]
+fn vs_pos1_without_layer_or_viewport_index_writes_nothing() {
+    let outputs = vec![el("SV_Position", 0, 1, 3, 0, 0xF), el("TEXCOORD", 0, 0, 3, 1, 0xF), el("SV_ClipDistance", 0, 2, 3, 2, 0x7)];
+    for en in [0x1, 0x4, 0x7] {
+        let h = vs_pos1_hlsl(outputs.clone(), en);
+        let writes: Vec<&str> = h.lines().filter(|l| l.contains("xo.")).collect();
+        let want = ["xo.pos[0] = asfloat(v0); xo.pos[1] = asfloat(v1); xo.pos[2] = asfloat(v2); xo.pos[3] = asfloat(v3);", "xo.p0[0] = asfloat(v8);", "xo.p1[0] = asfloat(v12);"];
+        assert_eq!(writes.len(), 3, "EN {en:#x}: {h}");
+        assert!(want.iter().zip(&writes).all(|(w, l)| l.contains(w)), "EN {en:#x}: {h}");
+        assert!(!h.contains("xcl_layer") && !h.contains("xcl_viewport") && !h.contains("ArrayIndex"), "EN {en:#x}: {h}");
+    }
 }
 
 #[test]
@@ -10953,6 +11118,54 @@ fn gpu_signed_bfe_arithmetic_shift() {
             assert_eq!(v[6], 0, "wave{lanes} lane {l} v_bfe_i32(width=0)");
         }
     }
+}
+
+/// VOP3 abs / neg on v_lshl_add_u32 and v_add_lshl_u32 act on the source's sign bit, as on a
+/// float (AnyPS5#25964: 196/196 words on gfx1036 and gfx1201). neg on src2 of a lshl_add, abs on
+/// src0 of an add_lshl with a zero shift.
+#[test]
+fn gpu_shift_add_abs_neg_act_on_the_sign_bit() {
+    if !gpu_ready() {
+        return;
+    }
+    let code = prog(&[
+        ("V_LSHL_ADD_U32", "ENC_VOP3", &[("VDST", 10), ("SRC0", V), ("SRC1", 130), ("SRC2", V + 1), ("NEG", 4)], None),
+        ("V_ADD_LSHL_U32", "ENC_VOP3", &[("VDST", 11), ("SRC0", V + 2), ("SRC1", V + 1), ("SRC2", 128), ("ABS", 1)], None),
+    ]);
+    let mut st = KernelState::default();
+    for r in st.vgpr.iter_mut() {
+        r[0] = 5;
+        r[1] = 1;
+        r[2] = 0x8000_0003;
+    }
+    let r = runner::run_code(&code, &st, &[]).unwrap();
+    assert_eq!(r.vgpr[0][10], 0x8000_0015, "v_lshl_add_u32 5, 2, neg(1): (5 << 2) + (1 ^ 0x80000000)");
+    assert_eq!(r.vgpr[0][11], 4, "v_add_lshl_u32 abs(0x80000003), 1, 0: (0x3 + 1) << 0");
+}
+
+/// VOP3 abs / neg on src1 of v_alignbit_b32 and v_alignbyte_b32 act on its bit 31, which a shift
+/// brings into the result (AnyPS5#25799, gfx1036). neg on src1 = 1, shifted by 31 (bits) and by 3
+/// (bytes) out of {0, src1}.
+#[test]
+fn gpu_align_abs_neg_act_on_the_sign_bit() {
+    if !gpu_ready() {
+        return;
+    }
+    let code = prog(&[
+        ("V_ALIGNBIT_B32", "ENC_VOP3", &[("VDST", 10), ("SRC0", 128), ("SRC1", V + 1), ("SRC2", 159), ("NEG", 2)], None),
+        ("V_ALIGNBYTE_B32", "ENC_VOP3", &[("VDST", 11), ("SRC0", 128), ("SRC1", V + 2), ("SRC2", 131), ("NEG", 2)], None),
+        ("V_ALIGNBIT_B32", "ENC_VOP3", &[("VDST", 12), ("SRC0", 128), ("SRC1", V + 3), ("SRC2", 159), ("ABS", 2)], None),
+    ]);
+    let mut st = KernelState::default();
+    for r in st.vgpr.iter_mut() {
+        r[1] = 1;
+        r[2] = 0x00FF_FFFF;
+        r[3] = 0x8000_0000;
+    }
+    let r = runner::run_code(&code, &st, &[]).unwrap();
+    assert_eq!(r.vgpr[0][10], 1, "v_alignbit_b32 0, neg(1), 31: bit 31 of 0x80000001");
+    assert_eq!(r.vgpr[0][11], 0x80, "v_alignbyte_b32 0, neg(0x00ffffff), 3: the top byte of 0x80ffffff");
+    assert_eq!(r.vgpr[0][12], 0, "v_alignbit_b32 0, abs(0x80000000), 31: bit 31 cleared");
 }
 
 #[test]
