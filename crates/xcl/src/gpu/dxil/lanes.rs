@@ -200,6 +200,19 @@ impl Lw {
         if self.live_exec == Some((lo, hi)) {
             return self.b(true);
         }
+        if self.wave64 {
+            match (self.s.m.const_u64(lo), self.s.m.const_u64(hi)) {
+                (Some(0xFFFF_FFFF), Some(0xFFFF_FFFF)) => return self.b(true),
+                (Some(0), Some(0)) => return self.b(false),
+                _ => {}
+            }
+        } else {
+            match self.s.m.const_u64(lo) {
+                Some(0xFFFF_FFFF) => return self.b(true),
+                Some(0) => return self.b(false),
+                _ => {}
+            }
+        }
         let key = (self.cur(), lo, hi);
         if let Some(&v) = self.exec_cache.get(&key) {
             return v;
@@ -210,6 +223,14 @@ impl Lw {
         } else {
             lo
         };
+        if let Some(k) = self.s.m.const_u64(w) {
+            if k == 0xFFFF_FFFF {
+                return self.b(true);
+            }
+            if k == 0 {
+                return self.b(false);
+            }
+        }
         let l = self.lane31;
         let sh = self.bin(BinOp::LShr, w, l);
         let b = self.andc(sh, 1);
@@ -1145,14 +1166,17 @@ mod ps_ballot_tests {
                 ins(if wave64 { "S_MOV_B64" } else { "S_MOV_B32" }, "ENC_SOP1", &[("SDST", 10), ("SSRC0", 126)]),
                 ins(if wave64 { "S_WQM_B64" } else { "S_WQM_B32" }, "ENC_SOP1", &[("SDST", 126), ("SSRC0", 126)]),
                 ins("V_CMP_LT_F32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 2)]),
-                // Split basic block so block-local CSE keeps `op`'s live-lane ballot distinct from entry EXEC.
+                // Split basic block so block-local CSE keeps `op`'s live-lane ballot distinct from entry EXEC
+                // (the skipped s14 is exported: a dead block would be merged away and the two
+                // identical ballots folded once the optimizer runs again)
                 ins("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 10), ("SSRC1", 128)]),
                 ins("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", 1)]),
                 ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 14), ("SSRC0", 14), ("SSRC1", 129)]),
                 ins(op, "ENC_SOP2", &[("SDST", dst), ("SSRC0", s0), ("SSRC1", s1)]),
                 ins("S_CSELECT_B32", "ENC_SOP2", &[("SDST", 11), ("SSRC0", 129), ("SSRC1", 128)]),
                 ins("V_CVT_F32_U32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 11)]),
-                ins("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 3), ("VSRC2", 2), ("VSRC3", 3), ("DONE", 1), ("VM", 1)]),
+                ins("V_CVT_F32_U32", "ENC_VOP1", &[("VDST", 5), ("SRC0", 14)]),
+                ins("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 3), ("VSRC2", 2), ("VSRC3", 5), ("DONE", 1), ("VM", 1)]),
                 ins("S_ENDPGM", "ENC_SOPP", &[]),
             ].concat();
             let k = kernel::translate_pixel(&c, KernelOptions { wave64, split: false, mem_windows: 1, sampler_base: 0 }, &psi).expect("translate PS");
