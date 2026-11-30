@@ -113,10 +113,7 @@ impl PipelineBuilder {
             dxil, &self.samplers, self.record, iid, &mut raw, self.mode);
         // (as `translated_compute_pso_once` logs a huge whole program the driver refuses)
         if hr < 0 && dxil.len() >= huge_pso_bytes() {
-            let root = match self.mode {
-                ComputeBuild::IndirectChain => driver_cache::ChainRoot::IndirectCbv,
-                _ => driver_cache::ChainRoot::DirectConstants,
-            };
+            let root = driver_cache::ChainRoot::DirectConstants;
             crate::xlog_warn!(
                 "D3D12.X: the driver refused a dispatch chain's compute PSO of record {:016x} ({} B DXIL, driver cache {}) with {hr:#x} after {} ms in the driver",
                 self.record,
@@ -178,37 +175,9 @@ struct Chain {
     words: u32,
     whole_code: Vec<u8>,
     whole: WholeBuild<ID3D12PipelineState>,
-    plan: Weak<DispatchChain>,
-    indirect: IndirectBuild,
     indirect_noted: AtomicBool,
     /// a thread of its own builds the whole form (`whole_ready`)
     whole_sent: AtomicBool,
-}
-
-struct IndirectChain {
-    signature: ID3D12RootSignature,
-    whole: ID3D12PipelineState,
-    pieces: Vec<ID3D12PipelineState>,
-    _charge: IndirectCharge,
-}
-
-struct IndirectCharge(usize);
-
-impl Drop for IndirectCharge {
-    fn drop(&mut self) {
-        INDIRECT_VARIANT_SOURCE.fetch_sub(self.0, Ordering::AcqRel);
-    }
-}
-
-struct IndirectBuild {
-    requested: AtomicBool,
-    result: OnceLock<Result<Arc<IndirectChain>, HRESULT>>,
-}
-
-impl IndirectBuild {
-    fn new() -> Self {
-        Self { requested: AtomicBool::new(false), result: OnceLock::new() }
-    }
 }
 
 /// A chain for the thread that builds its whole form (D3D12 objects are free-threaded).
@@ -288,120 +257,18 @@ fn enqueue_whole(job: WholeJob) -> bool {
 
 static CHAINS: LazyLock<Mutex<HashMap<usize, Arc<Chain>>>> = LazyLock::new(Default::default);
 /// Shared for the process lifetime so chains with a common piece also share its driver blob.
-static SIGNATURES: LazyLock<Mutex<HashMap<(usize, bool, Vec<u32>), ID3D12RootSignature>>> = LazyLock::new(Default::default);
+static SIGNATURES: LazyLock<Mutex<HashMap<(usize, Vec<u32>), ID3D12RootSignature>>> = LazyLock::new(Default::default);
 
 fn sampler_key(samplers: &[pso::StaticSampler]) -> Vec<u32> {
     samplers.iter().flat_map(|(words, comparison)| words.iter().copied().chain([*comparison as u32])).collect()
 }
 
-const INDIRECT_PLAN_BYTES: usize = 64 << 20;
-const INDIRECT_VARIANT_BYTES: usize = 64 << 20;
-static INDIRECT_VARIANT_SOURCE: AtomicUsize = AtomicUsize::new(0);
-
-fn reserve_indirect_source(used: &AtomicUsize, bytes: usize, limit: usize) -> bool {
-    used.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-        current.checked_add(bytes).filter(|&next| next <= limit)
-    }).is_ok()
-}
-
-#[derive(Default)]
-struct PlanCache {
-    bytes: usize,
-    plans: std::collections::VecDeque<(usize, Arc<DispatchChain>)>,
-}
-
-impl PlanCache {
-    fn insert(&mut self, plan: Arc<DispatchChain>, limit: usize) {
-        let key = Arc::as_ptr(&plan) as usize;
-        if let Some(at) = self.plans.iter().position(|p| p.0 == key) {
-            self.plans.remove(at);
-        } else {
-            self.bytes = self.bytes.saturating_add(plan.pieces.iter().map(Vec::capacity).sum::<usize>());
-        }
-        self.plans.push_back((key, plan));
-        while self.bytes > limit {
-            let Some((_, old)) = self.plans.pop_front() else { break };
-            self.bytes = self.bytes.saturating_sub(old.pieces.iter().map(Vec::capacity).sum::<usize>());
-        }
-    }
-}
-
-fn retain_indirect_plan(plan: Arc<DispatchChain>) {
-    static PLANS: LazyLock<Mutex<PlanCache>> = LazyLock::new(Default::default);
-    PLANS.lock().unwrap().insert(plan, INDIRECT_PLAN_BYTES);
-}
-
-fn build_indirect(chain: &Arc<Chain>) -> Result<Arc<IndirectChain>, HRESULT> {
-    let plan = chain.plan.upgrade().ok_or(E_INVALIDARG)?;
-    let source_bytes = plan.pieces.iter().map(Vec::len).sum::<usize>().saturating_add(chain.whole_code.len());
-    if !reserve_indirect_source(&INDIRECT_VARIANT_SOURCE, source_bytes, INDIRECT_VARIANT_BYTES) {
-        return Err(E_OUTOFMEMORY);
-    }
-    let charge = IndirectCharge(source_bytes);
-    let signature = unsafe { signature_for(&chain.builder.device, &chain.builder.samplers, true) }.ok_or(E_INVALIDARG)?;
-    let builder = Arc::new(PipelineBuilder {
-        device: chain.builder.device.clone(),
-        create: chain.builder.create,
-        signature: signature.clone(),
-        samplers: chain.builder.samplers.clone(),
-        flags: chain.builder.flags,
-        node: chain.builder.node,
-        record: chain.builder.record,
-        mode: ComputeBuild::IndirectChain,
-    });
-    // These variants are speculative: the ready direct whole form remains correct. Keep their
-    // cold driver compiles on this one low-impact lane instead of fanning out across PSO workers.
-    let mut pieces = Vec::with_capacity(plan.pieces.len());
-    for code in &plan.pieces {
-        pieces.push(unsafe { builder.pipeline(code, &pc_iid(Kind::PipelineState))? });
-    }
-    let whole = unsafe { builder.pipeline(&chain.whole_code, &pc_iid(Kind::PipelineState))? };
-    Ok(Arc::new(IndirectChain { signature, whole, pieces, _charge: charge }))
-}
-
-fn indirect_blobs_present(chain: &Chain, plan: &DispatchChain) -> bool {
-    plan.pieces.iter().map(Vec::as_slice).chain([chain.whole_code.as_slice()]).all(|dxil| {
-        super::driver_cache::path_for_chain_root_node(
-            dxil,
-            chain.builder.flags.0,
-            super::driver_cache::ChainRoot::IndirectCbv,
-            &chain.builder.samplers,
-            chain.builder.node,
-        )
-        .and_then(|path| std::fs::metadata(path).ok())
-        .is_some_and(|metadata| metadata.len() != 0)
-    })
-}
-
-fn request_indirect(chain: &Arc<Chain>) {
-    if chain.indirect.requested.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    static BUILDS: LazyLock<Option<std::sync::mpsc::Sender<Weak<Chain>>>> = LazyLock::new(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Weak<Chain>>();
-        std::thread::Builder::new().name("xcl-pso-chain-indirect".into()).stack_size(64 << 20).spawn(move || {
-            while let Ok(weak) = rx.recv() {
-                let Some(chain) = weak.upgrade() else { continue };
-                let result = build_indirect(&chain);
-                let _ = chain.indirect.result.set(result);
-            }
-        }).ok().map(|_| tx)
-    });
-    if BUILDS.as_ref().is_none_or(|queue| queue.send(Arc::downgrade(chain)).is_err()) {
-        chain.indirect.requested.store(false, Ordering::Release);
-    }
-}
-
-unsafe fn signature_for(dev: &ID3D12Device, samplers: &[pso::StaticSampler], indirect: bool) -> Option<ID3D12RootSignature> {
-    let key = (dev.as_raw() as usize, indirect, sampler_key(samplers));
+unsafe fn signature_for(dev: &ID3D12Device, samplers: &[pso::StaticSampler]) -> Option<ID3D12RootSignature> {
+    let key = (dev.as_raw() as usize, sampler_key(samplers));
     if let Some(signature) = SIGNATURES.lock().unwrap().get(&key).cloned() {
         return Some(signature);
     }
-    let created = match if indirect {
-        pso::dispatch_chain_indirect_root_signature(dev, samplers)
-    } else {
-        pso::dispatch_chain_root_signature(dev, samplers)
-    } {
+    let created = match pso::dispatch_chain_root_signature(dev, samplers) {
         Ok(signature) => signature,
         Err(e) => {
             note_translation_error(format!("dispatch-chain root signature: {e}"));
@@ -416,7 +283,7 @@ pub(super) unsafe fn build(this: *mut c_void, create: PsoFn, desc: &D3D12_COMPUT
     plan: Arc<DispatchChain>) -> Option<usize> {
     if result.is_null() || iid.is_null() || plan.pieces.len() < 2 { return None; }
     let dev = ID3D12Device::from_raw_borrowed(&this)?;
-    let signature = signature_for(dev, samplers, false)?;
+    let signature = signature_for(dev, samplers)?;
     let rs = signature.as_raw() as usize;
     let builder = Arc::new(PipelineBuilder { device: dev.clone(), create, signature, samplers: samplers.to_vec(),
         flags: desc.Flags, node: desc.NodeMask, record, mode: ComputeBuild::DirectChain });
@@ -433,14 +300,10 @@ pub(super) unsafe fn build(this: *mut c_void, create: PsoFn, desc: &D3D12_COMPUT
     let mut pieces = built.into_iter().collect::<Option<Vec<_>>>()?.into_iter();
     let first = pieces.next()?;
     let chain = Arc::new(Chain { builder, tail: pieces.collect(), words: plan.dwords_per_group,
-        whole_code: whole.to_vec(), whole: WholeBuild::new(), plan: Arc::downgrade(&plan),
-        indirect: IndirectBuild::new(), indirect_noted: AtomicBool::new(false), whole_sent: AtomicBool::new(false) });
-    retain_indirect_plan(plan.clone());
+        whole_code: whole.to_vec(), whole: WholeBuild::new(),
+        indirect_noted: AtomicBool::new(false), whole_sent: AtomicBool::new(false) });
     // Initialize the journal on this preparation worker, never on the first recording call.
     let _ = indirect_used();
-    if EARLIER_INDIRECT_USED.contains(&record) && indirect_blobs_present(&chain, &plan) {
-        request_indirect(&chain);
-    }
     PROGRAMS.fetch_add(1, Ordering::Relaxed);
     PIECES.fetch_add(plan.pieces.len() as u64, Ordering::Relaxed);
     *result = first.into_raw();
@@ -480,29 +343,34 @@ pub(in crate::hle::d3d12x) unsafe fn whole_ready(pso: usize) -> Result<Whole, St
     if chain.whole.ready().is_some() {
         return chain.whole(false).map(Whole::Ready);
     }
-    if !super::super::pso_async::cs_goes_on() {
+    if !super::super::pso_async::cs_goes_on() || !queue_whole(&chain) {
         return chain.whole(true).map(Whole::Ready);
     }
-    if !chain.whole_sent.swap(true, Ordering::AcqRel) {
-        let guard = WholeSentGuard { job: ChainRef(chain.clone()), finished: false };
-        let queued = enqueue_whole(Box::new(move || {
-            match unsafe { guard.job.0.whole(false) } {
-                Ok(_) => guard.finish(),
-                // out of memory (`WholeBuild`): no result is kept, and the guard lets a later
-                // dispatch queue it again after `WHOLE_RETRY`
-                Err(_) if guard.job.0.whole.ready().is_none() => drop(guard),
-                Err(e) => {
-                    crate::xlog_warn!("D3D12.X: the whole form of a split compute program was not built ({e}): its indirect dispatches stay left out");
-                    guard.finish();
-                }
-            }
-        }));
-        if !queued {
-            chain.whole_sent.store(false, Ordering::Release);
-            return chain.whole(true).map(Whole::Ready);
-        }
-    }
     Ok(Whole::Late)
+}
+
+/// Queue `chain`'s whole form onto the `xcl-pso-whole` worker, once; false: it could not be.
+fn queue_whole(chain: &Arc<Chain>) -> bool {
+    if chain.whole_sent.swap(true, Ordering::AcqRel) {
+        return true;
+    }
+    let guard = WholeSentGuard { job: ChainRef(chain.clone()), finished: false };
+    let queued = enqueue_whole(Box::new(move || {
+        match unsafe { guard.job.0.whole(false) } {
+            Ok(_) => guard.finish(),
+            // out of memory (`WholeBuild`): no result is kept, and the guard lets a later
+            // dispatch queue it again after `WHOLE_RETRY`
+            Err(_) if guard.job.0.whole.ready().is_none() => drop(guard),
+            Err(e) => {
+                crate::xlog_warn!("D3D12.X: the whole form of a split compute program was not built ({e}): its indirect dispatches stay left out");
+                guard.finish();
+            }
+        }
+    }));
+    if !queued {
+        chain.whole_sent.store(false, Ordering::Release);
+    }
+    queued
 }
 
 struct Scratch {
@@ -518,8 +386,7 @@ impl Drop for Scratch {
 
 struct Recording {
     scratch: Arc<Scratch>,
-    /// Keep the title-visible direct first piece alive while this recording may still execute.
-    /// Indirect execution uses its separate CBV-compatible duplicates.
+    /// Keep the title-visible first piece alive while this recording may still execute.
     first: ID3D12PipelineState,
     chain: Arc<Chain>,
     _indirect_commands: Option<Arc<CommandStorage>>,
@@ -706,60 +573,44 @@ fn indirect_rounds() -> u32 {
         .filter(|&n| n > 0).unwrap_or(16u32).min(1024))
 }
 
+/// What `execute_indirect` did with a split program's indirect dispatch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum IndirectReadiness {
-    Run,
-    Request,
-    Fallback,
-    Fail(HRESULT),
+pub(in crate::hle::d3d12x) enum Indirect {
+    /// its chain ran
+    Ran,
+    /// not a split program, or one whose chain cannot run here: the whole form (`whole_ready`)
+    Whole,
 }
 
-fn indirect_readiness(
-    whole: Option<Result<(), HRESULT>>,
-    indirect: Option<Result<(), HRESULT>>,
-) -> IndirectReadiness {
-    match (whole, indirect) {
-        (_, Some(Ok(()))) => IndirectReadiness::Run,
-        (Some(Err(hr)), _) => IndirectReadiness::Fail(hr),
-        (Some(Ok(())), None) => IndirectReadiness::Request,
-        _ => IndirectReadiness::Fallback,
-    }
-}
-
-/// Run one Dispatch-only indirect command through an existing split chain. A complete indirect
-/// set is independent of the direct whole-form build. Otherwise preserve the synchronous fallback;
-/// the slicer writes either bounded piece commands or the whole-form command, never a partial chain.
+/// Run one Dispatch-only indirect command through an existing split chain: the pieces a direct
+/// dispatch runs, each round's root constants and groups from the slicer's commands
+/// (`pso::chain_command_signature`), so it waits for no other build. The slicer writes either
+/// bounded piece commands or the whole-form command, never a partial chain; the latter is left out
+/// while the whole form is not there (queued as for `whole_ready`, never waited for).
 pub(in crate::hle::d3d12x) unsafe fn execute_indirect(
     list: &ID3D12GraphicsCommandList, original: usize, pso: usize, allocator: usize, args: u64,
     bind: impl FnOnce(usize) -> Result<(), String>,
-) -> Result<bool, String> {
-    let Some(chain) = CHAINS.lock().unwrap().get(&pso).cloned() else { return Ok(false) };
+) -> Result<Indirect, String> {
+    let Some(chain) = CHAINS.lock().unwrap().get(&pso).cloned() else { return Ok(Indirect::Whole) };
     note_indirect_use(&chain);
-    let whole = chain.whole.ready().map(|result| result.map(|_| ()));
-    let indirect = chain.indirect.result.get().map(|result| match result {
-        Ok(_) => Ok(()),
-        Err(hr) => Err(*hr),
-    });
-    match indirect_readiness(whole, indirect) {
-        IndirectReadiness::Run => {}
-        IndirectReadiness::Request => {
-            request_indirect(&chain);
-            return Ok(false);
-        }
-        IndirectReadiness::Fallback => return Ok(false),
-        IndirectReadiness::Fail(hr) => return Err(format!("whole compute pipeline ({hr:#x})")),
-    };
-    let Some(Ok(indirect)) = chain.indirect.result.get() else { unreachable!() };
-    let indirect = indirect.clone();
     let allocator = if super::super::alloc_pool::enabled() {
         super::super::alloc_pool::recording_backing(list.as_raw() as usize).unwrap_or(0)
     } else { allocator };
-    if allocator == 0 || list.GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE { return Ok(false); }
+    if allocator == 0 || list.GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE { return Ok(Indirect::Whole); }
     let group = u64::from(chain.words) * 4;
     let Some((scratch, _)) = scratch_for(&chain.builder.device, list.as_raw() as usize, allocator, scratch_budget(), group) else {
-        return Ok(false);
+        return Ok(Indirect::Whole);
     };
-    let signature = pso::dispatch_command_signature(&chain.builder.device)?;
+    let signature = pso::chain_command_signature(&chain.builder.device, &chain.builder.signature)?;
+    let tail_signature = pso::dispatch_command_signature(&chain.builder.device)?;
+    // for a dispatch whose groups do not fit the slicer's rounds
+    let whole = match chain.whole.ready() {
+        Some(result) => result.ok(),
+        None => {
+            queue_whole(&chain);
+            None
+        }
+    };
     let rounds = indirect_rounds();
     let command_bytes = pso::chain_tail_offset(rounds) + 12;
     let commands = commands_for(
@@ -770,13 +621,15 @@ pub(in crate::hle::d3d12x) unsafe fn execute_indirect(
         list, args, rounds, (scratch.bytes / group).max(1), &commands.buffer,
         |slicer| super::bind_pipeline_exact(list.as_raw(), original, slicer.as_raw() as usize),
     )?;
-    let bound = bind(indirect.signature.as_raw() as usize);
+    let bound = bind(chain.builder.signature.as_raw() as usize);
     if bound.is_ok() {
-        super::bind_pipeline_exact(list.as_raw(), original, indirect.whole.as_raw() as usize);
-        list.ExecuteIndirect(&signature, 1, &commands.buffer,
-            pso::chain_tail_offset(rounds), None::<&ID3D12Resource>, 0);
+        if let Some(whole) = &whole {
+            super::bind_pipeline_exact(list.as_raw(), original, whole.as_raw() as usize);
+            list.ExecuteIndirect(&tail_signature, 1, &commands.buffer,
+                pso::chain_tail_offset(rounds), None::<&ID3D12Resource>, 0);
+        }
         pso::record_dispatch_chain_indirect(
-            list, &signature, &commands.buffer, rounds, &scratch.buffer, indirect.pieces.iter(),
+            list, &signature, &commands.buffer, rounds, &scratch.buffer, std::iter::once(&first).chain(&chain.tail),
             |piece| super::bind_pipeline_exact(list.as_raw(), original, piece.as_raw() as usize),
         );
     }
@@ -785,7 +638,7 @@ pub(in crate::hle::d3d12x) unsafe fn execute_indirect(
         scratch, first, chain, _indirect_commands: Some(commands),
     }));
     bound?;
-    Ok(true)
+    Ok(Indirect::Ran)
 }
 
 #[cfg(test)]
@@ -797,25 +650,6 @@ mod tests {
         assert_eq!(parse_used("1\n0000000000000002\ninvalid\n0\n1\n"), [1, 2].into());
     }
 
-    #[test]
-    fn ready_indirect_set_does_not_wait_for_direct_whole() {
-        assert_eq!(indirect_readiness(None, Some(Ok(()))), IndirectReadiness::Run);
-        assert_eq!(
-            indirect_readiness(Some(Err(E_INVALIDARG)), Some(Ok(()))),
-            IndirectReadiness::Run,
-        );
-        assert_eq!(indirect_readiness(Some(Ok(())), None), IndirectReadiness::Request);
-        assert_eq!(indirect_readiness(None, None), IndirectReadiness::Fallback);
-        assert_eq!(
-            indirect_readiness(Some(Ok(())), Some(Err(E_INVALIDARG))),
-            IndirectReadiness::Fallback,
-        );
-        assert_eq!(
-            indirect_readiness(Some(Err(E_INVALIDARG)), Some(Err(E_OUTOFMEMORY))),
-            IndirectReadiness::Fail(E_INVALIDARG),
-        );
-    }
-
     const MB: u64 = 1 << 20;
 
     #[test]
@@ -824,33 +658,6 @@ mod tests {
         assert_eq!(command_storage_bytes((64 << 10) + 1), 128 << 10);
         assert!(command_storage_bytes(pso::chain_tail_offset(1024) + 12)
             >= pso::chain_tail_offset(1024) + 12);
-    }
-
-    #[test]
-    fn retained_indirect_plans_are_deduplicated_and_bounded() {
-        let plan = |byte: u8| Arc::new(DispatchChain {
-            pieces: vec![vec![byte; 40], vec![byte; 40]],
-            dwords_per_group: 4,
-        });
-        let (first, second) = (plan(1), plan(2));
-        let first_weak = Arc::downgrade(&first);
-        let mut cache = PlanCache::default();
-        cache.insert(first.clone(), 100);
-        cache.insert(first, 100);
-        assert_eq!((cache.plans.len(), cache.bytes), (1, 80));
-        cache.insert(second, 100);
-        assert_eq!((cache.plans.len(), cache.bytes), (1, 80));
-        assert!(first_weak.upgrade().is_none(), "the oldest plan was released at the cap");
-    }
-
-    #[test]
-    fn indirect_variant_source_admission_never_exceeds_its_cap() {
-        let used = AtomicUsize::new(0);
-        assert!(reserve_indirect_source(&used, 60, 100));
-        assert!(!reserve_indirect_source(&used, 41, 100));
-        assert_eq!(used.load(Ordering::Relaxed), 60);
-        assert!(reserve_indirect_source(&used, 40, 100));
-        assert_eq!(used.load(Ordering::Relaxed), 100);
     }
 
     #[test]
@@ -978,19 +785,14 @@ mod tests {
             let builder = Arc::new(PipelineBuilder { device: dev.clone(), create: never, signature: rs.clone(), samplers: Vec::new(),
                 flags: D3D12_PIPELINE_STATE_FLAG_NONE, node: 0, record: 0, mode: ComputeBuild::DirectChain });
             let key = first.as_raw() as usize;
-            let plan = Arc::new(DispatchChain { pieces: vec![dxil.clone(), dxil.clone()], dwords_per_group: 4 });
-            assert!(reserve_indirect_source(&INDIRECT_VARIANT_SOURCE, 1, INDIRECT_VARIANT_BYTES));
-            let indirect = Arc::new(IndirectChain { signature: rs.clone(), whole: first.clone(),
-                pieces: vec![first.clone(), first.clone()], _charge: IndirectCharge(1) });
-            let indirect_build = IndirectBuild::new();
-            indirect_build.requested.store(true, Ordering::Relaxed);
-            indirect_build.result.set(Ok(indirect)).unwrap_or_else(|_| unreachable!());
             CHAINS.lock().unwrap().insert(key, Arc::new(Chain { builder, tail: vec![first.clone()], words: 4,
-                whole_code: Vec::new(), whole, plan: Arc::downgrade(&plan), indirect: indirect_build,
-                indirect_noted: AtomicBool::new(false), whole_sent: AtomicBool::new(false) }));
+                whole_code: Vec::new(), whole, indirect_noted: AtomicBool::new(false), whole_sent: AtomicBool::new(false) }));
             let ty = D3D12_COMMAND_LIST_TYPE_COMPUTE;
             let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(ty).unwrap();
             let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, ty, &alloc, None).unwrap();
+            // (a list as XCL has a title's: the slicer is bound through the PC call)
+            super::super::adopt(list.as_raw(), Kind::CommandList);
+            super::super::super::list_x::on_create(list.as_raw(), alloc.as_raw() as usize, 0, ty);
             let (raw_list, allocator) = (list.as_raw() as usize, alloc.as_raw() as usize);
             super::super::super::alloc_pool::created_on(raw_list, allocator, ty.0);
             let args = pso::chain_commands_buffer(&dev, 1).unwrap();
@@ -1001,7 +803,64 @@ mod tests {
             list_reset(raw_list);
             let next_recording = commands_for(&dev, raw_list, allocator, pso::chain_tail_offset(1) + 12).unwrap();
             assert!(!Arc::ptr_eq(&recorded, &next_recording));
-            list.Close().unwrap();
+            type Close = unsafe extern "system" fn(*mut c_void) -> HRESULT;
+            let close: Close = std::mem::transmute(super::super::orig_fn(list.as_raw(), 9));
+            assert!(close(list.as_raw()) >= 0);
+            allocator_reset(allocator);
+            list_reset(raw_list);
+            forget(key);
+            super::super::super::alloc_pool::forget_list(raw_list);
+        }
+    }
+
+    /// An indirect dispatch of a split program runs the chain's own pieces under its root signature
+    /// at once, with no other build and no whole form there: it never waits for the whole form
+    /// (only queues it, for the slicer's overflow tail).
+    #[test]
+    fn an_indirect_dispatch_runs_its_chain_without_any_whole_form() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        unsafe extern "system" fn never(_: *mut c_void, _: *const c_void, _: *const GUID, _: *mut *mut c_void) -> HRESULT { E_INVALIDARG }
+        unsafe {
+            let mut dev = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            }
+            let dev = dev.unwrap();
+            let Ok(dxil) = crate::gpu::recomp::dxc::compile("[numthreads(1,1,1)] void main() {}", "main", "cs_6_0", &[]) else {
+                return crate::gpu::recomp::runner::skip_test("no DXC");
+            };
+            let rs = pso::dispatch_chain_root_signature(&dev, &[]).unwrap();
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: std::mem::transmute_copy(&rs),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() }, ..Default::default() };
+            let first: ID3D12PipelineState = dev.CreateComputePipelineState(&desc).unwrap();
+            let builder = Arc::new(PipelineBuilder { device: dev.clone(), create: never, signature: rs.clone(), samplers: Vec::new(),
+                flags: D3D12_PIPELINE_STATE_FLAG_NONE, node: 0, record: 0, mode: ComputeBuild::DirectChain });
+            // (marked as queued: no whole-form job runs here)
+            let chain = Arc::new(Chain { builder, tail: vec![first.clone()], words: 4, whole_code: Vec::new(), whole: WholeBuild::new(),
+                indirect_noted: AtomicBool::new(false), whole_sent: AtomicBool::new(true) });
+            let ty = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(ty).unwrap();
+            let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, ty, &alloc, None).unwrap();
+            // (a list as XCL has a title's: the chain binds its pieces through the PC calls)
+            super::super::adopt(list.as_raw(), Kind::CommandList);
+            super::super::super::list_x::on_create(list.as_raw(), alloc.as_raw() as usize, 0, ty);
+            let (raw_list, allocator) = (list.as_raw() as usize, alloc.as_raw() as usize);
+            super::super::super::alloc_pool::created_on(raw_list, allocator, ty.0);
+            let args = pso::chain_commands_buffer(&dev, 1).unwrap();
+            let key = first.as_raw() as usize;
+            // the chain's own root signature, which `bind` sets as the title's binding does
+            let bind = |root: usize| {
+                assert_eq!(root, rs.as_raw() as usize, "the chain's root signature, as for a direct dispatch");
+                list.SetComputeRootSignature(&rs);
+                Ok(())
+            };
+            CHAINS.lock().unwrap().insert(key, chain);
+            assert_eq!(execute_indirect(&list, key, key, allocator, args.GetGPUVirtualAddress(), bind), Ok(Indirect::Ran));
+            let ran = CHAINS.lock().unwrap().get(&key).cloned().unwrap();
+            assert!(ran.whole.ready().is_none(), "the whole form was not built");
+            type Close = unsafe extern "system" fn(*mut c_void) -> HRESULT;
+            let close: Close = std::mem::transmute(super::super::orig_fn(list.as_raw(), 9));
+            assert!(close(list.as_raw()) >= 0, "the recorded chain closes");
             allocator_reset(allocator);
             list_reset(raw_list);
             forget(key);

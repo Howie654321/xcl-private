@@ -1798,10 +1798,39 @@ pub(crate) unsafe fn record_dispatch_chain<'a>(
     }
 }
 
-/// One round's root-CBV constants, padded to D3D12's 256-byte CBV alignment. Its Dispatch
-/// arguments begin after the eight words and are shared by every piece in that round.
+/// One round of an indirect chain (written by `INDIRECT_SLICER`): the eight words a direct
+/// dispatch sets as its root constants, then its Dispatch arguments, shared by every piece in
+/// that round (`chain_command_signature`).
 pub(crate) const CHAIN_COMMAND_BYTES: u32 = 256;
 pub(crate) const CHAIN_DISPATCH_AT: u64 = 32;
+// (`chain_command_signature` reads the Dispatch arguments right after its eight root constants)
+const _: () = assert!(CHAIN_DISPATCH_AT == 8 * 4);
+
+/// The command signature of a chain piece's indirect dispatch under the chain root signature
+/// `rs` (`dispatch_chain_root_signature`): a round's eight words go to the root constants a
+/// direct dispatch sets (parameter 7, `record_dispatch_chain`), then its Dispatch arguments. So
+/// direct and indirect dispatches run the same pieces, built once under one root signature.
+pub(crate) fn chain_command_signature(dev: &ID3D12Device, rs: &ID3D12RootSignature) -> Result<ID3D12CommandSignature, String> {
+    // (by root signature, kept alive here so its address names no other)
+    static MADE: Mutex<Vec<(ID3D12RootSignature, ID3D12CommandSignature)>> = Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap();
+    if let Some((_, sig)) = made.iter().find(|m| windows::core::Interface::as_raw(&m.0) == windows::core::Interface::as_raw(rs)) {
+        return Ok(sig.clone());
+    }
+    let args = [
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 { Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 { RootParameterIndex: 7, DestOffsetIn32BitValues: 0, Num32BitValuesToSet: 8 } },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() },
+    ];
+    let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: CHAIN_COMMAND_BYTES, NumArgumentDescs: 2, pArgumentDescs: args.as_ptr(), NodeMask: 0 };
+    let mut sig = None;
+    unsafe { dev.CreateCommandSignature(&desc, rs, &mut sig) }.map_err(|e| format!("CreateCommandSignature (chain): {e}"))?;
+    let sig: ID3D12CommandSignature = sig.ok_or("CreateCommandSignature (chain)")?;
+    made.push((rs.clone(), sig.clone()));
+    Ok(sig)
+}
 
 pub(crate) fn dispatch_command_signature(dev: &ID3D12Device) -> Result<ID3D12CommandSignature, String> {
     static MADE: Mutex<Option<(usize, ID3D12CommandSignature)>> = Mutex::new(None);
@@ -1925,6 +1954,8 @@ pub(crate) unsafe fn restore_indirect_commands(list: &ID3D12GraphicsCommandList,
             StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS }) } }]);
 }
 
+/// The pieces of a chain for the `rounds` the slicer wrote into `commands`, under the chain root
+/// signature: `sig` is its `chain_command_signature`.
 pub(crate) unsafe fn record_dispatch_chain_indirect<'a>(
     list: &ID3D12GraphicsCommandList, sig: &ID3D12CommandSignature, commands: &ID3D12Resource, rounds: u32,
     scratch: &ID3D12Resource, pieces: impl IntoIterator<Item = &'a ID3D12PipelineState> + Clone,
@@ -1933,12 +1964,11 @@ pub(crate) unsafe fn record_dispatch_chain_indirect<'a>(
     list.SetComputeRootUnorderedAccessView(6, scratch.GetGPUVirtualAddress());
     for r in 0..rounds {
         let offset = u64::from(r) * u64::from(CHAIN_COMMAND_BYTES);
-        list.SetComputeRootConstantBufferView(7, commands.GetGPUVirtualAddress() + offset);
         for piece in pieces.clone() {
             list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                 Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }) } }]);
             bind_pipeline(piece);
-            list.ExecuteIndirect(sig, 1, commands, offset + CHAIN_DISPATCH_AT, None::<&ID3D12Resource>, 0);
+            list.ExecuteIndirect(sig, 1, commands, offset, None::<&ID3D12Resource>, 0);
         }
     }
 }
