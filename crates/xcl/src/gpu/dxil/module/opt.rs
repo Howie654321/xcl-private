@@ -527,7 +527,7 @@ impl Module {
                 let d = &self.funcs[*f as usize];
                 matches!(d.attrs, FnAttrs::ReadNone | FnAttrs::ReadOnly)
                     && !d.name.ends_with(".f64")
-                    && ["dx.op.unary.", "dx.op.binary.", "dx.op.tertiary.", "dx.op.loadInput.", "dx.op.annotateHandle", "dx.op.createHandleFromBinding", "dx.op.cbufferLoadLegacy."]
+                    && ["dx.op.unary.", "dx.op.binary.", "dx.op.tertiary.", "dx.op.loadInput.", "dx.op.annotateHandle", "dx.op.createHandleFromBinding", "dx.op.cbufferLoadLegacy.", "dx.op.legacyF16ToF32", "dx.op.rawBufferLoad."]
                         .iter()
                         .any(|p| d.name.starts_with(p))
             }
@@ -1418,7 +1418,6 @@ impl Module {
             if !skip("select") && !skip_select {
                 self.fold_guarded_selects(&order, &repl);
             }
-
             if !skip("barrier") && self.elim_redundant_barriers(&order) {
                 iter_changed = true;
             }
@@ -1445,6 +1444,26 @@ impl Module {
                         }
                     }
                 });
+            }
+            // A raw load sets RawAndStructuredBuffers while the module is built:
+            // when every raw load is dead, keep one so the shader flags stay valid.
+            let flagged = |m: &Module, i: u32| matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad."));
+            let reachable: Vec<u32> = order.iter().flat_map(|&b| self.blocks[b as usize].iter().copied()).filter(|&i| repl[i as usize].is_none()).collect();
+            if !reachable.iter().any(|&i| live[i as usize] && flagged(self, i)) {
+                if let Some(&i) = reachable.iter().find(|&&i| flagged(self, i)) {
+                    live[i as usize] = true;
+                    work.push(i);
+                    while let Some(i) = work.pop() {
+                        self.insts[i as usize].op.for_each_operand(|v| {
+                            if let Value::Inst(j) = v {
+                                if !live[j as usize] {
+                                    live[j as usize] = true;
+                                    work.push(j);
+                                }
+                            }
+                        });
+                    }
+                }
             }
             for b in &mut self.blocks {
                 b.retain(|&i| live[i as usize]);

@@ -730,6 +730,9 @@ impl Lw {
         self.selc(none, u32::MAX, s)
     }
     pub fn reversebits(&mut self, a: Value) -> Value {
+        if let Some(v) = self.s.m.const_u64(a) {
+            return self.c((v as u32).reverse_bits());
+        }
         self.s.bfrev(a)
     }
     pub fn uitof(&mut self, a: Value) -> Value {
