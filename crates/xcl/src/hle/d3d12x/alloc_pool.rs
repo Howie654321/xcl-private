@@ -2785,11 +2785,17 @@ mod tests {
             list.Close().unwrap();
             alloc.Reset().unwrap();
             assert_ne!(current(a as usize), a as usize);
+            // The list goes as a title's does (its Release forgets it), or its recording keeps
+            // the backing busy, and a later list at its address is taken for it.
             drop(lists);
             drop(list);
+            forget_list(l as usize);
             drop(alloc);
             assert_eq!(current(a as usize), a as usize, "a released allocator leaves nothing behind");
-            assert!(!STATE.lock().unwrap().as_ref().unwrap().types.contains_key(&(a as usize)));
+            let g = STATE.lock().unwrap();
+            let s = g.as_ref().unwrap();
+            assert!(!s.types.contains_key(&(a as usize)));
+            assert!(!s.backings.contains_key(&(a as usize)), "nothing holds the released allocator's backing");
         }
     }
 
