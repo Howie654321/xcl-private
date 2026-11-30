@@ -1588,6 +1588,18 @@ fn commit_reset(
 mod tests {
     use super::*;
 
+    /// Whether this thread is outside `STATE`. Tests run in parallel and take `STATE` too, so a
+    /// failed `try_lock` alone may be another test's: wait for that one to let go. A lock this
+    /// thread holds is never let go.
+    fn state_is_free() -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if STATE.try_lock().is_ok() { return true; }
+            if std::time::Instant::now() >= deadline { return false; }
+            std::thread::yield_now();
+        }
+    }
+
     /// When a title list goes, the segments that recorded its put-off dispatches on its own
     /// allocator hold neither the PC allocator it stands for now nor the ones put aside: `forget`
     /// then releases those the GPU is done with (they were left behind, with what was held on them).
@@ -1734,7 +1746,7 @@ mod tests {
             refs: Cell<u32>,
         }
         unsafe extern "system" fn completed(this: *mut c_void) -> u64 {
-            let outside = STATE.try_lock().is_ok();
+            let outside = state_is_free();
             OUTSIDE.store(outside, Ordering::Relaxed);
             if outside && MUTATE.swap(false, Ordering::Relaxed) {
                 let mut g = STATE.lock().unwrap();
@@ -1859,11 +1871,11 @@ mod tests {
         assert!(pending.finish_with_queue_ops(
             first_queue,
             || {
-                assert!(STATE.try_lock().is_ok(), "fence creation must run outside STATE");
+                assert!(state_is_free(), "fence creation must run outside STATE");
                 Some(first_fence.clone())
             },
             |_, value| {
-                assert!(STATE.try_lock().is_ok(), "queue Signal must run outside STATE");
+                assert!(state_is_free(), "queue Signal must run outside STATE");
                 assert_eq!(value, 1);
                 true
             },
@@ -1921,7 +1933,7 @@ mod tests {
             reused_queue,
             || Some(old_fence.clone()),
             |_, value| {
-                assert!(STATE.try_lock().is_ok(), "queue invalidation can run while Signal is outside STATE");
+                assert!(state_is_free(), "queue invalidation can run while Signal is outside STATE");
                 assert_eq!(value, 1);
                 STATE.lock().unwrap().as_mut().unwrap().fences.insert(
                     reused_queue,
@@ -2106,12 +2118,8 @@ mod tests {
         }
         unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             let object = &*this.cast::<FakeAllocator>();
-            for _ in 0..10_000 {
-                if STATE.try_lock().is_ok() {
-                    object.release_outside_state.store(true, Ordering::Release);
-                    break;
-                }
-                std::thread::yield_now();
+            if state_is_free() {
+                object.release_outside_state.store(true, Ordering::Release);
             }
             object.releases.fetch_add(1, Ordering::AcqRel);
             object.refs.fetch_sub(1, Ordering::AcqRel) - 1
@@ -2142,6 +2150,12 @@ mod tests {
             backing.submit_pins = 0;
         }
         sweep_release_owners_with(drop, drop);
+        // Another test's sweep (they share STATE) may have taken the backing first and be
+        // releasing it on its own thread: wait for that release.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while object.releases.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
         assert_eq!(
             (object.refs.load(Ordering::Acquire), object.releases.load(Ordering::Acquire)),
             (0, 1),
