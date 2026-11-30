@@ -691,10 +691,32 @@ pub(super) unsafe fn read_vram_bytes(at: usize, len: usize) -> Option<Vec<u8>> {
 mod tests {
     use super::{build_segments, decide, parse_mixed};
 
-    /// The tests that remake a mixed window run one at a time: a remake reserves the process's other
-    /// free stretches so that the driver maps each segment at its place, and another remake releasing
-    /// its reservations meanwhile lets a segment land elsewhere, which stops the process.
-    static MIXED_REMAKE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// The tests that remake a mixed window run in a process of their own (true: this is it, run the
+    /// test; false: it ran there and passed). A remake reserves the process's other free stretches so
+    /// that the driver maps each segment at its place; any other test releasing a large reservation
+    /// meanwhile (the sparse tests do, all the time) lets a segment land elsewhere, which stops the
+    /// whole process, every other test with it.
+    fn in_a_process_of_its_own(test: &str) -> bool {
+        const ALONE: &str = "XCL_TEST_MIXED_REMAKE_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("hle::d3d12x::uma_driver::tests::{test}"), "--nocapture", "--test-threads=1"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let transcript = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success(), "{test} in a process of its own: {:?}\n{transcript}", output.status.code());
+        assert!(transcript.contains("1 passed"), "{test} did not run in its own process:\n{transcript}");
+        // (the child's notice can follow its `test ... ` on the same line; written as `skip_test`
+        // writes it, past the test harness's capture)
+        for line in transcript.lines().filter_map(|l| l.find("SKIPPED ").map(|i| &l[i..])) {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "{line}");
+        }
+        false
+    }
 
     /// On by default for NVIDIA outside Wine only; the switch overrides either way.
     #[test]
@@ -733,7 +755,9 @@ mod tests {
     fn mixed_window_keeps_its_bytes_and_the_gpu_sees_every_segment() {
         use super::*;
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-        let _alone = MIXED_REMAKE.lock().unwrap_or_else(|e| e.into_inner());
+        if !in_a_process_of_its_own("mixed_window_keeps_its_bytes_and_the_gpu_sees_every_segment") {
+            return;
+        }
         let mut dev: Option<ID3D12Device> = None;
         if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev) }.is_err() {
             return crate::gpu::recomp::runner::skip_test("no D3D12 device");
@@ -790,7 +814,9 @@ mod tests {
     fn a_refused_gpu_upload_segment_becomes_custom() {
         use super::*;
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-        let _alone = MIXED_REMAKE.lock().unwrap_or_else(|e| e.into_inner());
+        if !in_a_process_of_its_own("a_refused_gpu_upload_segment_becomes_custom") {
+            return;
+        }
         let mut dev: Option<ID3D12Device> = None;
         if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev) }.is_err() {
             return crate::gpu::recomp::runner::skip_test("no D3D12 device");
