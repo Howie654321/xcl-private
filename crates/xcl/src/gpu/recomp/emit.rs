@@ -4535,7 +4535,8 @@ impl Em {
                 self.line(&format!("if ({act}) st_bytes({t}_a, uint4({}, 0u, 0u, 0u), {n}u);", d16_data(&v, half)));
             } else {
                 let v = self.vreg(f("VDST"));
-                self.line(&format!("if ({act}) {v} = {};", d16_merge(&v, &format!("ld_raw({t}_a).x"), n, signed, half)));
+                let raw = if self.opt.rodata.iter().any(|b| !b.1.is_empty()) { format!("xcl_gload_u32({t}_a)") } else { format!("ld_raw({t}_a).x") };
+                self.line(&format!("if ({act}) {v} = {};", d16_merge(&v, &raw, n, signed, half)));
             }
             return Ok(());
         }
@@ -6117,6 +6118,9 @@ fn rodata_loader(rodata: &[(u32, Vec<u32>)], windows: bool) -> String {
     let inside = format!("{w0}({})", inside.join(" || "));
     let _ = writeln!(s, "uint2 xcl_gload2(uint a) {{ [branch] if ({inside}) {{ return uint2(xcl_gload(a), xcl_gload(a + 4u)); }} return mem.Load2(a); }}");
     let _ = writeln!(s, "uint4 xcl_gload4(uint a) {{ [branch] if ({inside}) {{ return uint4(xcl_gload(a), xcl_gload(a + 4u), xcl_gload(a + 8u), xcl_gload(a + 12u)); }} return mem.Load4(a); }}");
+    // (each dword looked up on its own, as `rodata_loads`: a load from 1 - 3 bytes before a block
+    // takes its upper bytes from the block)
+    let _ = writeln!(s, "uint xcl_gload_u32(uint a) {{ uint b = a & ~3u; uint s = (a & 3u) * 8u; uint2 w = uint2(xcl_gload(b), xcl_gload(b + 4u)); return select(s == 0u, w.x, (w.x >> s) | (w.y << ((32u - s) & 31u))); }}");
     s
 }
 
