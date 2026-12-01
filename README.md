@@ -450,6 +450,15 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   (decoded 8-bit R+G+B > 30). The field is `null` until a frame is sampled; `non_dark_samples` is
   `null` if its format cannot be decoded. Intermediate render-target dumps do not update it.
   Sampling uses every fourth pixel in each direction (`XCL_FRAME_DUMP_FULL=1`: every pixel).
+  `XCL_PRESENT_TIMINGS_CSV=<new file>` records each explicit title `PresentX` for which the
+  Windows swap chain returned `S_OK`. The CSV contains monotonic seconds on the title log's
+  clock, the one-based frame boundary number, the console frame token, and nanoseconds since
+  the preceding accepted present (empty on the first row). Select a gameplay interval using
+  the log timestamps. A gap longer than 33,333,333 ns misses the 30 FPS frame budget. These
+  are CPU-side submission timestamps. Titles may reuse a frame token. Display scan-out and
+  distinct image content require separate measurements. The writer flushes about once a
+  second and when writing a final report. An externally terminated run can lose the last
+  buffered rows.
   `XCL_DUMP_TARGETS=<draws>[,<frames>]` logs, for the first frames with that many draws and dispatches,
   each render target and the depth buffer drawn into (draws ran / stand-in / PC / skipped) and dumps
   the eight drawn into most (`target<k>_<n>.bmp`); `XCL_DUMP_AFTER_S=<s>` waits `s` seconds first.

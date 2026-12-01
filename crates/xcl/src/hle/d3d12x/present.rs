@@ -59,7 +59,7 @@ pub unsafe extern "system" fn present_x(queue: *mut c_void, plane_count: u32, pl
     }
     let token = (planes as *const u64).read_unaligned();
     let _present = PRESENTX_LOCK.lock().unwrap();
-    present_x_frame(queue, plane_count, planes);
+    present_x_frame(queue, plane_count, planes, token);
     // The title can use flip statistics to decide when to reuse its buffer.
     // Queue our copy before reporting the flip.
     super::frame::mark_flipped(token);
@@ -120,7 +120,7 @@ unsafe fn raw_plane_words(plane_count: u32, planes: *const u8) -> Vec<u64> {
     if crate::gpu::shader::readable(planes as usize, 8 * n) { (0..n).map(|k| (planes as *const u64).add(k).read_unaligned()).collect() } else { Vec::new() }
 }
 
-unsafe fn present_x_frame(queue: *mut c_void, plane_count: u32, planes: *const u8) {
+unsafe fn present_x_frame(queue: *mut c_void, plane_count: u32, planes: *const u8, token: u64) {
     let frames = BOUNDARIES.fetch_add(1, Ordering::Relaxed) + 1;
     super::targets::frame_end();
     super::gpu_times::present(frames);
@@ -187,7 +187,7 @@ unsafe fn present_x_frame(queue: *mut c_void, plane_count: u32, planes: *const u
             crate::xlog_info!("frame trace: PresentX #{n} of {res:#x} {:?} – rt binds {}, UAV views {}, copy destination {}, clears {}; most used: {}", d, u[0], u[1], u[2], u[3], busiest.join("; "));
         }
     }
-    present_now(Duration::ZERO, Some((queue as usize, extracted)));
+    present_now(Duration::ZERO, Some(TitleFrame { queue: queue as usize, planes: extracted, call: frames, token }));
 }
 
 thread_local! {
@@ -726,6 +726,7 @@ pub fn on_queue_console_method(_info: &StubInfo, _caller: usize) {
 // ---------------------------------------------------------------------------------------
 
 pub(crate) mod preparation;
+pub(crate) mod timing;
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if let Some(result) = preparation::on_message(hwnd, msg, wp) { return result; }
@@ -1410,7 +1411,14 @@ fn needs_compositor(planes: &[(ID3D12Resource, D3D12_RESOURCE_DESC, [f32; 4])]) 
     planes.len() > 1 || planes.first().is_some_and(|(_, _, uv)| *uv != [0.0, 0.0, 1.0, 1.0])
 }
 
-unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, Option<[i32; 4]>)>)>) {
+struct TitleFrame {
+    queue: usize,
+    planes: Vec<(usize, Option<[i32; 4]>)>,
+    call: u64,
+    token: u64,
+}
+
+unsafe fn present_now(min_interval: Duration, frame: Option<TitleFrame>) {
     if IN_PRESENT.with(|c| c.replace(true)) {
         return;
     }
@@ -1422,8 +1430,9 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
     }
     let _reset = Reset;
     let is_frame = frame.is_some();
-    let (queue, raw_planes, mut guard) = if let Some((queue, planes)) = frame {
-        (queue, planes, PRESENTER.lock().unwrap())
+    let title_frame = frame.as_ref().map(|f| (f.call, f.token));
+    let (queue, raw_planes, mut guard) = if let Some(f) = frame {
+        (f.queue, f.planes, PRESENTER.lock().unwrap())
     } else {
         let Ok(guard) = PRESENTER.try_lock() else { return };
         if PRESENTX.load(Ordering::Relaxed) {
@@ -1654,18 +1663,20 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
     if dumping_targets {
         super::targets::submitted();
     }
-    let presented = {
+    let (presented, returned_at) = {
         let _stall = crate::stall::span(crate::stall::StallKind::Present);
         let _in_driver = super::watch::in_driver(super::watch::Call::Present);
-        sc.Present(0, DXGI_PRESENT(0)).ok()
+        let status = sc.Present(0, DXGI_PRESENT(0));
+        (status, Instant::now())
     };
-    if let Err(e) = presented {
+    if let Err(e) = presented.ok() {
         let e = fence::api_error(&p.dev, "Present", e);
         p.disabled = matches!(&e, FenceError::Removed(_));
         crate::xlog_error!("present: {e}");
         return;
     }
-    p.last = Instant::now();
+    p.last = returned_at;
+    timing::record(title_frame, presented, p.last);
     if !p.dumps.is_empty() {
         match fence::wait(&p.fence, p.value, &p.dev, Some(p.event), 2000) {
             Ok(()) => {

@@ -49,6 +49,11 @@ pub fn uptime() -> f64 {
     START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
+/// Timestamp of an already-observed event on the log's monotonic clock.
+pub(crate) fn uptime_at(now: Instant) -> f64 {
+    now.saturating_duration_since(*START.get_or_init(Instant::now)).as_secs_f64()
+}
+
 pub fn init(path: Option<&Path>, level: Level, echo_stderr: bool) {
     START.get_or_init(Instant::now);
     LEVEL.store(level as u8, Ordering::Relaxed);
