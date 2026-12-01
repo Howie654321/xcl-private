@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 const SHARDS: usize = 64;
@@ -44,33 +45,52 @@ type Map<V> = HashMap<usize, V, BuildHasherDefault<Spread>>;
 #[repr(align(64))]
 struct Shard<V>(Mutex<Option<Map<V>>>);
 
-pub(super) struct Sharded<V>([Shard<V>; SHARDS]);
+pub(super) struct Sharded<V>([Shard<V>; SHARDS], AtomicUsize);
 
 impl<V> Sharded<V> {
     pub const fn new() -> Self {
-        Sharded([const { Shard(Mutex::new(None)) }; SHARDS])
+        Sharded([const { Shard(Mutex::new(None)) }; SHARDS], AtomicUsize::new(0))
     }
 
     fn shard(&self, key: usize) -> MutexGuard<'_, Option<Map<V>>> {
         self.0[part(key, SHARDS)].0.lock().unwrap()
     }
 
+    /// No value at all: a lookup then takes no lock. (A lock is a locked instruction, and the
+    /// first one after a driver call waits for the driver's writes – about 100 ns a draw on a
+    /// map most titles leave empty.) The count changes under the part's lock, after the change.
+    fn empty(&self) -> bool {
+        self.1.load(Ordering::Acquire) == 0
+    }
+
     pub fn insert(&self, key: usize, value: V) -> Option<V> {
-        self.shard(key).get_or_insert_with(Default::default).insert(key, value)
+        let mut shard = self.shard(key);
+        let old = shard.get_or_insert_with(Default::default).insert(key, value);
+        if old.is_none() {
+            self.1.fetch_add(1, Ordering::Release);
+        }
+        old
     }
 
     pub fn remove(&self, key: usize) -> Option<V> {
-        self.shard(key).as_mut()?.remove(&key)
+        let old = self.shard(key).as_mut()?.remove(&key);
+        if old.is_some() {
+            self.1.fetch_sub(1, Ordering::Release);
+        }
+        old
     }
 
     pub fn contains(&self, key: usize) -> bool {
-        self.shard(key).as_ref().is_some_and(|m| m.contains_key(&key))
+        !self.empty() && self.shard(key).as_ref().is_some_and(|m| m.contains_key(&key))
     }
 
     pub fn get(&self, key: usize) -> Option<V>
     where
         V: Clone,
     {
+        if self.empty() {
+            return None;
+        }
         self.shard(key).as_ref()?.get(&key).cloned()
     }
 
@@ -80,7 +100,16 @@ impl<V> Sharded<V> {
     where
         V: Default,
     {
-        f(self.shard(key).get_or_insert_with(Default::default).entry(key).or_default())
+        let mut shard = self.shard(key);
+        let map = shard.get_or_insert_with(Default::default);
+        let value = match map.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                self.1.fetch_add(1, Ordering::Release);
+                e.insert(V::default())
+            }
+        };
+        f(value)
     }
 
     /// Every value, one part after another.
@@ -120,5 +149,23 @@ mod tests {
             assert!(!M.contains(k) && M.remove(k).is_none());
         }
         assert_eq!(M.with(5, |v| *v), 0, "made when there is none");
+    }
+
+    #[test]
+    fn the_count_follows_inserts_removals_and_made_values() {
+        static M: Sharded<u64> = Sharded::new();
+        assert!(M.empty() && !M.contains(1) && M.get(1).is_none());
+        assert_eq!(M.insert(1, 10), None);
+        assert_eq!(M.insert(1, 11), Some(10), "a replaced value is no new one");
+        M.with(2, |v| *v = 20);
+        M.with(2, |v| *v += 1);
+        assert_eq!(M.1.load(Ordering::Relaxed), 2);
+        assert!(M.contains(1) && M.get(2) == Some(21));
+        assert_eq!(M.remove(3), None);
+        assert_eq!(M.remove(1), Some(11));
+        assert_eq!(M.remove(1), None);
+        assert!(!M.empty() && M.contains(2));
+        assert_eq!(M.remove(2), Some(21));
+        assert!(M.empty() && !M.contains(2));
     }
 }
