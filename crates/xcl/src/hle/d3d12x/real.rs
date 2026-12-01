@@ -8631,11 +8631,11 @@ pub(crate) fn shaders_key<T: AsRef<[u8]>>(blobs: &[T]) -> u64 {
 }
 
 pub(crate) fn shader_set_key<'a>(blobs: impl IntoIterator<Item = &'a [u8]>) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for b in blobs {
-        h = (h ^ crate::gpu::shader::fnv64(b.as_ref())).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h | 1
+    shader_set_key_from_hashes(blobs.into_iter().map(crate::gpu::shader::fnv64))
+}
+
+fn shader_set_key_from_hashes(hashes: impl Iterator<Item = u64>) -> u64 {
+    hashes.fold(0xcbf2_9ce4_8422_2325u64, |key, hash| (key ^ hash).wrapping_mul(0x0000_0100_0000_01b3)) | 1
 }
 
 #[cfg(test)]
@@ -8669,10 +8669,10 @@ impl OwnedDesc {
             OwnedDesc::Graphics(_, b, ..) => b,
             OwnedDesc::Stream(_, _, b) => b,
         };
-        let key = shaders_key(blobs);
-        // each shader by itself too: what a title's shader preparation translates before the
-        // next run (`pso_async::earlier_used_shaders`)
-        let parts: Vec<u64> = blobs.iter().map(|b| shader_key(b)).collect();
+        // The pipeline key and the preparation keys use the same stage hashes.
+        let mut parts: Vec<u64> = blobs.iter().map(|b| crate::gpu::shader::fnv64(b)).collect();
+        let key = shader_set_key_from_hashes(parts.iter().copied());
+        for hash in &mut parts { *hash = shader_key_of_hash(*hash); }
         super::pso_async::shaders_of(key, parts.clone());
         (key, parts)
     }
@@ -8704,10 +8704,10 @@ impl OwnedDesc {
     }
 }
 
-/// Copy a shader blob into `blobs` and point `b` at the copy.
+/// Retain owned shader input in `blobs` and rebase the description to it.
 unsafe fn own_shader(b: &mut D3D12_SHADER_BYTECODE, blobs: &mut Vec<Arc<[u8]>>) {
     if let Some(bytes) = shader_bytes(b) {
-        blobs.push(bytes.into());
+        blobs.push(super::device_x::own_shader_blob(bytes));
         let v = blobs.last().unwrap();
         *b = bytecode(v);
     } else {
@@ -8786,7 +8786,7 @@ unsafe fn own_stream(desc: *const c_void) -> Option<OwnedDesc> {
                 if p == 0 || n == 0 {
                     buf[at..at + 16].fill(0);
                 } else if crate::gpu::shader::readable(p, n) {
-                    blobs.push(std::slice::from_raw_parts(p as *const u8, n).into());
+                    blobs.push(super::device_x::own_shader_blob(std::slice::from_raw_parts(p as *const u8, n)));
                     buf[at..at + 8].copy_from_slice(&(blobs.last().unwrap().as_ptr() as u64).to_le_bytes());
                 } else {
                     return None;
@@ -8805,6 +8805,35 @@ unsafe fn own_stream(desc: *const c_void) -> Option<OwnedDesc> {
 #[cfg(test)]
 mod owned_desc_tests {
     use super::*;
+
+    #[test]
+    fn deferred_graphics_compute_and_stream_share_owned_shader_inputs() {
+        let mut first = b"owned pipeline input shared across recipes".to_vec();
+        let mut second = first.clone();
+        let distinct = b"different pipeline input";
+        let mut graphics = D3D12_GRAPHICS_PIPELINE_STATE_DESC::default();
+        graphics.VS = bytecode(&first);
+        graphics.PS = bytecode(distinct);
+        let mut compute = D3D12_COMPUTE_PIPELINE_STATE_DESC::default();
+        compute.CS = bytecode(&second);
+        let mut stream = StreamOut::default();
+        stream.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, &second);
+        let stream_desc = [stream.0.len(), stream.0.as_ptr() as usize];
+
+        let OwnedDesc::Graphics(gfx, gfx_blobs, ..) = (unsafe { own_graphics((&raw const graphics).cast()) }).unwrap() else { panic!("expected graphics") };
+        let OwnedDesc::Compute(cs, cs_blobs) = (unsafe { own_compute((&raw const compute).cast()) }).unwrap() else { panic!("expected compute") };
+        let OwnedDesc::Stream(_, buffer, stream_blobs) = (unsafe { own_stream(stream_desc.as_ptr().cast()) }).unwrap() else { panic!("expected stream") };
+        first.fill(0);
+        second.fill(0);
+        assert!(Arc::ptr_eq(&gfx_blobs[0], &cs_blobs[0]));
+        assert!(Arc::ptr_eq(&gfx_blobs[0], &stream_blobs[0]));
+        assert!(!Arc::ptr_eq(&gfx_blobs[0], &gfx_blobs[1]));
+        assert_eq!(&*gfx_blobs[0], b"owned pipeline input shared across recipes");
+        assert_eq!(&*gfx_blobs[1], distinct);
+        assert_eq!(gfx.VS.pShaderBytecode, gfx_blobs[0].as_ptr().cast());
+        assert_eq!(cs.CS.pShaderBytecode, cs_blobs[0].as_ptr().cast());
+        assert_eq!(usize::from_le_bytes(buffer[8..16].try_into().unwrap()), stream_blobs[0].as_ptr() as usize);
+    }
 
     #[test]
     fn graphics_recipe_rejects_buffer_strides_without_declarations() {

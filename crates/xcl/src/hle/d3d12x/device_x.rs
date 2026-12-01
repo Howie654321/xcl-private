@@ -13,7 +13,7 @@
 //! Console queue and list types add DMA (0x10, the copy engine); console queue priorities
 //! are mapped onto PC ones.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::atomic::{AtomicI8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -362,14 +362,39 @@ impl Base {
     }
 }
 
+#[derive(Default)]
 struct ShaderPool {
     map: HashMap<(u64, usize), std::sync::Weak<[u8]>>,
-    next_sweep: usize,
+    sweep: VecDeque<(u64, usize)>,
+    indexed_bytes: usize,
+}
+
+impl ShaderPool {
+    /// A weak reference to an inline slice retains its allocation until the index drops it.
+    /// Check two keys per capture, including hits, so stale allocations are released in turns.
+    fn reap(&mut self) {
+        for _ in 0..self.sweep.len().min(2) {
+            let key = self.sweep.pop_front().unwrap();
+            if self.map[&key].strong_count() == 0 {
+                self.map.remove(&key);
+                self.indexed_bytes -= key.1;
+            } else {
+                self.sweep.push_back(key);
+            }
+        }
+    }
+
+    fn insert(&mut self, key: (u64, usize), shader: &Arc<[u8]>) {
+        if self.map.insert(key, Arc::downgrade(shader)).is_none() {
+            self.sweep.push_back(key);
+            self.indexed_bytes += key.1;
+        }
+    }
 }
 
 static BASES: Mutex<Option<HashMap<usize, Arc<Base>>>> = Mutex::new(None);
-/// Deduplicated shader bytecode pool shared across tracked `Base` graphics PSOs.
-static BASE_SHADERS: Mutex<Option<ShaderPool>> = Mutex::new(None);
+/// Immutable shader input bytes shared by tracked graphics PSOs and deferred pipeline descriptions.
+static SHADER_INPUTS: Mutex<Option<ShaderPool>> = Mutex::new(None);
 /// Cached derived PSOs for `RSSetDepthBiasX`: (base PSO, override) → owned derived PSO.
 /// Released when the base PSO is released in `forget_base`.
 static DEPTH_BIAS_PSOS: Mutex<Option<HashMap<(usize, DepthBias), usize>>> = Mutex::new(None);
@@ -382,32 +407,52 @@ fn rd64(d: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(d[o..o + 8].try_into().unwrap())
 }
 
-/// Intern `bytes` into `BASE_SHADERS` by `(fnv64, len)`, avoiding duplicate copies across PSOs.
-fn intern_shader_blob(bytes: &[u8]) -> Arc<[u8]> {
+/// Return owned input bytes and whether an existing equal allocation provided them.
+fn intern_shader_blob(bytes: &[u8]) -> (Arc<[u8]>, bool) {
     let key = (crate::gpu::shader::fnv64(bytes), bytes.len());
     let candidate = {
-        let g = BASE_SHADERS.lock().unwrap();
-        g.as_ref().and_then(|p| p.map.get(&key)).and_then(std::sync::Weak::upgrade)
+        let mut g = SHADER_INPUTS.lock().unwrap();
+        g.as_mut().and_then(|pool| {
+            pool.reap();
+            pool.map.get(&key).and_then(std::sync::Weak::upgrade)
+        })
     };
     if let Some(existing) = candidate {
         if &*existing == bytes {
-            return existing;
+            return (existing, true);
         }
     }
     let arc: Arc<[u8]> = Arc::from(bytes);
-    let mut g = BASE_SHADERS.lock().unwrap();
-    let pool = g.get_or_insert_with(|| ShaderPool { map: HashMap::new(), next_sweep: 8192 });
+    let mut g = SHADER_INPUTS.lock().unwrap();
+    let pool = g.get_or_insert_with(ShaderPool::default);
     if let Some(existing) = pool.map.get(&key).and_then(std::sync::Weak::upgrade) {
         if &*existing == bytes {
-            return existing;
+            return (existing, true);
         }
     }
-    if pool.map.len() >= pool.next_sweep {
-        pool.map.retain(|_, w| w.strong_count() > 0);
-        pool.next_sweep = (pool.map.len().saturating_mul(2)).max(8192);
+    pool.insert(key, &arc);
+    (arc, false)
+}
+
+/// Capture a stage for a deferred build while its title pointer is still valid.
+pub(super) fn own_shader_blob(bytes: &[u8]) -> Arc<[u8]> {
+    let (blob, reused) = intern_shader_blob(bytes);
+    if super::memory_report::enabled() {
+        static STAGES: AtomicU64 = AtomicU64::new(0);
+        static REUSED: AtomicU64 = AtomicU64::new(0);
+        static REUSED_BYTES: AtomicU64 = AtomicU64::new(0);
+        if reused {
+            REUSED.fetch_add(1, Ordering::Relaxed);
+            REUSED_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        }
+        let captured = STAGES.fetch_add(1, Ordering::Relaxed) + 1;
+        if captured.is_multiple_of(8192) {
+            let indexed = SHADER_INPUTS.lock().unwrap().as_ref().map_or(0, |pool| pool.indexed_bytes);
+            crate::xlog_info!("pipeline shader inputs: {captured} deferred stages captured, {} reused ({} MiB of repeated inputs cumulatively), {} MiB indexed including weak-only allocations awaiting collection",
+                REUSED.load(Ordering::Relaxed), REUSED_BYTES.load(Ordering::Relaxed) >> 20, indexed >> 20);
+        }
     }
-    pool.map.insert(key, Arc::downgrade(&arc));
-    arc
+    blob
 }
 
 /// Intern each non-empty stage's shader bytecode; None when one is not readable.
@@ -419,7 +464,7 @@ unsafe fn stage_blobs(d: &[u8; GFX_DESC]) -> Option<[Option<Arc<[u8]>>; 5]> {
             if !crate::gpu::shader::readable(p, n) {
                 return None;
             }
-            blobs[k] = Some(intern_shader_blob(std::slice::from_raw_parts(p as *const u8, n)));
+            blobs[k] = Some(intern_shader_blob(std::slice::from_raw_parts(p as *const u8, n)).0);
         }
     }
     Some(blobs)
@@ -1493,6 +1538,30 @@ pub(super) unsafe extern "system" fn create_command_signature_x(this: *mut c_voi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shader_input_pool_reaps_dead_storage_in_bounded_turns_and_replaces_keys_once() {
+        let mut pool = ShaderPool::default();
+        let sources: Vec<Arc<[u8]>> = (0..5).map(|value| Arc::from([value; 4].as_slice())).collect();
+        for (i, shader) in sources.iter().enumerate() {
+            pool.insert((i as u64, shader.len()), shader);
+        }
+        let replacement: Arc<[u8]> = Arc::from(&b"next"[..]);
+        pool.insert((0, 4), &replacement);
+        drop(sources);
+        assert_eq!(pool.indexed_bytes, 20);
+        pool.reap();
+        assert_eq!(pool.indexed_bytes, 16);
+        pool.reap();
+        assert_eq!(pool.indexed_bytes, 8);
+        pool.reap();
+        assert_eq!(pool.indexed_bytes, 4);
+        assert!(Arc::ptr_eq(&pool.map[&(0, 4)].upgrade().unwrap(), &replacement));
+        drop(replacement);
+        pool.reap();
+        assert_eq!(pool.indexed_bytes, 0);
+        assert!(pool.sweep.is_empty());
+    }
 
     #[test]
     fn new_command_lists_use_the_allocator_pools_active_backing() {
