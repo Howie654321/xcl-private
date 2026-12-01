@@ -396,8 +396,15 @@ struct Bindings {
     rect_list: bool,
 }
 
+/// Some list has had the console's rect list topology (`apply_topology`). Until then no draw
+/// takes LISTS to ask `rect_list_state` (a PC title's draws never do).
+static RECT_LISTS: AtomicBool = AtomicBool::new(false);
+
 /// Whether `list` draws rect lists now, and the title's vertex buffers (slot, (address, bytes, stride)).
 pub(super) fn rect_list_state(list: *mut c_void) -> Option<Vec<(u32, (u64, u32, u32), Option<D3D12_VERTEX_BUFFER_VIEW>)>> {
+    if !RECT_LISTS.load(Ordering::Acquire) {
+        return None;
+    }
     let g = LISTS.lock().unwrap();
     let b = &g.as_ref()?.get(&(list as usize))?.bindings;
     b.rect_list.then(|| b.vertex_titles.iter().map(|(&k, &v)| (k, v, b.vertex_buffers.get(&k).copied())).collect())
@@ -621,6 +628,9 @@ pub(super) unsafe extern "system" fn ia_set_topology_x(this: *mut c_void, t: u32
 
 pub(super) unsafe fn apply_topology(this: *mut c_void, t: u32) {
     let rect = t == RECT_LIST;
+    if rect {
+        RECT_LISTS.store(true, Ordering::Release);
+    }
     let t = if t == RECT_LIST { windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32 } else { t };
     with_bindings(this, |b| {
         b.topology = Some(t);
