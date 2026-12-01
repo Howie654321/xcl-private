@@ -645,6 +645,8 @@ pub(in crate::hle::d3d12x) unsafe fn execute_indirect(
     )?;
     let bound = bind(chain.builder.signature.as_raw() as usize);
     if bound.is_ok() {
+        use super::super::gpu_profile;
+        let pair = gpu_profile::begin_split_indirect(list.as_raw(), pso);
         if let Some((whole, _)) = &whole {
             super::bind_pipeline_exact(list.as_raw(), original, whole.as_raw() as usize);
             list.ExecuteIndirect(&tail_signature, 1, &commands.buffer,
@@ -654,6 +656,7 @@ pub(in crate::hle::d3d12x) unsafe fn execute_indirect(
             list, &signature, &commands.buffer, rounds, &scratch.buffer, std::iter::once(&first).chain(&chain.tail),
             |piece| super::bind_pipeline_exact(list.as_raw(), original, piece.as_raw() as usize),
         );
+        gpu_profile::end_profile(list.as_raw(), pair);
         if code_probe::enabled() {
             // (the pieces' blob sizes are not kept: counted, unsized)
             let mut pieces = code_probe::Bank::default();

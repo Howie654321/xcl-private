@@ -1,4 +1,5 @@
 //! `XCL_GPU_PROFILE=1`: the GPU time each console program takes.
+//! `XCL_GPU_PROFILE=rt` with `XCL_RT_TRACE=1`: only translated BVH compute dispatches.
 //!
 //! Each draw, dispatch and ExecuteIndirect of console code gets a timestamp query on its PC
 //! list right before it and one right after it, and the pair is resolved into a readback buffer
@@ -37,9 +38,40 @@ const WINDOW: Duration = Duration::from_secs(2);
 /// windows between two logs of the totals since the start
 const SINCE_START_EVERY: u32 = 10;
 
-pub(super) fn on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("XCL_GPU_PROFILE").is_ok_and(|v| v.trim() == "1"));
-    *ON
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode { Off, All, Rt }
+
+impl Mode {
+    fn parse(value: &str, trace: bool) -> Self {
+        match value.trim() {
+            "1" => Self::All,
+            "rt" if trace => Self::Rt,
+            _ => Self::Off,
+        }
+    }
+
+    fn select(self, kind: Kind, bvh: impl FnOnce() -> Option<u64>) -> Option<Selection> {
+        match self {
+            Self::All => Some(Selection::All),
+            Self::Rt if matches!(kind, Kind::Dispatch | Kind::IndirectDispatch) => bvh().map(Selection::Bvh),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Selection { All, Bvh(u64) }
+
+static MODE: LazyLock<Mode> = LazyLock::new(|| {
+    Mode::parse(&std::env::var("XCL_GPU_PROFILE").unwrap_or_default(), super::raytrace_probe::enabled())
+});
+
+pub(super) fn full() -> bool {
+    *MODE == Mode::All
+}
+
+pub(super) fn needs_compute_shape(has_rays: bool) -> bool {
+    full() || (*MODE == Mode::Rt && has_rays) || super::gpu_times::enabled()
 }
 
 /// The op a pair times.
@@ -68,7 +100,12 @@ impl Kind {
 }
 
 /// A program: the kind of op and its console shaders, (CS, 0) or (VS, PS); (0, 0): none known.
-type Key = (Kind, u64, u64);
+type Key = (Kind, u64, u64, Groups);
+
+/// Separate RT rows with positive, empty and unavailable arguments. Preserve the ordinary
+/// profiler's per-program grouping when it profiles everything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Groups { All, Positive, Empty, Unknown }
 
 struct Op {
     key: Key,
@@ -81,9 +118,23 @@ struct Op {
 
 impl Op {
     /// its size, with the counts the GPU read where they are known
-    fn size_now(&self) -> [u32; 3] {
-        self.counts.and_then(super::indirect_guard::counts).unwrap_or(self.size)
+    fn sample(&self) -> (Key, [u32; 3]) {
+        let readback = self.counts.and_then(super::indirect_guard::counts);
+        let (kind, a, b, _) = self.key;
+        let (class, size) = observed(*MODE, kind, self.size, readback);
+        ((kind, a, b, class), size)
     }
+}
+
+fn observed(mode: Mode, kind: Kind, size: [u32; 3], readback: Option<[u32; 3]>) -> (Groups, [u32; 3]) {
+    let size = readback.unwrap_or(size);
+    let class = match mode {
+        Mode::Rt if kind == Kind::IndirectDispatch && readback.is_none() => Groups::Unknown,
+        Mode::Rt if size.contains(&0) => Groups::Empty,
+        Mode::Rt => Groups::Positive,
+        _ => Groups::All,
+    };
+    (class, size)
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -148,9 +199,6 @@ static SHAPES: Mutex<Option<HashMap<u64, Shape>>> = Mutex::new(None);
 /// A translated compute pipeline of console shader `blob` (hash `hash`, `dxil` bytes of DXIL)
 /// was made, on a device that runs wave64 programs split (`split_device`).
 pub(super) fn note_compute(hash: u64, blob: &[u8], dxil: usize, split_device: bool) {
-    if !on() && !super::gpu_times::enabled() {
-        return;
-    }
     let mut g = SHAPES.lock().unwrap();
     let m = g.get_or_insert_with(HashMap::new);
     if m.contains_key(&hash) {
@@ -172,7 +220,7 @@ static FREQUENCY: AtomicU64 = AtomicU64::new(0);
 
 /// `queue` (a title queue) executes lists: its timestamp frequency converts the pairs' ticks.
 pub(super) unsafe fn note_queue(queue: *mut c_void) {
-    if !on() || queue.is_null() || FREQUENCY.load(Ordering::Relaxed) != 0 {
+    if *MODE == Mode::Off || queue.is_null() || FREQUENCY.load(Ordering::Relaxed) != 0 {
         return;
     }
     const SLOT: usize = offset_of!(ID3D12CommandQueue_Vtbl, GetTimestampFrequency) / size_of::<usize>();
@@ -262,7 +310,11 @@ unsafe fn init(dev: &ID3D12Device) -> Option<Profile> {
             }
         }
     });
-    crate::xlog_info!("D3D12.X: XCL_GPU_PROFILE: draws, dispatches and ExecuteIndirects of console code are timed on the GPU; the programs that take the most GPU time are logged every 2 s");
+    if *MODE == Mode::Rt {
+        crate::xlog_info!("D3D12.X: XCL_GPU_PROFILE=rt: timing translated BVH compute dispatches on the GPU");
+    } else {
+        crate::xlog_info!("D3D12.X: XCL_GPU_PROFILE: draws, dispatches and ExecuteIndirects of console code are timed on the GPU; the programs that take the most GPU time are logged every 2 s");
+    }
     Some(Profile {
         heap: heap.as_raw() as usize,
         buf: buf.as_raw() as usize,
@@ -345,9 +397,23 @@ pub(super) unsafe fn begin(list: *mut c_void, pso: usize, kind: Kind, size: [u32
     // (every draw and dispatch with a translated pipeline comes by here: the ring of the last ones)
     super::watch::note(pso, kind as u8 + 1, size);
     super::gpu_times::before_op(list, pso, kind, size);
-    if !on() || list.is_null() {
+    if *MODE == Mode::Off { return None; }
+    begin_profile(list, pso, kind, size)
+}
+
+/// This path has never been part of the full profile or the separate watch and frame timers.
+pub(super) unsafe fn begin_split_indirect(list: *mut c_void, pso: usize) -> Option<Pair> {
+    if *MODE != Mode::Rt { return None; }
+    begin_profile(list, pso, Kind::IndirectDispatch, [1, 0, 0])
+}
+
+unsafe fn begin_profile(list: *mut c_void, pso: usize, kind: Kind, size: [u32; 3]) -> Option<Pair> {
+    if list.is_null() {
         return None;
     }
+    // All compute call sites pass the resolved PSO. Reject draws and unrelated compute work
+    // before touching the list, query heap or readback ring.
+    let selection = MODE.select(kind, || super::raytrace_probe::record_for(pso))?;
     const GET_TYPE: usize = offset_of!(ID3D12CommandList_Vtbl, GetType) / size_of::<usize>();
     const END_QUERY: usize = offset_of!(ID3D12GraphicsCommandList_Vtbl, EndQuery) / size_of::<usize>();
     const RESOLVE: usize = offset_of!(ID3D12GraphicsCommandList_Vtbl, ResolveQueryData) / size_of::<usize>();
@@ -356,8 +422,11 @@ pub(super) unsafe fn begin(list: *mut c_void, pso: usize, kind: Kind, size: [u32
     if ty != D3D12_COMMAND_LIST_TYPE_DIRECT && ty != D3D12_COMMAND_LIST_TYPE_COMPUTE {
         return None;
     }
-    let (a, b) = real::pso_shaders(super::pso_async::resolve(pso)).unwrap_or((0, 0));
-    let key = (kind, a, b);
+    let (a, b) = match selection {
+        Selection::All => real::pso_shaders(super::pso_async::resolve(pso)).unwrap_or((0, 0)),
+        Selection::Bvh(record) => (record, 0),
+    };
+    let key = (kind, a, b, Groups::All);
     let (k, heap, buf, marks_va) = with_state(
         || {
             let mut dev: Option<ID3D12Device> = None;
@@ -398,6 +467,11 @@ pub(super) fn note_counts(pair: &Option<Pair>, slot: u32) {
 /// After the PC call of the op `begin` gave `pair` for.
 pub(super) unsafe fn end(list: *mut c_void, pair: Option<Pair>) {
     super::gpu_times::after(list);
+    end_profile(list, pair);
+}
+
+#[inline]
+pub(super) unsafe fn end_profile(list: *mut c_void, pair: Option<Pair>) {
     let Some(p) = pair else { return };
     (p.end_query)(list, p.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * p.k + 1);
     mark_done(list, p.marks_va + 8 * p.k as u64 + 4);
@@ -427,7 +501,7 @@ fn poll() {
             Stamps::Bad => None,
             Stamps::Span(t) => Some(t),
         };
-        let (key, size) = (op.key, op.size_now());
+        let (key, size) = op.sample();
         match span {
             Some(t) => {
                 add(&mut s.window, key, t, size);
@@ -442,7 +516,7 @@ fn poll() {
 }
 
 fn program(key: Key, shapes: &HashMap<u64, Shape>) -> String {
-    let (kind, a, b) = key;
+    let (kind, a, b, _) = key;
     match kind {
         Kind::Dispatch | Kind::IndirectDispatch => {
             let shape = shapes.get(&a).map_or(String::new(), |s| {
@@ -464,7 +538,14 @@ fn program(key: Key, shapes: &HashMap<u64, Shape>) -> String {
     }
 }
 
-fn size_text(kind: Kind, size: [u32; 3]) -> String {
+fn size_text(kind: Kind, class: Groups, size: [u32; 3]) -> String {
+    if class == Groups::Unknown {
+        return format!("group dimensions unknown, max command count {}", size[0]);
+    }
+    if class != Groups::All {
+        let source = if kind == Kind::IndirectDispatch { "indirect guard input" } else { "requested" };
+        return format!("{}x{}x{} groups ({source})", size[0], size[1], size[2]);
+    }
     match kind {
         Kind::Dispatch => format!("{}x{}x{} groups", size[0], size[1], size[2]),
         Kind::Draw => format!("{} vertices or indices x {} instances", size[0], size[1]),
@@ -493,7 +574,10 @@ fn report(elapsed: Duration, since_start: bool) -> bool {
         let mut running: Vec<(u128, Key, [u32; 3])> = s
             .running
             .iter()
-            .filter_map(|(&k, t)| s.ops[k].as_ref().map(|op| (t.elapsed().as_millis(), op.key, op.size_now())))
+            .filter_map(|(&k, t)| {
+                let (key, size) = s.ops[k].as_ref()?.sample();
+                Some((t.elapsed().as_millis(), key, size))
+            })
             .filter(|r| r.0 >= 500)
             .collect();
         running.sort_by(|a, b| b.0.cmp(&a.0));
@@ -503,20 +587,22 @@ fn report(elapsed: Duration, since_start: bool) -> bool {
     let ms = |ticks: u64| ticks as f64 * 1000.0 / hz as f64;
     let shapes = SHAPES.lock().unwrap().clone().unwrap_or_default();
     let lines = |what: &str, totals: Vec<(Key, Total)>, (ops, ticks): (u64, u64)| {
+        let scope = if *MODE == Mode::Rt { "translated BVH compute code" } else { "console code" };
+        let precision = if *MODE == Mode::Rt { 3 } else { 1 };
         crate::xlog_info!(
-            "D3D12.X: XCL_GPU_PROFILE: {what}: {:.1} ms of GPU time in {ops} op(s) of console code ({in_flight} in flight, {lost} lost, {bad} out of order); the {} that took most:",
+            "D3D12.X: XCL_GPU_PROFILE: {what}: {:.precision$} ms of GPU time in {ops} op(s) of {scope} ({in_flight} in flight, {lost} lost, {bad} out of order); the {} that took most:",
             ms(ticks),
             totals.len()
         );
-        for (i, ((kind, a, b), t)) in totals.into_iter().enumerate() {
+        for (i, (key, t)) in totals.into_iter().enumerate() {
             crate::xlog_info!(
-                "D3D12.X: XCL_GPU_PROFILE:   {:>2}. {:>9.1} ms  {}: {} call(s), longest {:.1} ms ({})",
+                "D3D12.X: XCL_GPU_PROFILE:   {:>2}. {:>9.precision$} ms  {}: {} call(s), longest {:.precision$} ms ({})",
                 i + 1,
                 ms(t.ticks),
-                program((kind, a, b), &shapes),
+                program(key, &shapes),
                 t.calls,
                 ms(t.max),
-                size_text(kind, t.size)
+                size_text(key.0, key.3, t.size)
             );
         }
     };
@@ -524,7 +610,7 @@ fn report(elapsed: Duration, since_start: bool) -> bool {
         lines(&format!("last {:.1} s", elapsed.as_secs_f64()), top(&window, TOP), sums(&window));
     }
     for (ms_running, key, size) in running {
-        crate::xlog_warn!("D3D12.X: XCL_GPU_PROFILE: RUNNING for {ms_running} ms and not finished: {} ({})", program(key, &shapes), size_text(key.0, size));
+        crate::xlog_warn!("D3D12.X: XCL_GPU_PROFILE: RUNNING for {ms_running} ms and not finished: {} ({})", program(key, &shapes), size_text(key.0, key.3, size));
     }
     if let Some((all, sum)) = all {
         lines("since the start", all, sum);
@@ -535,6 +621,44 @@ fn report(elapsed: Duration, since_start: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rt_queries_require_both_switches_and_a_classified_compute_shader() {
+        assert_eq!(Mode::parse("rt", false), Mode::Off);
+        assert_eq!(Mode::parse(" rt ", true), Mode::Rt);
+        assert_eq!(Mode::parse("0", true), Mode::Off);
+        assert_eq!(Mode::parse("1", false), Mode::All);
+        for kind in [Kind::Draw, Kind::IndirectDraw, Kind::PcIndirect] {
+            assert_eq!(Mode::Rt.select(kind, || panic!("BVH lookup")), None);
+        }
+        for kind in [Kind::Dispatch, Kind::IndirectDispatch] {
+            assert_eq!(Mode::Rt.select(kind, || None), None);
+            assert_eq!(Mode::Rt.select(kind, || Some(17)), Some(Selection::Bvh(17)));
+        }
+        assert_eq!(Mode::All.select(Kind::Draw, || panic!("BVH lookup")), Some(Selection::All));
+        assert_eq!(Mode::Off.select(Kind::Dispatch, || panic!("BVH lookup")), None);
+    }
+
+    #[test]
+    fn rt_reports_distinguish_requested_groups_guard_input_and_missing_arguments() {
+        let indirect = Kind::IndirectDispatch;
+        let max = [1, 0, 0];
+        let mut totals = HashMap::new();
+        for (ticks, readback, expected) in [(30, None, Groups::Unknown), (15, Some([2, 0, 0]), Groups::Empty), (9, Some([2, 3, 4]), Groups::Positive)] {
+            let (class, size) = observed(Mode::Rt, indirect, max, readback);
+            assert_eq!(class, expected);
+            add(&mut totals, (indirect, 17, 0, class), ticks, size);
+        }
+        assert_eq!(totals.len(), 3);
+        assert_eq!(size_text(indirect, Groups::Unknown, max), "group dimensions unknown, max command count 1");
+        for (class, ticks, size) in [(Groups::Empty, 15, [2, 0, 0]), (Groups::Positive, 9, [2, 3, 4])] {
+            let row = &totals[&(indirect, 17, 0, class)];
+            assert_eq!((row.ticks, row.size), (ticks, size));
+            assert!(size_text(indirect, class, size).contains("indirect guard input"));
+        }
+        assert_eq!(observed(Mode::Rt, Kind::Dispatch, [8, 4, 1], None), (Groups::Positive, [8, 4, 1]));
+        assert_eq!(observed(Mode::All, indirect, max, None), (Groups::All, max));
+    }
 
     #[test]
     fn a_pair_counts_once_both_stamps_are_written_and_in_order() {
@@ -550,7 +674,7 @@ mod tests {
     #[test]
     fn programs_are_ranked_by_their_total_and_keep_their_longest_call() {
         let mut t = HashMap::new();
-        let (a, b, c) = ((Kind::Dispatch, 0xA, 0), (Kind::IndirectDispatch, 0xB, 0), (Kind::Draw, 0xC, 0xD));
+        let (a, b, c) = ((Kind::Dispatch, 0xA, 0, Groups::All), (Kind::IndirectDispatch, 0xB, 0, Groups::All), (Kind::Draw, 0xC, 0xD, Groups::All));
         add(&mut t, a, 10, [1, 1, 1]);
         add(&mut t, a, 30, [8, 4, 1]);
         add(&mut t, a, 20, [2, 1, 1]);
@@ -561,7 +685,7 @@ mod tests {
         assert_eq!(r[0], (b, Total { calls: 1, ticks: 100, max: 100, size: [1, 0, 0] }));
         assert_eq!(r[1], (a, Total { calls: 3, ticks: 60, max: 30, size: [8, 4, 1] }));
         // the same op with the same program under two kinds stays two programs
-        add(&mut t, (Kind::IndirectDispatch, 0xA, 0), 1, [1, 0, 0]);
+        add(&mut t, (Kind::IndirectDispatch, 0xA, 0, Groups::All), 1, [1, 0, 0]);
         assert_eq!(top(&t, 10).len(), 4);
     }
 }

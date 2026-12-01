@@ -369,8 +369,14 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
     The setting also releases the limiter and adjusts the simulation step for the verified
     GTA VI 1.0.2.1 build when all three code fingerprints match. The executable on disk is read-only.
   - `XCL_RT_TRACE=1`: log the first recorded dispatch per translated compute shader that contains
-    an Xbox BVH ray-intersection instruction. This observes command recording. GPU completion and
-    execution of conditional ray-intersection instructions require a GPU capture.
+    an Xbox BVH ray-intersection instruction. This observes CPU command recording.
+  - With `XCL_RT_TRACE=1`, set `XCL_GPU_PROFILE=rt` to time those shaders' direct and indirect
+    dispatches on the GPU. The log reports completed timestamp pairs, calls, GPU milliseconds
+    and the longest call's console group dimensions. For indirect dispatch it reports the
+    guard's input dimensions when available, or the command-count limit and unknown dimensions.
+    Split indirect chains get one interval around their dispatch commands. Positive, empty and
+    unknown dimensions have separate rows. Conditional intersection instructions inside a shader
+    require a GPU capture to verify. `XCL_GPU_PROFILE=1` enables the full GPU profiler.
   - `XCL_BVH_FORCE_MISS=1`: translate Xbox BVH intersection instructions as misses without
     reading the traversal nodes. Shaders still run, including passes that build acceleration
     structures. Use this diagnostic to measure the effect of traversal. Ray-dependent lighting

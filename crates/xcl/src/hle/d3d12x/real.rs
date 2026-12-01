@@ -6435,13 +6435,13 @@ unsafe fn translated_compute_pso_once(this: *mut c_void, f: PsoFn, desc: *const 
             LAST_COMPUTE_RS.with(|c| c.set(rs));
             note_pso_rs(*ppv, rs as *mut c_void);
             super::dred::label(*ppv as usize, &[("cs", Some(cs))]);
-            super::raytrace_probe::note_compute(*ppv as usize, record, cs);
+            let has_rays = super::raytrace_probe::note_compute(*ppv as usize, record, cs);
             if let Some(i) = crate::gpu::recomp::pso::compute_interface(cs) {
                 PSO_USER_SGPRS.insert(*ppv as usize, (i.user_sgprs, i.threads));
             }
             note_translated_compute(0, ppv);
             PSO_SHADERS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, (record, 0));
-            if super::gpu_profile::on() || super::gpu_times::enabled() {
+            if super::gpu_profile::needs_compute_shape(has_rays) {
                 super::gpu_profile::note_compute(record, cs, dxil.len(), wave32_only(this));
             }
             TRANSLATED_PSO.fetch_add(1, Ordering::Relaxed);
@@ -6480,7 +6480,7 @@ unsafe fn translated_compute_pso_once(this: *mut c_void, f: PsoFn, desc: *const 
     TRANSLATED_PSO.fetch_add(1, Ordering::Relaxed);
     note_pso_rs(*ppv, rs);
     super::dred::label(*ppv as usize, &[("cs", Some(cs))]);
-    super::raytrace_probe::note_compute(*ppv as usize, record, cs);
+    let has_rays = super::raytrace_probe::note_compute(*ppv as usize, record, cs);
     if let Some(i) = crate::gpu::recomp::pso::compute_interface(cs) {
         PSO_USER_SGPRS.insert(*ppv as usize, (i.user_sgprs, i.threads));
     }
@@ -6489,7 +6489,7 @@ unsafe fn translated_compute_pso_once(this: *mut c_void, f: PsoFn, desc: *const 
         wave32_only(this), crate::gpu::recomp::pso::mem_windows(), compiled.dispatch_remap.is_some());
     note_translated_compute(hr, ppv);
     PSO_SHADERS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, (record, 0));
-    if super::gpu_profile::on() || super::gpu_times::enabled() {
+    if super::gpu_profile::needs_compute_shape(has_rays) {
         super::gpu_profile::note_compute(record, cs, dxil.len(), wave32_only(this));
     }
     crate::xlog_info!(
@@ -8523,7 +8523,7 @@ unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, desc: *const
     super::dred::label(*ppv as usize, &[("vs", Some(vs)), ("ps", shader_bytes(&d.PS))]);
     TRANSLATED_GRAPHICS.insert(*ppv as usize, ());
     note_rect_list_gs(*ppv as usize, &copy, rect_gs.is_some());
-    if (super::gpu_profile::on() || super::gpu_times::enabled()) && !super::present::trace_frame() {
+    if (super::gpu_profile::full() || super::gpu_times::enabled()) && !super::present::trace_frame() {
         let ps = shader_bytes(&d.PS).map_or(0, crate::gpu::shader::fnv64);
         PSO_SHADERS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, (crate::gpu::shader::fnv64(vs), ps));
     }
