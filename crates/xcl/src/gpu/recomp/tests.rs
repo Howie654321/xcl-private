@@ -4997,7 +4997,9 @@ fn subdword_global_loads_read_rodata_in_hlsl_and_direct_dxil() {
         return;
     }
 
-    let check = |r: &runner::KernelResult, what: &str| {
+    // `windows`: several memory windows, where a code address is in none of them, so the
+    // bytes beside the block read 0
+    let check = |r: &runner::KernelResult, what: &str, windows: bool| {
         for l in 0..64usize {
             let off = l % 15; // exercises all alignments 0..3, including boundary crossings 3, 7, 11
             let b0 = bytes[off];
@@ -5011,7 +5013,8 @@ fn subdword_global_loads_read_rodata_in_hlsl_and_direct_dxil() {
             assert_eq!(v[7], ((u16v as u32) << 16) | 0xBEEF, "{what} lane {l} off {off}: short_d16_hi");
             assert_eq!(v[8], 0x5000 + l as u32, "{what} lane {l}: non-rodata memory ushort");
             // memory's top byte and the block's first (its length, 4); the block's last byte and memory's low one
-            let edge = if l % 2 == 0 { (BEFORE >> 24) | 0x0400 } else { (table[3] >> 24) | (AFTER & 0xFF) << 8 };
+            let (before, after) = if windows { (0, 0) } else { (BEFORE, AFTER) };
+            let edge = if l % 2 == 0 { (before >> 24) | 0x0400 } else { (table[3] >> 24) | (after & 0xFF) << 8 };
             assert_eq!(v[14], edge, "{what} lane {l}: ushort across the block's {} edge", if l % 2 == 0 { "start" } else { "end" });
         }
     };
@@ -5031,13 +5034,13 @@ fn subdword_global_loads_read_rodata_in_hlsl_and_direct_dxil() {
     mem[block as usize / 4 + 5] = AFTER;
     let th = translate(&code, &Options { rodata: rodata.clone(), ..runner::options(Mode::Kernel) }).unwrap();
     let dxil_hlsl = super::dxc::compile(&th.hlsl, "main", "cs_6_6", &[]).map_err(|e| format!("{e}\n{}", th.hlsl)).unwrap();
-    check(&runner::run(&dxil_hlsl, &st, &mem).unwrap(), "HLSL 1-window");
+    check(&runner::run(&dxil_hlsl, &st, &mem).unwrap(), "HLSL 1-window", false);
 
     let split = runner::wave64_supported() != Ok(true);
     let k1 = kernel::translate_entry_rodata(&code, kernel::KernelOptions { wave64: true, split, mem_windows: 1, sampler_base: 0 }, kernel::Entry::Kernel, &rodata).unwrap();
-    check(&runner::run(&k1.dxil, &st, &mem).unwrap(), "Direct DXIL 1-window");
+    check(&runner::run(&k1.dxil, &st, &mem).unwrap(), "Direct DXIL 1-window", false);
 
-    // Multi-window: window 0 holds decoy bytes at the rodata offset; non-rodata memory lives in window 1.
+    // Multi-window: window 0 holds decoy bytes at and around the rodata offset; non-rodata memory lives in window 1.
     let arena = crate::gpu::uma::Uma::with_windows(2, 1 << 20).unwrap();
     let (w0, w1) = (arena.window(0).0 as u64, arena.window(1).0 as u64);
     let word = |a: u64| unsafe { &mut *(a as *mut u32) };
@@ -5053,10 +5056,10 @@ fn subdword_global_loads_read_rodata_in_hlsl_and_direct_dxil() {
     for heap in [false, true] {
         let th2 = translate(&code, &on_gpu(Options { mem_windows: 2, heap_windows: heap, rodata: rodata.clone(), ..Default::default() })).unwrap();
         let dxil2 = super::dxc::compile(&th2.hlsl, "main", "cs_6_6", &[]).map_err(|e| format!("{e}\n{}", th2.hlsl)).unwrap();
-        check(&runner::run_in_arena(&dxil2, &st, &arena).unwrap(), if heap { "HLSL heap windows" } else { "HLSL 2-window" });
+        check(&runner::run_in_arena(&dxil2, &st, &arena).unwrap(), if heap { "HLSL heap windows" } else { "HLSL 2-window" }, true);
     }
     let k2 = kernel::translate_entry_rodata(&code, kernel::KernelOptions { wave64: true, split, mem_windows: 2, sampler_base: 0 }, kernel::Entry::Kernel, &rodata).unwrap();
-    check(&runner::run_in_arena(&k2.dxil, &st, &arena).unwrap(), "Direct DXIL 2-window");
+    check(&runner::run_in_arena(&k2.dxil, &st, &arena).unwrap(), "Direct DXIL 2-window", true);
 }
 
 /// Experiment: does OpenExistingHeapFromAddress accept a reservation with only part committed?
