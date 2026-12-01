@@ -35,6 +35,9 @@ struct State {
     /// the title's root signature and arguments are on the PC list as of this `gfx_epoch` (with
     /// that root signature): a draw sends only the arguments changed since
     pc_applied: Option<(u64, usize)>,
+    /// XCL's ABI root signature and the views after the first two are on the PC list as of this
+    /// `gfx_epoch` (`set_abi_roots`): (epoch, root signature, views 2..6)
+    abi_gfx_applied: Option<(u64, usize, [u64; 4])>,
     pso: usize,
     /// Retained nonblocking decision for `pso`.
     resolution: Option<super::pso_async::PipelineResolution>,
@@ -1331,6 +1334,7 @@ fn install_reset(
         s.rs_gfx = 0;
         s.pc_args_gfx.clear();
         s.pc_applied = None;
+        s.abi_gfx_applied = None;
         s.heaps = [0; 2];
         // (the scratch blocks are in `res_retired` already)
         (s.scratch, s.scratch_used, s.scratch_taken, s.scratch_in_args, s.record_open) = (None, 0, 0, false, None);
@@ -1546,6 +1550,7 @@ pub(super) fn install_prepared_split(prepared: PreparedSplit) {
         s.pc_args_gfx = pc_args_gfx;
         // a new PC list: nothing of the title's is bound on it yet
         s.pc_applied = None;
+        s.abi_gfx_applied = None;
         s.pso = pso;
         s.heaps = heaps;
         std::mem::replace(&mut s.resolution, resolution)
@@ -2023,6 +2028,8 @@ unsafe fn bind_title_root_args(this: *mut c_void, list: &ID3D12GraphicsCommandLi
     let (rs, full) = with(this, |s| {
         let full = s.pc_applied != Some((epoch, s.rs_gfx));
         if full {
+            // (the title's root signature replaces XCL's ABI one: `set_abi_roots` binds in full)
+            s.abi_gfx_applied = None;
             s.pc_args_gfx.take_all(&mut snapshot);
         } else {
             s.pc_args_gfx.take_changed(&mut snapshot);
@@ -5689,15 +5696,33 @@ pub(super) unsafe fn rebind(this: *mut c_void, list: &ID3D12GraphicsCommandList,
 }
 
 /// A bind's root signature and its six root views (`io`, res, the four memory windows)
+/// XCL's ABI root signature `rs` and root views `views` on the graphics side of `list`.
+///
+/// The root signature and the views after the first two (the memory windows) are what the list's
+/// last ABI bind left, unless anything changed its graphics roots since (each change bumps
+/// `gfx_epoch`; the title's root signature for a PC pipeline clears `abi_gfx_applied`): then
+/// only the bind's own `io` and `res` go to the driver – two calls a draw instead of seven, a
+/// root signature among them.
+unsafe fn set_abi_gfx_roots(list: &ID3D12GraphicsCommandList, rs: &ID3D12RootSignature, views: &[u64; 6]) {
+    let this = list.as_raw();
+    let key = (rs.as_raw() as usize, [views[2], views[3], views[4], views[5]]);
+    let epoch = with_entry(this as usize, |entry| entry.gfx_epoch.load(Ordering::Acquire));
+    if with(this, |s| s.abi_gfx_applied == Some((epoch, key.0, key.1))) {
+        list.SetGraphicsRootUnorderedAccessView(0, views[0]);
+        list.SetGraphicsRootUnorderedAccessView(1, views[1]);
+        return;
+    }
+    let epoch = with_entry(this as usize, |entry| entry.gfx_epoch.fetch_add(1, Ordering::AcqRel)) + 1;
+    list.SetGraphicsRootSignature(rs);
+    for (k, v) in views.iter().enumerate() {
+        list.SetGraphicsRootUnorderedAccessView(k as u32, *v);
+    }
+    with(this, |s| s.abi_gfx_applied = Some((epoch, key.0, key.1)));
+}
+
 unsafe fn set_abi_roots(list: &ID3D12GraphicsCommandList, b: &Bound, gfx: bool) {
     if gfx {
-        note_graphics_roots_changed(list.as_raw());
-    }
-    if gfx {
-        list.SetGraphicsRootSignature(&b.rs);
-        for (k, v) in b.views.iter().enumerate() {
-            list.SetGraphicsRootUnorderedAccessView(k as u32, *v);
-        }
+        set_abi_gfx_roots(list, &b.rs, &b.views);
     } else {
         list.SetComputeRootSignature(&b.rs);
         for (k, v) in b.views.iter().enumerate() {
@@ -6023,6 +6048,62 @@ mod tests {
         old.state.lock().pso = 0x7E57_D213;
         assert_eq!(tracked_pso(list), 0x7E57_D212, "orphaned state changed the replacement");
         forget(list);
+    }
+
+    /// A second ABI bind sends only its own two views while nothing changed the list's graphics
+    /// roots; after a change (an epoch bump, a PC pipeline's root signature, another root
+    /// signature or memory windows, a Reset) it binds in full again.
+    #[test]
+    fn abi_binds_resend_only_io_and_res_until_the_roots_change() {
+        #[repr(C)]
+        struct FakeList {
+            vt: *const usize,
+            calls: Mutex<Vec<String>>,
+        }
+        unsafe extern "system" fn set_rs(this: *mut c_void, rs: *mut c_void) {
+            (*(this as *const FakeList)).calls.lock().unwrap().push(format!("rs {rs:p}"));
+        }
+        unsafe extern "system" fn set_uav(this: *mut c_void, slot: u32, va: u64) {
+            (*(this as *const FakeList)).calls.lock().unwrap().push(format!("uav {slot} {va:#x}"));
+        }
+        let mut vt = [0usize; 64];
+        vt[30] = set_rs as usize; // SetGraphicsRootSignature
+        vt[42] = set_uav as usize; // SetGraphicsRootUnorderedAccessView
+        let fake = Box::new(FakeList { vt: vt.as_ptr(), calls: Mutex::new(Vec::new()) });
+        let this = &*fake as *const FakeList as *mut c_void;
+        let list = std::mem::ManuallyDrop::new(unsafe { ID3D12GraphicsCommandList::from_raw(this) });
+        // root signatures: never called through (only their addresses are compared and passed)
+        let (k1, k2) = (Box::new(0usize), Box::new(0usize));
+        let rs1 = std::mem::ManuallyDrop::new(unsafe { ID3D12RootSignature::from_raw(&*k1 as *const usize as *mut c_void) });
+        let rs2 = std::mem::ManuallyDrop::new(unsafe { ID3D12RootSignature::from_raw(&*k2 as *const usize as *mut c_void) });
+        let take = || std::mem::take(&mut *fake.calls.lock().unwrap());
+        let windows = [0x10_0000, 0x20_0000, 0x30_0000, 0x40_0000];
+        let views = |io: u64, w: [u64; 4]| [io, io + 0x100, w[0], w[1], w[2], w[3]];
+        reset(this, 0, 0);
+        unsafe {
+            set_abi_gfx_roots(&list, &rs1, &views(0x1000, windows));
+            assert_eq!(take().len(), 7, "the first bind is in full");
+            set_abi_gfx_roots(&list, &rs1, &views(0x2000, windows));
+            assert_eq!(take(), vec!["uav 0 0x2000", "uav 1 0x2100"], "nothing changed: io and res only");
+            note_graphics_roots_changed(this);
+            set_abi_gfx_roots(&list, &rs1, &views(0x3000, windows));
+            assert_eq!(take().len(), 7, "the roots changed since");
+            set_abi_gfx_roots(&list, &rs2, &views(0x4000, windows));
+            assert_eq!(take().len(), 7, "another root signature");
+            set_abi_gfx_roots(&list, &rs2, &views(0x5000, [0x10_0000, 0x20_0000, 0x30_0000, 0x50_0000]));
+            assert_eq!(take().len(), 7, "other memory windows");
+            // a draw with a PC pipeline binds the title's root signature
+            let title_rs = Box::new(0usize);
+            with(this, |s| s.rs_gfx = &*title_rs as *const usize as usize);
+            assert!(bind_title_root_args(this, &list));
+            assert_eq!(take(), vec![format!("rs {:p}", &*title_rs as *const usize)]);
+            set_abi_gfx_roots(&list, &rs2, &views(0x6000, [0x10_0000, 0x20_0000, 0x30_0000, 0x50_0000]));
+            assert_eq!(take().len(), 7, "after the PC pipeline's root signature");
+            reset(this, 0, 0);
+            set_abi_gfx_roots(&list, &rs2, &views(0x7000, [0x10_0000, 0x20_0000, 0x30_0000, 0x50_0000]));
+            assert_eq!(take().len(), 7, "after a Reset");
+        }
+        forget(this);
     }
 
     #[test]
