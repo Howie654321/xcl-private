@@ -29,6 +29,9 @@ struct State {
     /// the title's graphics root signature (a PC object), bound before a draw with an
     /// untranslated pipeline – created with it – since SetGraphicsRootSignature binds nothing
     rs_gfx: usize,
+    /// the title's graphics root arguments as the PC takes them, for a draw with an untranslated
+    /// pipeline (`replay_pc_root_args`)
+    pc_args_gfx: PcRootArgs,
     pso: usize,
     /// Retained nonblocking decision for `pso`.
     resolution: Option<super::pso_async::PipelineResolution>,
@@ -1080,6 +1083,7 @@ fn install_reset(
         s.layout_gfx = None;
         s.args_gfx.clear();
         s.rs_gfx = 0;
+        s.pc_args_gfx.clear();
         s.heaps = [0; 2];
         // (the scratch blocks are in `res_retired` already)
         (s.scratch, s.scratch_used, s.scratch_taken, s.scratch_in_args, s.record_open) = (None, 0, 0, false, None);
@@ -1183,6 +1187,7 @@ fn install_clear_state(
         s.layout_gfx = None;
         s.args_gfx.clear();
         s.rs_gfx = 0;
+        s.pc_args_gfx.clear();
         s.heaps = [0; 2];
         old_resolution
     });
@@ -1200,6 +1205,7 @@ pub(super) struct PreparedSplit {
     layout_gfx: Option<Arc<Layout>>,
     args_gfx: Vec<u8>,
     rs_gfx: usize,
+    pc_args_gfx: PcRootArgs,
     pso: usize,
     resolution: Option<super::pso_async::PipelineResolution>,
     heaps: [u32; 2],
@@ -1236,8 +1242,8 @@ pub(super) fn initial_pipeline(list: *mut c_void) -> (usize, Option<super::pso_a
 /// allocates and retires, before the split commits (`install_prepared_split` stores it).
 pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize) -> PreparedSplit {
     let backing = native_backing(to, allocator);
-    let (layout, args, layout_gfx, args_gfx, rs_gfx, pso, resolution, heaps) = with(from, |s| {
-        (s.layout.clone(), s.args.clone(), s.layout_gfx.clone(), s.args_gfx.clone(), s.rs_gfx, s.pso,
+    let (layout, args, layout_gfx, args_gfx, rs_gfx, pc_args_gfx, pso, resolution, heaps) = with(from, |s| {
+        (s.layout.clone(), s.args.clone(), s.layout_gfx.clone(), s.args_gfx.clone(), s.rs_gfx, s.pc_args_gfx.clone(), s.pso,
             s.resolution.clone(), s.heaps)
     });
     let (old, blocks, res_bufs, res_marks, res_untracked, had_fb) = with(to, |s| {
@@ -1264,12 +1270,12 @@ pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize
     unmark_deferring(to);
     console_list::hold_until_reset(old, blocks);
     retire_recording_res(old, res_bufs, res_marks, res_untracked);
-    PreparedSplit { to: to as usize, allocator: backing, layout, args, layout_gfx, args_gfx, rs_gfx, pso, resolution, heaps }
+    PreparedSplit { to: to as usize, allocator: backing, layout, args, layout_gfx, args_gfx, rs_gfx, pc_args_gfx, pso, resolution, heaps }
 }
 
 /// Install a preflighted split state without cloning or growing the state map.
 pub(super) fn install_prepared_split(prepared: PreparedSplit) {
-    let PreparedSplit { to, allocator, layout, args, layout_gfx, args_gfx, rs_gfx, pso, resolution, heaps } = prepared;
+    let PreparedSplit { to, allocator, layout, args, layout_gfx, args_gfx, rs_gfx, pc_args_gfx, pso, resolution, heaps } = prepared;
     let entry = STATES.get(to).expect("prepared split destination state");
     let old_resolution = {
         let mut s = entry.state.lock().unwrap();
@@ -1281,6 +1287,7 @@ pub(super) fn install_prepared_split(prepared: PreparedSplit) {
         s.layout_gfx = layout_gfx;
         s.args_gfx = args_gfx;
         s.rs_gfx = rs_gfx;
+        s.pc_args_gfx = pc_args_gfx;
         s.pso = pso;
         s.heaps = heaps;
         std::mem::replace(&mut s.resolution, resolution)
@@ -1501,6 +1508,9 @@ pub(super) unsafe extern "system" fn set_graphics_root_signature(this: *mut c_vo
         if !console_list::same_layout(&s.layout_gfx, &layout) {
             s.args_gfx = vec![0u8; layout.as_ref().map_or(0, |l| l.size as usize)];
         }
+        if s.rs_gfx != rs as usize {
+            s.pc_args_gfx.clear();
+        }
         s.layout_gfx = layout;
         s.rs_gfx = rs as usize;
     });
@@ -1518,6 +1528,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_constant(this: *mut c_voi
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
     put_in(this, true, i, offset, &value.to_le_bytes());
+    with(this, |s| s.pc_args_gfx.constants(i, offset, &[value]));
 }
 
 /// #40 SetGraphicsRoot32BitConstants (PC #36)
@@ -1525,8 +1536,10 @@ pub(super) unsafe extern "system" fn set_graphics_root_constants(this: *mut c_vo
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
     if !data.is_null() {
-        let bytes: Vec<u8> = std::slice::from_raw_parts(data, n as usize).iter().flat_map(|w| w.to_le_bytes()).collect();
+        let values = std::slice::from_raw_parts(data, n as usize);
+        let bytes: Vec<u8> = values.iter().flat_map(|w| w.to_le_bytes()).collect();
         put_in(this, true, i, offset, &bytes);
+        with(this, |s| s.pc_args_gfx.constants(i, offset, values));
     }
 }
 
@@ -1537,6 +1550,134 @@ pub(super) unsafe extern "system" fn set_graphics_root_descriptor(this: *mut c_v
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
     note_address(va);
     put_in(this, true, i, 0, &va.to_le_bytes());
+}
+
+/// #42 SetGraphicsRootConstantBufferView (PC #38): `set_graphics_root_descriptor`, and the view
+/// kept for an untranslated pipeline
+pub(super) unsafe extern "system" fn set_graphics_root_cbv(this: *mut c_void, i: u32, va: u64) {
+    with(this, |s| s.pc_args_gfx.view(i, PcView::Cbv, va));
+    set_graphics_root_descriptor(this, i, va);
+}
+
+/// #44 SetGraphicsRootShaderResourceView (PC #40), as `set_graphics_root_cbv`
+pub(super) unsafe extern "system" fn set_graphics_root_srv(this: *mut c_void, i: u32, va: u64) {
+    with(this, |s| s.pc_args_gfx.view(i, PcView::Srv, va));
+    set_graphics_root_descriptor(this, i, va);
+}
+
+/// #46 SetGraphicsRootUnorderedAccessView (PC #42), as `set_graphics_root_cbv`
+pub(super) unsafe extern "system" fn set_graphics_root_uav(this: *mut c_void, i: u32, va: u64) {
+    with(this, |s| s.pc_args_gfx.view(i, PcView::Uav, va));
+    set_graphics_root_descriptor(this, i, va);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PcView {
+    Cbv,
+    Srv,
+    Uav,
+}
+
+/// The title's graphics root constants and root views as the PC's calls take them. A draw with
+/// an untranslated pipeline (the title's own PC shaders, a stand-in) binds the title's root
+/// signature; these go after it (`replay_pc_root_args`). They were kept for translated
+/// pipelines only: a PC pipeline drew with none (a root view at address 0 hung the device).
+/// Descriptor tables are not kept (a console heap's handle is not the PC heap's).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct PcRootArgs {
+    /// (parameter, offset) → value
+    constants: std::collections::BTreeMap<(u32, u32), u32>,
+    /// parameter → view and the title's GPU address
+    views: std::collections::BTreeMap<u32, (PcView, u64)>,
+}
+
+impl PcRootArgs {
+    fn clear(&mut self) {
+        self.constants.clear();
+        self.views.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.constants.is_empty() && self.views.is_empty()
+    }
+
+    fn constants(&mut self, i: u32, offset: u32, values: &[u32]) {
+        for (k, &v) in values.iter().enumerate() {
+            self.constants.insert((i, offset.wrapping_add(k as u32)), v);
+        }
+    }
+
+    fn view(&mut self, i: u32, kind: PcView, va: u64) {
+        self.views.insert(i, (kind, va));
+    }
+}
+
+/// What `replay_pc_root_args` copies out of the list's state, without allocating: a root
+/// signature has at most 64 DWORDs of arguments (a constant takes 1, a root view 2).
+struct PcRootSnapshot {
+    /// (parameter, offset) of each constant, in order, and its value
+    keys: [(u32, u32); 64],
+    values: [u32; 64],
+    constants: usize,
+    views: [(u32, PcView, u64); 32],
+    view_count: usize,
+}
+
+/// One PC call of a `PcRootSnapshot`.
+#[derive(Debug, PartialEq)]
+enum PcRootCall<'a> {
+    /// SetGraphicsRoot32BitConstants(parameter, values, offset)
+    Constants(u32, &'a [u32], u32),
+    View(u32, PcView, u64),
+}
+
+impl PcRootArgs {
+    fn snapshot(&self) -> PcRootSnapshot {
+        let mut out = PcRootSnapshot { keys: [(0, 0); 64], values: [0; 64], constants: 0, views: [(0, PcView::Cbv, 0); 32], view_count: 0 };
+        for (&key, &v) in self.constants.iter().take(64) {
+            out.keys[out.constants] = key;
+            out.values[out.constants] = v;
+            out.constants += 1;
+        }
+        for (&i, &(kind, va)) in self.views.iter().take(32) {
+            out.views[out.view_count] = (i, kind, va);
+            out.view_count += 1;
+        }
+        out
+    }
+}
+
+impl PcRootSnapshot {
+    /// The calls that bind these: constants at consecutive offsets of a parameter in one call,
+    /// the views' addresses through `pc_va` (the title's memory is a window buffer on the PC).
+    fn calls(&self, pc_va: impl Fn(u64) -> u64, mut call: impl FnMut(PcRootCall<'_>)) {
+        let mut k = 0;
+        while k < self.constants {
+            let (i, first) = self.keys[k];
+            let mut end = k + 1;
+            while end < self.constants && self.keys[end] == (i, first.wrapping_add((end - k) as u32)) {
+                end += 1;
+            }
+            call(PcRootCall::Constants(i, &self.values[k..end], first));
+            k = end;
+        }
+        for &(i, kind, va) in &self.views[..self.view_count] {
+            call(PcRootCall::View(i, kind, pc_va(va)));
+        }
+    }
+}
+
+/// After `bind_title_root_signature`: the title's root constants and views on the PC list.
+unsafe fn replay_pc_root_args(this: *mut c_void, list: &ID3D12GraphicsCommandList) {
+    let Some(snapshot) = with(this, |s| (!s.pc_args_gfx.is_empty()).then(|| s.pc_args_gfx.snapshot())) else { return };
+    snapshot.calls(super::list_x::pc_va_of, |call| match call {
+        PcRootCall::Constants(i, values, offset) => {
+            list.SetGraphicsRoot32BitConstants(i, values.len() as u32, values.as_ptr() as *const c_void, offset)
+        }
+        PcRootCall::View(i, PcView::Cbv, va) => list.SetGraphicsRootConstantBufferView(i, va),
+        PcRootCall::View(i, PcView::Srv, va) => list.SetGraphicsRootShaderResourceView(i, va),
+        PcRootCall::View(i, PcView::Uav, va) => list.SetGraphicsRootUnorderedAccessView(i, va),
+    });
 }
 
 /// `XCL_TRACE_ADDRESSES=1`: root descriptor addresses of console code – in unified memory
@@ -3512,6 +3653,7 @@ pub(super) unsafe extern "system" fn dispatch_mesh(this: *mut c_void, x: u32, y:
         count(DRAWS_SKIPPED);
         return;
     }
+    replay_pc_root_args(this, list);
     mesh_work(this, super::targets::PC);
     count(DRAWS_PC);
     super::watch::note(raw_pso, super::watch::PC_MESH, [x, y, z]);
@@ -4271,6 +4413,7 @@ unsafe fn graphics_bound(this: *mut c_void) -> Option<(ID3D12GraphicsCommandList
             note_no_root_signature();
             return None;
         }
+        replay_pc_root_args(this, &list);
         return Some((list, real));
     }
     if super::present::trace_frame() {
@@ -5364,6 +5507,36 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    /// A PC pipeline's root arguments: constants at consecutive offsets in one call, root views
+    /// at their PC addresses, the newest value of each, nothing after a clear.
+    #[test]
+    fn pc_root_args_replay_as_the_pc_takes_them() {
+        let mut a = PcRootArgs::default();
+        a.constants(0, 0, &[1, 2]);
+        a.constants(0, 3, &[4]);
+        a.constants(0, 1, &[20]);
+        a.constants(2, 0, &[7]);
+        a.view(1, PcView::Srv, 0x4200_1000);
+        a.view(3, PcView::Cbv, 0x9000);
+        a.view(1, PcView::Srv, 0x4200_2000);
+        let to_pc = |va: u64| if va >= 0x4000_0000 { va - 0x4000_0000 + 0x3_6000_0000 } else { va };
+        let calls = |a: &PcRootArgs| {
+            let mut out = Vec::new();
+            a.snapshot().calls(to_pc, |call| out.push(format!("{call:?}")));
+            out
+        };
+        assert_eq!(calls(&a), vec![
+            "Constants(0, [1, 20], 0)",
+            "Constants(0, [4], 3)",
+            "Constants(2, [7], 0)",
+            "View(1, Srv, 14529077248)",
+            "View(3, Cbv, 36864)",
+        ]);
+        a.clear();
+        assert!(a.is_empty());
+        assert!(calls(&a).is_empty());
+    }
     use std::sync::mpsc;
     use std::time::Duration;
 
