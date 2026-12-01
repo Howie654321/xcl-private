@@ -1936,11 +1936,16 @@ pub(crate) unsafe fn record_indirect_slicer(
     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }) } }]);
     list.Dispatch(1, 1, 1);
+    // INDIRECT_ARGUMENT alone: vkd3d-proton hoists an ExecuteIndirect's preprocessing to the start
+    // of its command buffer (or of the submit) unless the list transitions something to exactly
+    // that state before it, so with any other bit set the pieces read the commands before this
+    // pass wrote them: zeros or a dispatch before's groups and slab origins (RADV: a TCP page
+    // fault where a split chain's indirect dispatch runs)
     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 { Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
             pResource: std::mem::transmute_copy(out), Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
             StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            StateAfter: D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER }) } }]);
+            StateAfter: D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT }) } }]);
     Ok(())
 }
 
@@ -1950,7 +1955,7 @@ pub(crate) unsafe fn restore_indirect_commands(list: &ID3D12GraphicsCommandList,
     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 { Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
             pResource: std::mem::transmute_copy(commands), Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            StateBefore: D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+            StateBefore: D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
             StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS }) } }]);
 }
 
