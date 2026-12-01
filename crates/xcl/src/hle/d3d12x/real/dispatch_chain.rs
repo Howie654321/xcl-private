@@ -587,9 +587,11 @@ pub(in crate::hle::d3d12x) enum Indirect {
 /// (`pso::chain_command_signature`), so it waits for no other build. The slicer writes either
 /// bounded piece commands or the whole-form command, never a partial chain; the latter is left out
 /// while the whole form is not there (queued as for `whole_ready`, never waited for).
+/// `around_slicer(true)` and `(false)` bracket the one pass that reads `args`, only when it is
+/// recorded.
 pub(in crate::hle::d3d12x) unsafe fn execute_indirect(
     list: &ID3D12GraphicsCommandList, original: usize, pso: usize, allocator: usize, args: u64,
-    bind: impl FnOnce(usize) -> Result<(), String>,
+    bind: impl FnOnce(usize) -> Result<(), String>, mut around_slicer: impl FnMut(bool),
 ) -> Result<Indirect, String> {
     let Some(chain) = CHAINS.lock().unwrap().get(&pso).cloned() else { return Ok(Indirect::Whole) };
     note_indirect_use(&chain);
@@ -617,10 +619,13 @@ pub(in crate::hle::d3d12x) unsafe fn execute_indirect(
         &chain.builder.device, list.as_raw() as usize, allocator, command_bytes,
     ).ok_or("no command buffer for split ExecuteIndirect")?;
     let first = ID3D12PipelineState::from_raw_borrowed(&(pso as *mut c_void)).ok_or("first compute piece")?.clone();
-    pso::record_indirect_slicer(
+    around_slicer(true);
+    let sliced = pso::record_indirect_slicer(
         list, args, rounds, (scratch.bytes / group).max(1), &commands.buffer,
         |slicer| super::bind_pipeline_exact(list.as_raw(), original, slicer.as_raw() as usize),
-    )?;
+    );
+    around_slicer(false);
+    sliced?;
     let bound = bind(chain.builder.signature.as_raw() as usize);
     if bound.is_ok() {
         if let Some(whole) = &whole {
@@ -796,7 +801,7 @@ mod tests {
             let (raw_list, allocator) = (list.as_raw() as usize, alloc.as_raw() as usize);
             super::super::super::alloc_pool::created_on(raw_list, allocator, ty.0);
             let args = pso::chain_commands_buffer(&dev, 1).unwrap();
-            assert_eq!(execute_indirect(&list, key, key, allocator, args.GetGPUVirtualAddress(), |_| Err("bind failed".into())), Err("bind failed".into()));
+            assert_eq!(execute_indirect(&list, key, key, allocator, args.GetGPUVirtualAddress(), |_| Err("bind failed".into()), |_| {}), Err("bind failed".into()));
             let recorded = RECORDINGS.lock().unwrap().get(&allocator).unwrap()[0]._indirect_commands.clone().unwrap();
             let reused = commands_for(&dev, raw_list, allocator, pso::chain_tail_offset(1) + 12).unwrap();
             assert!(Arc::ptr_eq(&recorded, &reused));
@@ -854,8 +859,13 @@ mod tests {
                 list.SetComputeRootSignature(&rs);
                 Ok(())
             };
+            // (the guard's transitions around the slicer: none where no chain records one)
+            let mut around = Vec::new();
+            assert_eq!(execute_indirect(&list, key, key, allocator, args.GetGPUVirtualAddress(), |_| Ok(()), |r| around.push(r)), Ok(Indirect::Whole));
+            assert!(around.is_empty(), "no slicer, no transitions");
             CHAINS.lock().unwrap().insert(key, chain);
-            assert_eq!(execute_indirect(&list, key, key, allocator, args.GetGPUVirtualAddress(), bind), Ok(Indirect::Ran));
+            assert_eq!(execute_indirect(&list, key, key, allocator, args.GetGPUVirtualAddress(), bind, |r| around.push(r)), Ok(Indirect::Ran));
+            assert_eq!(around, [true, false], "the slicer bracketed once");
             let ran = CHAINS.lock().unwrap().get(&key).cloned().unwrap();
             assert!(ran.whole.ready().is_none(), "the whole form was not built");
             type Close = unsafe extern "system" fn(*mut c_void) -> HRESULT;
@@ -865,6 +875,117 @@ mod tests {
             list_reset(raw_list);
             forget(key);
             super::super::super::alloc_pool::forget_list(raw_list);
+        }
+    }
+
+    /// A split program's indirect dispatch runs its chain from the counts the guard let through
+    /// (`bind::execute_indirect_chain`), not from the title's buffer: the slicer, the one pass that
+    /// reads them, writes no groups for garbage there, where it would clamp it to 65 535 groups.
+    /// And the pieces run the groups the slicer wrote: vkd3d-proton ran their ExecuteIndirects
+    /// from the commands as they were before it (`pso::record_indirect_slicer`).
+    #[test]
+    fn a_split_indirect_dispatch_slices_the_counts_the_guard_let_through() {
+        use super::super::super::{bind, indirect_guard, list_x};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        unsafe extern "system" fn never(_: *mut c_void, _: *const c_void, _: *const GUID, _: *mut *mut c_void) -> HRESULT { E_INVALIDARG }
+        // the counts in the title's buffer, and the groups the slicer may hand the pieces
+        let cases: [([u32; 3], u64); 3] = [([3, 2, 1], 6), ([1, 1, 0x1_0000], 0), ([2, 1, 1], 2)];
+        unsafe {
+            let _one = indirect_guard::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut dev = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            }
+            let dev: ID3D12Device = dev.unwrap();
+            // (a piece that counts its groups, in the ABI's first root UAV)
+            let src = "RWByteAddressBuffer c : register(u0);\n[numthreads(1, 1, 1)]\nvoid main() { c.InterlockedAdd(0, 1u); }";
+            let Ok(dxil) = crate::gpu::recomp::dxc::compile(src, "main", "cs_6_0", &[]) else {
+                return crate::gpu::recomp::runner::skip_test("no DXC");
+            };
+            let rs = pso::dispatch_chain_root_signature(&dev, &[]).unwrap();
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: std::mem::transmute_copy(&rs),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() }, ..Default::default() };
+            let first: ID3D12PipelineState = dev.CreateComputePipelineState(&desc).unwrap();
+            let builder = Arc::new(PipelineBuilder { device: dev.clone(), create: never, signature: rs.clone(), samplers: Vec::new(),
+                flags: D3D12_PIPELINE_STATE_FLAG_NONE, node: 0, record: 0, mode: ComputeBuild::DirectChain });
+            let key = first.as_raw() as usize;
+            CHAINS.lock().unwrap().insert(key, Arc::new(Chain { builder, tail: Vec::new(), words: 4, whole_code: Vec::new(),
+                whole: WholeBuild::new(), indirect_noted: AtomicBool::new(false), whole_sent: AtomicBool::new(true) }));
+            // buffers the CPU and the GPU see: the title's arguments, the slicer's commands, the
+            // groups run
+            let cpu_buffer = |width: u64| {
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_CUSTOM, CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                    MemoryPoolPreference: D3D12_MEMORY_POOL_L0, ..Default::default() };
+                let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: width, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default() };
+                let mut r: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap();
+                let r = r.unwrap();
+                let mut p = std::ptr::null_mut();
+                r.Map(0, None, Some(&mut p)).unwrap();
+                (r, p as *mut u32)
+            };
+            let rounds = indirect_rounds();
+            let command_bytes = pso::chain_tail_offset(rounds) + 12;
+            let ((args, args_at), (sliced, sliced_at), (ran, ran_at)) = (cpu_buffer(256), cpu_buffer(command_bytes), cpu_buffer(256));
+            let arg = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
+            let mut sig: Option<ID3D12CommandSignature> = None;
+            dev.CreateCommandSignature(&D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: &arg, NodeMask: 0 }, None, &mut sig).unwrap();
+            let sig = sig.unwrap();
+            indirect_guard::note_signature(sig.as_raw() as usize, &[D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0]);
+            let ty = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: ty, ..Default::default() }).unwrap();
+            let transition = |r: &ID3D12Resource, before, after| D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE, Anonymous: D3D12_RESOURCE_BARRIER_0 { Transition: std::mem::ManuallyDrop::new(
+                    D3D12_RESOURCE_TRANSITION_BARRIER { pResource: std::mem::transmute_copy(r), Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: before, StateAfter: after }) } };
+            for (want, runs) in cases {
+                for (i, w) in want.iter().enumerate() {
+                    *args_at.add(i) = *w;
+                }
+                *ran_at = 0;
+                let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(ty).unwrap();
+                let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, ty, &alloc, None).unwrap();
+                // (a list as XCL has a title's)
+                super::super::adopt(list.as_raw(), Kind::CommandList);
+                list_x::on_create(list.as_raw(), alloc.as_raw() as usize, 0, ty);
+                let (raw, allocator) = (list.as_raw(), alloc.as_raw() as usize);
+                super::super::super::alloc_pool::created_on(raw as usize, allocator, ty.0);
+                let Some(checked) = indirect_guard::check(raw, key, sig.as_raw() as usize, 1, args.as_raw() as usize, 0, 0) else {
+                    panic!("{want:x?}: checked");
+                };
+                let bind = |root: usize| {
+                    assert_eq!(root, rs.as_raw() as usize);
+                    list.SetComputeRootSignature(&rs);
+                    list.SetComputeRootUnorderedAccessView(0, ran.GetGPUVirtualAddress());
+                    Ok(())
+                };
+                let chained = bind::execute_indirect_chain(raw, &list, key, key, allocator, Some(&checked), args.as_raw() as usize, 0, 0, bind);
+                assert_eq!(chained, Ok(Indirect::Ran), "{want:x?}");
+                // what the slicer wrote, for the CPU
+                let commands = RECORDINGS.lock().unwrap().get(&allocator).unwrap().last().unwrap()._indirect_commands.clone().unwrap();
+                list.ResourceBarrier(&[transition(&commands.buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyBufferRegion(&sliced, 0, &commands.buffer, 0, command_bytes);
+                list.ResourceBarrier(&[transition(&commands.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                type Close = unsafe extern "system" fn(*mut c_void) -> HRESULT;
+                let close: Close = std::mem::transmute(super::super::orig_fn(raw, 9));
+                assert!(close(raw) >= 0, "{want:x?}: the recorded chain closes");
+                let done: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                queue.Signal(&done, 1).unwrap();
+                crate::gpu::fence::wait(&done, 1, &dev, None, 10_000).unwrap();
+                // each round's Dispatch arguments, then the whole form's
+                let groups = |at: u64| (0..3).map(|i| u64::from(std::ptr::read_volatile(sliced_at.add(at as usize / 4 + i)))).product::<u64>();
+                let total: u64 = (0..rounds).map(|r| groups(pso::chain_tail_offset(r) + pso::CHAIN_DISPATCH_AT)).sum::<u64>()
+                    + groups(pso::chain_tail_offset(rounds));
+                assert_eq!(total, runs, "{want:x?}: groups sliced");
+                assert_eq!(u64::from(std::ptr::read_volatile(ran_at)), runs, "{want:x?}: groups the pieces ran");
+                allocator_reset(allocator);
+                list_reset(raw as usize);
+                super::super::super::alloc_pool::forget_list(raw as usize);
+            }
+            forget(key);
         }
     }
 
