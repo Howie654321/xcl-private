@@ -281,13 +281,18 @@ fn reaches_upper(d: &Decoded) -> bool {
 /// The (VGPR, lane) of a `v_readlane` / `v_writelane` with a constant lane: the slot of its
 /// shadow (`UpperLanes::shadows`).
 pub fn slot(d: &Decoded) -> Option<(u64, u32)> {
+    slot_for(d, true)
+}
+
+/// Wave-size-aware [`slot`]: masks the lane selector to 0..31 in wave32 and 0..63 in wave64.
+pub fn slot_for(d: &Decoded, wave64: bool) -> Option<(u64, u32)> {
     let f = |n: &str| rdna2::field_value(d.enc, &d.words, n).unwrap_or(0);
     let v = match d.inst.name {
         "V_READLANE_B32" => f("SRC0").checked_sub(256)?,
         "V_WRITELANE_B32" => f("VDST"),
         _ => return None,
     };
-    match lane_operand(d) {
+    match lane_operand_for(d, wave64) {
         Lane::Const(l) => Some((v, l)),
         Lane::Sgpr => None,
     }
@@ -301,12 +306,17 @@ enum Lane {
 }
 
 fn lane_operand(d: &Decoded) -> Lane {
+    lane_operand_for(d, true)
+}
+
+fn lane_operand_for(d: &Decoded, wave64: bool) -> Lane {
+    let mask = if wave64 { 63 } else { 31 };
     let code = rdna2::field_value(d.enc, &d.words, "SRC1").unwrap_or(0);
     match code {
-        128..=192 => Lane::Const((code - 128) as u32 & 63),
-        193..=208 => Lane::Const((-((code - 192) as i32)) as u32 & 63),
-        240..=248 => Lane::Const(f32_inline(code).unwrap_or(0) & 63),
-        255 => d.literal.map_or(Lane::Sgpr, |l| Lane::Const(l & 63)),
+        128..=192 => Lane::Const((code - 128) as u32 & mask),
+        193..=208 => Lane::Const((-((code - 192) as i32)) as u32 & mask),
+        240..=248 => Lane::Const(f32_inline(code).unwrap_or(0) & mask),
+        255 => d.literal.map_or(Lane::Sgpr, |l| Lane::Const(l & mask)),
         125 => Lane::Const(0),
         _ => Lane::Sgpr,
     }
@@ -542,11 +552,11 @@ pub(super) fn vgpr_writes(d: &Decoded) -> Vec<u64> {
 }
 
 /// One instruction's effect.
-fn step(d: &Decoded, st: &mut State) {
+fn step(d: &Decoded, st: &mut State, wave64: bool) {
     let name = d.inst.name;
     let fv = |f: &str| rdna2::field_value(d.enc, &d.words, f).unwrap_or(0);
     let exec_hi = st.s[127];
-    if name.starts_with("S_MOVRELD") {
+    if wave64 && name.starts_with("S_MOVRELD") {
         // writes s[dst + m0]: any SGPR
         st.s = [Word::Any; 128];
         st.s[125] = Word::Zero;
@@ -556,7 +566,7 @@ fn step(d: &Decoded, st: &mut State) {
     // VGPR lanes
     if name == "V_WRITELANE_B32" {
         let v = fv("VDST");
-        match lane_operand(d) {
+        match lane_operand_for(d, wave64) {
             Lane::Const(l) if l >= 32 => {
                 let mut u = st.upper(v);
                 u[l as usize - 32] = Hi::Shadow;
@@ -564,15 +574,17 @@ fn step(d: &Decoded, st: &mut State) {
             }
             Lane::Const(l) => *st.lo.entry(v).or_default() |= 1 << l,
             Lane::Sgpr => {
-                let u = st.upper(v).map(|x| x.join(Hi::Unknown));
-                st.set_upper(v, u);
+                if wave64 {
+                    let u = st.upper(v).map(|x| x.join(Hi::Unknown));
+                    st.set_upper(v, u);
+                }
                 st.lo.remove(&v);
             }
         }
     } else if name.starts_with("V_MOVREL") || name.starts_with("V_SWAPREL") {
         // writes v[dst + m0] (v_swaprel also v[src0 + m0]): any VGPR
         st.lo.clear();
-        if exec_hi != Word::Zero {
+        if wave64 && exec_hi != Word::Zero {
             let all: Vec<u64> = (0..256).collect();
             for v in all {
                 let u = st.upper(v).map(|x| x.join(Hi::Unknown));
@@ -581,12 +593,15 @@ fn step(d: &Decoded, st: &mut State) {
         }
     } else {
         let writes = vgpr_writes(d);
-        let single = writes.len() == 1 && is_valu(d);
+        let single = wave64 && writes.len() == 1 && is_valu(d);
         // with only some lanes ≥ 32 active, DPP and v_permlane sources may be inactive: not followed
         let cross = d.variant != Variant::Plain || name.starts_with("V_PERMLANE");
         let mut new = Vec::new();
         for &v in &writes {
             st.lo.remove(&v);
+            if !wave64 {
+                continue;
+            }
             let lanes = match exec_hi {
                 Word::Zero => continue,
                 Word::Ones => match single.then(|| evaluate(d, st, v)).flatten() {
@@ -607,6 +622,9 @@ fn step(d: &Decoded, st: &mut State) {
         for (v, lanes) in new {
             st.set_upper(v, lanes);
         }
+    }
+    if !wave64 {
+        return;
     }
     // SGPRs
     let op = name.split('_').nth(1).unwrap_or("");
@@ -679,8 +697,18 @@ fn step(d: &Decoded, st: &mut State) {
 }
 
 /// The resolution of a cross-lane read in state `st` (before the instruction), if it is one.
-fn classify(d: &Decoded, st: &State) -> Option<(Read, Option<(u64, u32)>)> {
+fn classify(d: &Decoded, st: &State, wave64: bool) -> Option<(Read, Option<(u64, u32)>)> {
     let fv = |f: &str| rdna2::field_value(d.enc, &d.words, f).unwrap_or(0);
+    if !wave64 {
+        if d.inst.name != "V_READLANE_B32" {
+            return None;
+        }
+        let v = fv("SRC0").checked_sub(256)?;
+        return match lane_operand_for(d, false) {
+            Lane::Const(l) => (st.lo.get(&v).copied().unwrap_or(0) >> l & 1 == 1).then_some((Read::Shadow, Some((v, l)))),
+            Lane::Sgpr => None,
+        };
+    }
     // all lanes ≥ 32 together (a lane chosen per lane or at run time)
     let any_upper = |v: u64| -> Read {
         match st.upper(v).iter().fold(Hi::Unwritten, |m, &x| m.join(x)) {
@@ -692,7 +720,7 @@ fn classify(d: &Decoded, st: &State) -> Option<(Read, Option<(u64, u32)>)> {
     match d.inst.name {
         "V_READLANE_B32" => {
             let v = fv("SRC0").checked_sub(256)?;
-            match lane_operand(d) {
+            match lane_operand_for(d, true) {
                 Lane::Const(l) if l >= 32 => Some(match st.upper(v)[l as usize - 32] {
                     Hi::Unwritten => (Read::Native, None),
                     Hi::Const(c) => (Read::Const(c), None),
@@ -749,8 +777,15 @@ thread_local! {
     pub static TRACE: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The analysis of a whole program (instructions in address order, far jumps resolved).
+/// The analysis of a whole wave64 program (instructions in address order, far jumps resolved).
 pub fn analyze(insts: &[Decoded]) -> UpperLanes {
+    analyze_for(insts, true)
+}
+
+/// Wave-size-aware analysis: in wave64 tracks lanes 32..63 and all constant-lane `v_writelane`
+/// spill slots; in wave32 tracks constant-lane `v_writelane` spill slots (lanes 0..31) that can
+/// be lost when a partial graphics wave does not launch the target lane.
+pub fn analyze_for(insts: &[Decoded], wave64: bool) -> UpperLanes {
     let mut out = UpperLanes::default();
     if insts.is_empty() {
         return out;
@@ -766,7 +801,7 @@ pub fn analyze(insts: &[Decoded]) -> UpperLanes {
         let mut st = at[i].clone().expect("queued with a state");
         #[cfg(test)]
         let before = st.clone();
-        step(&insts[i], &mut st);
+        step(&insts[i], &mut st, wave64);
         #[cfg(test)]
         TRACE.with(|t| {
             if let Some(t) = t.borrow_mut().as_mut() {
@@ -784,8 +819,10 @@ pub fn analyze(insts: &[Decoded]) -> UpperLanes {
         let Some(s) = &succ[i] else {
             // an indirect jump (the emitter does not translate one either): nothing is
             // known, every read that may reach a lane ≥ 32 stays a hazard
-            for d in insts.iter().filter(|d| reaches_upper(d)) {
-                out.reads.insert(d.pc, Read::Unknown);
+            if wave64 {
+                for d in insts.iter().filter(|d| reaches_upper(d)) {
+                    out.reads.insert(d.pc, Read::Unknown);
+                }
             }
             return out;
         };
@@ -805,7 +842,7 @@ pub fn analyze(insts: &[Decoded]) -> UpperLanes {
             // unreachable: never runs
             continue;
         };
-        if let Some((r, slot)) = classify(d, st) {
+        if let Some((r, slot)) = classify(d, st, wave64) {
             if let (Read::Shadow, Some(s)) = (r, slot) {
                 out.shadows.insert(s);
             }
@@ -978,5 +1015,41 @@ mod tests {
         // both paths the same constant (or nothing): the constant
         let r = reads(&[("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", 4)], None), WWM, MASK, SEED, RESTORE, READ32]);
         assert_eq!(r, vec![Read::Const(u32::MAX)]);
+    }
+
+    #[test]
+    fn wave32_spill_slots_mask_lane_and_clear_on_overwrite() {
+        let wl = |lane: u64, s: u64| -> I {
+            let f: &'static [(&'static str, u64)] = Box::leak(vec![("VDST", 96), ("SRC0", s), ("SRC1", 128 + lane)].into_boxed_slice());
+            ("V_WRITELANE_B32", "ENC_VOP3", f, None)
+        };
+        let rl = |lane: u64| -> I {
+            let f: &'static [(&'static str, u64)] = Box::leak(vec![("VDST", 20), ("SRC0", V + 96), ("SRC1", 128 + lane)].into_boxed_slice());
+            ("V_READLANE_B32", "ENC_VOP3", f, None)
+        };
+        // lane 37 wraps to 5 and lane 40 wraps to 8 in wave32; lane 9 was never written
+        let p = program(&[
+            wl(5, 20),
+            wl(40, 21),
+            rl(37),
+            rl(8),
+            rl(9),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 96), ("SRC0", 20)], None),
+            rl(5),
+            wl(5, 20),
+            ("V_WRITELANE_B32", "ENC_VOP3", &[("VDST", 96), ("SRC0", 21), ("SRC1", 2)], None),
+            rl(5),
+        ]);
+        let a = analyze_for(&p, false);
+        let r: Vec<Read> = p.iter().filter_map(|d| a.reads.get(&d.pc).copied()).collect();
+        assert_eq!(r, vec![Read::Shadow, Read::Shadow]);
+        assert_eq!(a.shadows, BTreeSet::from([(96, 5), (96, 8)]));
+        // one-sided branch write does not prove a spill slot at the join
+        let branch = program(&[
+            ("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", 2)], None),
+            wl(5, 20),
+            rl(5),
+        ]);
+        assert!(analyze_for(&branch, false).reads.is_empty());
     }
 }
