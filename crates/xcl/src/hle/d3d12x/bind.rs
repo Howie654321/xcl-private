@@ -6159,14 +6159,18 @@ mod tests {
 
     #[test]
     fn another_thread_takes_an_owned_state_without_losing_a_change() {
+        // (one at a time with the WARP tests, and few takes – each interrupts every core,
+        // FlushProcessWriteBuffers: a thousand of them, alongside, made those tests' fence waits
+        // lose their reclaim to other tests now and then)
+        let _warp_guard = lock_warp_tests();
         let key = Box::new(0u8);
         let list = (&*key as *const u8) as usize;
         reset(list as *mut c_void, 0, 0);
-        const N: u64 = 20_000;
+        const N: u64 = 5_000;
         // a read, a pause and a write: two threads in at once lose changes
         let add = |st: &mut State| {
             let v = st.scratch_used;
-            for _ in 0..50 {
+            for _ in 0..300 {
                 std::hint::spin_loop();
             }
             st.scratch_used = v + 1;
@@ -6183,7 +6187,7 @@ mod tests {
             // the owner, owning it again and again
             go.wait();
             for k in 0..N {
-                if k % 20 == 0 {
+                if k % 10 == 0 {
                     with_entry(list, |entry| entry.state.own());
                 }
                 with(list as *mut c_void, add);
