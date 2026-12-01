@@ -11,8 +11,8 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -826,9 +826,160 @@ impl<T> FreePool<T> {
 
 const STATE_SHARDS: usize = 64;
 
+/// A thread that may own lists' states (`StateLock`): the states it is in by the fast way now, at
+/// most `INSIDE` at once (calls in calls). Only that thread writes them (plain stores); a thread
+/// taking a list from it reads them.
+struct Me {
+    inside: [AtomicUsize; INSIDE],
+}
+
+const INSIDE: usize = 4;
+
+thread_local! {
+    static ME: &'static Me = Box::leak(Box::new(Me { inside: [const { AtomicUsize::new(0) }; INSIDE] }));
+    /// how many of `ME.inside` are in use
+    static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn me() -> &'static Me {
+    ME.with(|m| *m)
+}
+
+/// A list's `State`, behind a lock – and a way in without it for the thread recording the list
+/// (`owner`, from its Reset to its Close): every hook of a draw looks at the list's state, and a
+/// lock is a locked instruction, of which the first after a driver call waits for the driver's
+/// writes to drain (about 100 ns a draw; draws then took twice as long as without).
+///
+/// The owner goes in with plain stores and loads: it notes the state in its `Me`, and checks that
+/// it still owns it. Any other thread takes the lock, and before it looks at the state takes it
+/// from the owner (`take_from_owner`): it clears `owner`, makes every core's stores visible
+/// (`FlushProcessWriteBuffers`, so an owner's note made before it read `owner` is seen) and waits
+/// until the owner is out. An owner that read `owner` after that sees it cleared and takes the
+/// lock. (The two sides of a Dekker lock with an asymmetric fence: the rare side pays it.)
+struct StateLock {
+    lock: Mutex<()>,
+    state: std::cell::UnsafeCell<State>,
+    /// the owner's `Me` (its address; 0: none)
+    owner: AtomicUsize,
+}
+
+// SAFETY: the state is reached under `lock`, or by its owner while no other thread is in it
+// (above); `State` is sent between threads as it was in a Mutex
+unsafe impl Sync for StateLock {}
+
+struct StateGuard<'a> {
+    lock: &'a StateLock,
+    _held: std::sync::MutexGuard<'a, ()>,
+}
+
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        // SAFETY: the lock is held and no owner is in (`take_from_owner`)
+        unsafe { &*self.lock.state.get() }
+    }
+}
+
+impl std::ops::DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        // SAFETY: as `deref`
+        unsafe { &mut *self.lock.state.get() }
+    }
+}
+
+impl StateLock {
+    fn new(state: State) -> Self {
+        Self { lock: Mutex::new(()), state: std::cell::UnsafeCell::new(state), owner: AtomicUsize::new(0) }
+    }
+
+    fn lock(&self) -> StateGuard<'_> {
+        let held = self.lock.lock().unwrap();
+        self.take_from_owner();
+        StateGuard { lock: self, _held: held }
+    }
+
+    #[cfg(test)]
+    fn try_lock(&self) -> Option<StateGuard<'_>> {
+        let held = self.lock.try_lock().ok()?;
+        self.take_from_owner();
+        Some(StateGuard { lock: self, _held: held })
+    }
+
+    /// (with `lock` held) An owner other than this thread owns the state no more, and is out.
+    fn take_from_owner(&self) {
+        let owner = self.owner.load(Ordering::Acquire);
+        if owner == 0 || owner == me() as *const Me as usize {
+            return;
+        }
+        self.owner.store(0, Ordering::SeqCst);
+        unsafe { windows_sys::Win32::System::Threading::FlushProcessWriteBuffers() };
+        // SAFETY: a `Me` is never freed
+        let owner = unsafe { &*(owner as *const Me) };
+        let at = self as *const StateLock as usize;
+        let mut spins = 0u32;
+        while owner.inside.iter().any(|s| s.load(Ordering::Acquire) == at) {
+            if spins < 100 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+            spins += 1;
+        }
+    }
+
+    /// This thread records the list: it goes in by the fast way until `disown`.
+    fn own(&self) {
+        let _held = self.lock();
+        self.owner.store(me() as *const Me as usize, Ordering::Release);
+    }
+
+    /// This thread recorded the list (its Close): others go in without taking it from this one.
+    fn disown(&self) {
+        let _held = self.lock();
+        if self.owner.load(Ordering::Relaxed) == me() as *const Me as usize {
+            self.owner.store(0, Ordering::Release);
+        }
+    }
+
+    /// `f` with the state, by the fast way when this thread owns it (None: it does not; `f` is
+    /// given back).
+    fn fast<R, F: FnOnce(&mut State) -> R>(&self, f: F) -> Result<R, F> {
+        let me = me();
+        let mine = me as *const Me as usize;
+        if self.owner.load(Ordering::Relaxed) != mine {
+            return Err(f);
+        }
+        let depth = DEPTH.with(|d| d.get());
+        if depth == INSIDE {
+            return Err(f);
+        }
+        struct Out(&'static Me, usize);
+        impl Drop for Out {
+            fn drop(&mut self) {
+                self.0.inside[self.1].store(0, Ordering::Release);
+                DEPTH.with(|d| d.set(self.1));
+            }
+        }
+        me.inside[depth].store(self as *const StateLock as usize, Ordering::Relaxed);
+        DEPTH.with(|d| d.set(depth + 1));
+        let out = Out(me, depth);
+        // the note before the check below (the CPU may still read before its store is seen: a
+        // taker's FlushProcessWriteBuffers makes it seen)
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        if self.owner.load(Ordering::Relaxed) != mine {
+            drop(out);
+            return Err(f);
+        }
+        // SAFETY: owned and noted: no other thread is in (`take_from_owner` waits for the note)
+        let r = f(unsafe { &mut *self.state.get() });
+        drop(out);
+        Ok(r)
+    }
+}
+
 struct BindEntry {
     live: AtomicBool,
-    state: Mutex<State>,
+    state: StateLock,
     /// bumped whenever XCL itself changes the PC list's graphics root signature or arguments
     /// (`note_graphics_roots_changed`), outside `state`'s lock: `bind_title_root_args` then binds
     /// the title's again in full
@@ -837,7 +988,7 @@ struct BindEntry {
 
 impl Default for BindEntry {
     fn default() -> Self {
-        Self { live: AtomicBool::new(true), state: Mutex::new(State::default()), gfx_epoch: AtomicU64::new(0) }
+        Self { live: AtomicBool::new(true), state: StateLock::new(State::default()), gfx_epoch: AtomicU64::new(0) }
     }
 }
 
@@ -845,52 +996,72 @@ impl Default for BindEntry {
 /// pipeline's, a two-pass stage's, a bundle's): what `bind_title_root_args` left on the PC list
 /// is gone. Takes no state lock.
 pub(super) fn note_graphics_roots_changed(list: *mut c_void) {
-    state_entry(list as usize).gfx_epoch.fetch_add(1, Ordering::AcqRel);
+    with_entry(list as usize, |entry| entry.gfx_epoch.fetch_add(1, Ordering::AcqRel));
 }
 
 const STATE_CACHE_ENTRIES: usize = 4;
 
+/// A thread's last lists' entries, held (not weakly: a lookup then takes no reference count, which
+/// is a locked instruction, two a lookup, several lookups a draw). A removed list's entry is
+/// emptied (`take_state`) and not live, and leaves the cache at its next lookup.
 struct BindStateCache {
-    entries: [Option<(usize, Weak<BindEntry>)>; STATE_CACHE_ENTRIES],
+    entries: [Option<(usize, Arc<BindEntry>)>; STATE_CACHE_ENTRIES],
     next: usize,
+    /// `with_entry` calls running on this thread: an entry leaving the cache meanwhile is kept in
+    /// `parked` until the outermost ends (one of them may be using it)
+    pinned: usize,
+    parked: Vec<Arc<BindEntry>>,
 }
 
 impl BindStateCache {
-    fn get(&mut self, key: usize) -> Option<Arc<BindEntry>> {
-        for slot in &mut self.entries {
-            let Some((cached_key, cached)) = slot else { continue };
+    const fn new() -> Self {
+        Self { entries: [const { None }; STATE_CACHE_ENTRIES], next: 0, pinned: 0, parked: Vec::new() }
+    }
+
+    /// The live entry of `key` (valid while this cache holds it, or parks it)
+    fn get(&mut self, key: usize) -> Option<*const BindEntry> {
+        for k in 0..STATE_CACHE_ENTRIES {
+            let Some((cached_key, cached)) = &self.entries[k] else { continue };
             if *cached_key != key {
                 continue;
             }
-            let entry = cached.upgrade();
-            if entry.as_ref().is_some_and(|entry| entry.live.load(Ordering::Acquire)) {
-                return entry;
+            if cached.live.load(Ordering::Acquire) {
+                return Some(Arc::as_ptr(cached));
             }
-            *slot = None;
+            let old = self.entries[k].take();
+            self.retire(old);
             return None;
         }
         None
     }
 
-    fn insert(&mut self, key: usize, entry: &Arc<BindEntry>) {
-        if let Some(slot) = self.entries.iter_mut().find(|slot| slot.as_ref().is_some_and(|(cached, _)| *cached == key)) {
-            *slot = Some((key, Arc::downgrade(entry)));
-            return;
+    fn retire(&mut self, old: Option<(usize, Arc<BindEntry>)>) {
+        if let Some((_, entry)) = old {
+            if self.pinned > 0 {
+                self.parked.push(entry);
+            }
         }
-        if let Some(slot) = self.entries.iter_mut().find(|slot| slot.is_none()) {
-            *slot = Some((key, Arc::downgrade(entry)));
-            return;
-        }
-        self.entries[self.next] = Some((key, Arc::downgrade(entry)));
-        self.next = (self.next + 1) % STATE_CACHE_ENTRIES;
+    }
+
+    fn insert(&mut self, key: usize, entry: &Arc<BindEntry>) -> *const BindEntry {
+        let k = self
+            .entries
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|(cached, _)| *cached == key))
+            .or_else(|| self.entries.iter().position(|slot| slot.is_none()))
+            .unwrap_or_else(|| {
+                let k = self.next;
+                self.next = (self.next + 1) % STATE_CACHE_ENTRIES;
+                k
+            });
+        let old = self.entries[k].replace((key, entry.clone()));
+        self.retire(old);
+        Arc::as_ptr(entry)
     }
 }
 
 thread_local! {
-    static STATE_CACHE: RefCell<BindStateCache> = const { RefCell::new(BindStateCache {
-        entries: [const { None }; STATE_CACHE_ENTRIES],
-        next: 0,
-    }) };
+    static STATE_CACHE: RefCell<BindStateCache> = const { RefCell::new(BindStateCache::new()) };
 }
 
 struct BindStateRegistry {
@@ -945,13 +1116,34 @@ fn state_shard_index(key: usize) -> usize {
 
 static STATES: BindStateRegistry = BindStateRegistry::new();
 
-fn state_entry(key: usize) -> Arc<BindEntry> {
-    if let Some(entry) = STATE_CACHE.with(|cache| cache.borrow_mut().get(key)) {
-        return entry;
+/// `f` with the entry of list `key` (made if there is none), through this thread's cache.
+fn with_entry<R>(key: usize, f: impl FnOnce(&BindEntry) -> R) -> R {
+    struct Unpin;
+    impl Drop for Unpin {
+        fn drop(&mut self) {
+            let parked = STATE_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                cache.pinned -= 1;
+                if cache.pinned == 0 { std::mem::take(&mut cache.parked) } else { Vec::new() }
+            });
+            drop(parked);
+        }
     }
-    let entry = STATES.get_or_insert(key);
-    STATE_CACHE.with(|cache| cache.borrow_mut().insert(key, &entry));
-    entry
+    let entry = STATE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let entry = match cache.get(key) {
+            Some(entry) => entry,
+            None => {
+                let entry = STATES.get_or_insert(key);
+                cache.insert(key, &entry)
+            }
+        };
+        cache.pinned += 1;
+        entry
+    });
+    let _unpin = Unpin;
+    // SAFETY: the cache holds the entry, or parks it while a `with_entry` runs on this thread
+    f(unsafe { &*entry })
 }
 
 /// One thread's draws / dispatches of console code: with a translated pipeline, skipped, with a
@@ -1011,14 +1203,23 @@ fn count(k: usize) {
 }
 
 fn with<R>(list: *mut c_void, f: impl FnOnce(&mut State) -> R) -> R {
+    let mut f = Some(f);
     loop {
-        let entry = state_entry(list as usize);
-        let mut state = entry.state.lock().unwrap();
-        if !entry.live.load(Ordering::Acquire) {
-            drop(state);
-            continue;
+        let done = with_entry(list as usize, |entry| {
+            // (an owned state is live: a list let go is taken from its owner first, `take_state`)
+            let f = match entry.state.fast(f.take().unwrap()) {
+                Ok(r) => return Some(r),
+                Err(f) => f,
+            };
+            let mut state = entry.state.lock();
+            if !entry.live.load(Ordering::Acquire) {
+                return None;
+            }
+            Some(f(&mut state))
+        });
+        if let Some(r) = done {
+            return r;
         }
-        return f(&mut state);
     }
 }
 
@@ -1053,7 +1254,7 @@ impl BindStateBench {
         for (worker, &list) in lists.iter().enumerate() {
             let entry = Arc::new(BindEntry {
                 live: AtomicBool::new(true),
-                state: Mutex::new(State {
+                state: StateLock::new(State {
                     pso: worker + 1,
                     resolution: Some(resolutions[worker].retained_resolution()),
                     ..Default::default()
@@ -1151,6 +1352,14 @@ fn install_reset(
     console_list::hold_until_reset(old, blocks);
     retire_recording_res(old, res_bufs, res_marks, res_untracked);
     drop(old_resolution);
+    // the thread that resets the list records it: its hooks go in without the lock (`StateLock`)
+    with_entry(list as usize, |entry| entry.state.own());
+}
+
+/// The list's recording ended (its Close): other threads look at its state without taking it
+/// from this one.
+pub(super) fn recording_closed(list: *mut c_void) {
+    with_entry(list as usize, |entry| entry.state.disown());
 }
 
 impl State {
@@ -1325,7 +1534,7 @@ pub(super) fn install_prepared_split(prepared: PreparedSplit) {
     let PreparedSplit { to, allocator, layout, args, layout_gfx, args_gfx, rs_gfx, pc_args_gfx, pso, resolution, heaps } = prepared;
     let entry = STATES.get(to).expect("prepared split destination state");
     let old_resolution = {
-        let mut s = entry.state.lock().unwrap();
+        let mut s = entry.state.lock();
         debug_assert_eq!(s.allocator, 0);
         debug_assert!(s.uma.is_empty());
         s.allocator = allocator;
@@ -1477,7 +1686,7 @@ pub(super) fn forget(list: *mut c_void) {
 
 fn take_state(list: usize) -> Option<State> {
     let entry = STATES.remove(list)?;
-    let state = std::mem::take(&mut *entry.state.lock().unwrap());
+    let state = std::mem::take(&mut *entry.state.lock());
     Some(state)
 }
 
@@ -1809,7 +2018,7 @@ impl PcRootSnapshot {
 /// nothing of its own since), only the arguments the title set since; else the root signature
 /// and all of them. False: no root signature to bind (`bind_root_signature`).
 unsafe fn bind_title_root_args(this: *mut c_void, list: &ID3D12GraphicsCommandList) -> bool {
-    let epoch = state_entry(this as usize).gfx_epoch.load(Ordering::Acquire);
+    let epoch = with_entry(this as usize, |entry| entry.gfx_epoch.load(Ordering::Acquire));
     let mut snapshot = PcRootSnapshot::new();
     let (rs, full) = with(this, |s| {
         let full = s.pc_applied != Some((epoch, s.rs_gfx));
@@ -5666,7 +5875,7 @@ pub(super) fn counts_snapshot() -> [u64; 5] {
 #[cfg(test)]
 pub(super) fn tracked_pso(list: *mut c_void) -> usize {
     let Some(entry) = STATES.get(list as usize) else { return 0 };
-    let pso = entry.state.lock().unwrap().pso;
+    let pso = entry.state.lock().pso;
     pso
 }
 
@@ -5679,7 +5888,7 @@ fn state_locks_available_for_test(list: usize) -> bool {
     let entry = shard.as_ref().and_then(|states| states.get(&list)).cloned();
     drop(shard);
     let Some(entry) = entry else { return true };
-    let available = entry.state.try_lock().is_ok();
+    let available = entry.state.try_lock().is_some();
     available
 }
 
@@ -5788,7 +5997,7 @@ mod tests {
             .expect("allocator did not provide two keys in one shard");
         let first_entry = STATES.get_or_insert(first);
         drop(STATES.get_or_insert(second));
-        let state = first_entry.state.lock().unwrap();
+        let state = first_entry.state.lock();
         let (sent, received) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             with(second as *mut c_void, |state| state.pso = 0x7E57_D201);
@@ -5811,9 +6020,77 @@ mod tests {
         reset(list, 0, 0x7E57_D212);
         let new = STATES.get(list as usize).unwrap();
         assert!(!Arc::ptr_eq(&old, &new));
-        old.state.lock().unwrap().pso = 0x7E57_D213;
+        old.state.lock().pso = 0x7E57_D213;
         assert_eq!(tracked_pso(list), 0x7E57_D212, "orphaned state changed the replacement");
         forget(list);
+    }
+
+    #[test]
+    fn the_recording_thread_goes_in_without_the_lock_until_close() {
+        let key = Box::new(0u8);
+        let list = (&*key as *const u8) as *mut c_void;
+        reset(list, 0, 0x7E57_D2A1);
+        let entry = STATES.get(list as usize).unwrap();
+        // owned: a call in takes no lock (the lock is free to another while it runs)
+        with(list, |s| {
+            assert_eq!(s.pso, 0x7E57_D2A1);
+            assert!(entry.state.lock.try_lock().is_ok(), "the owner took the lock");
+        });
+        recording_closed(list);
+        assert_eq!(entry.state.owner.load(Ordering::Relaxed), 0);
+        with(list, |_| assert!(entry.state.lock.try_lock().is_err(), "a closed list's state was reached without its lock"));
+        forget(list);
+    }
+
+    #[test]
+    fn another_thread_takes_an_owned_state_without_losing_a_change() {
+        let key = Box::new(0u8);
+        let list = (&*key as *const u8) as usize;
+        reset(list as *mut c_void, 0, 0);
+        const N: u64 = 20_000;
+        // a read, a pause and a write: two threads in at once lose changes
+        let add = |st: &mut State| {
+            let v = st.scratch_used;
+            for _ in 0..50 {
+                std::hint::spin_loop();
+            }
+            st.scratch_used = v + 1;
+        };
+        let go = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            // another thread (the lock, taking the state from the owner each time it owns it again)
+            s.spawn(|| {
+                go.wait();
+                for _ in 0..N {
+                    with(list as *mut c_void, add);
+                }
+            });
+            // the owner, owning it again and again
+            go.wait();
+            for k in 0..N {
+                if k % 20 == 0 {
+                    with_entry(list, |entry| entry.state.own());
+                }
+                with(list as *mut c_void, add);
+            }
+        });
+        assert_eq!(with(list as *mut c_void, |st| st.scratch_used), 2 * N);
+        forget(list as *mut c_void);
+    }
+
+    #[test]
+    fn a_list_let_go_while_owned_is_taken_from_its_owner() {
+        let key = Box::new(0u8);
+        let list = (&*key as *const u8) as usize;
+        reset(list as *mut c_void, 0, 0x7E57_D2B1);
+        let old = STATES.get(list).unwrap();
+        // let go on another thread while this one owns it
+        std::thread::spawn(move || forget(list as *mut c_void)).join().unwrap();
+        assert_eq!(old.state.owner.load(Ordering::Relaxed), 0);
+        assert!(!old.live.load(Ordering::Relaxed));
+        // this thread's next call finds a fresh state, not the old one
+        assert_eq!(with(list as *mut c_void, |s| s.pso), 0);
+        forget(list as *mut c_void);
     }
 
     #[test]
@@ -5841,18 +6118,18 @@ mod tests {
 
     #[test]
     fn tls_cache_keeps_four_entries() {
-        let mut cache = BindStateCache { entries: [const { None }; STATE_CACHE_ENTRIES], next: 0 };
+        let mut cache = BindStateCache::new();
         let entries = (0..=STATE_CACHE_ENTRIES).map(|_| Arc::new(BindEntry::default())).collect::<Vec<_>>();
         for (key, entry) in entries.iter().take(STATE_CACHE_ENTRIES).enumerate() {
             cache.insert(key, entry);
         }
         for key in 0..STATE_CACHE_ENTRIES {
-            assert!(Arc::ptr_eq(&cache.get(key).unwrap(), &entries[key]));
+            assert!(std::ptr::eq(cache.get(key).unwrap(), Arc::as_ptr(&entries[key])));
         }
         cache.insert(STATE_CACHE_ENTRIES, &entries[STATE_CACHE_ENTRIES]);
         assert!(cache.get(0).is_none(), "FIFO cache did not evict its oldest entry");
         for key in 1..=STATE_CACHE_ENTRIES {
-            assert!(Arc::ptr_eq(&cache.get(key).unwrap(), &entries[key]));
+            assert!(std::ptr::eq(cache.get(key).unwrap(), Arc::as_ptr(&entries[key])));
         }
     }
 
@@ -6247,7 +6524,7 @@ void main(uint t : SV_GroupIndex) {
         pso_async::pipeline_resolution_for_test(original, move || {
             assert!(state_locks_available_for_test(list), "pipeline resolution dropped under bind-state locks");
             let entry = entry.upgrade().expect("old bind entry disappeared before its resolution");
-            assert!(entry.state.try_lock().is_ok(), "pipeline resolution dropped under its old entry lock");
+            assert!(entry.state.try_lock().is_some(), "pipeline resolution dropped under its old entry lock");
             dropped.store(true, Ordering::Release);
         })
     }

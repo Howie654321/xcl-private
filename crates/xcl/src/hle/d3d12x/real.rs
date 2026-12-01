@@ -4277,6 +4277,7 @@ unsafe extern "system" fn cl_close(this: *mut c_void) -> HRESULT {
     let f: RefFn = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12GraphicsCommandList", "Close")));
     let hr = f(this) as HRESULT;
     preserve_vtable(this, ext);
+    super::bind::recording_closed(this);
     if hr >= 0
         && !super::title_textures::is_own_work()
         && !super::present::presenting()
