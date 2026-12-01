@@ -19,6 +19,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use super::console_list::{self, Layout, Param};
 
+mod nonlocal;
+
 #[derive(Default)]
 struct State {
     layout: Option<Arc<Layout>>,
@@ -114,6 +116,7 @@ static TWO_PASS_LIST_COUNT: AtomicU64 = AtomicU64::new(0);
 static TWO_PASS_LISTS: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
 static FENCED_RES: Mutex<VecDeque<FencedBatch>> = Mutex::new(VecDeque::new());
 static FENCED_BYTES: AtomicU64 = AtomicU64::new(0);
+static FENCED_NONLOCAL_BYTES: AtomicU64 = AtomicU64::new(0);
 /// `reclaim_fenced` calls that reclaimed something: a wait (`wait_oldest_fenced_until`) counts
 /// one by another thread as its progress
 static RECLAIMS: AtomicU64 = AtomicU64::new(0);
@@ -121,6 +124,7 @@ static RECLAIMS: AtomicU64 = AtomicU64::new(0);
 /// Two-pass buffers left by a retired recording, waiting on the GPU fence mark(s) from the
 /// submit(s) of that command list before returning to `FREE_RES`.
 struct FencedBatch {
+    nonlocal_bytes: u64,
     marks: Vec<(ID3D12Fence, u64)>,
     bytes: u64,
     bufs: Vec<TwoPassBuf>,
@@ -230,6 +234,7 @@ struct TwoPassBuf {
     res: ID3D12Resource,
     bytes: u64,
     dev: usize,
+    nonlocal: Option<nonlocal::Credit>,
 }
 
 impl TwoPassBuf {
@@ -273,7 +278,7 @@ impl TwoPassBuf {
             }
         };
         note_two_pass(TP_MADE);
-        Ok(Some(TwoPassBuf { res, bytes, dev: dev.as_raw() as usize }))
+        Ok(Some(TwoPassBuf { res, bytes, dev: dev.as_raw() as usize, nonlocal: None }))
     }
 }
 
@@ -347,8 +352,10 @@ fn reserve(alive: &AtomicU64, bytes: u64, cap: u64) -> bool {
 
 impl Drop for TwoPassBuf {
     fn drop(&mut self) {
-        TWO_PASS[TP_ALIVE].fetch_sub(self.bytes, Ordering::Relaxed);
-        note_two_pass(TP_GONE);
+        if self.nonlocal.is_none() {
+            TWO_PASS[TP_ALIVE].fetch_sub(self.bytes, Ordering::Relaxed);
+            note_two_pass(TP_GONE);
+        }
     }
 }
 
@@ -394,12 +401,13 @@ fn note_two_pass_add(k: usize, delta: u64) {
     // (what waits for allocator resets, and for time: bytes that stay there hold the cap; tried
     // only, as `FREE_RES`)
     let Ok(held) = ALLOC_RES.try_lock() else { return };
-    let held_bytes: u64 = held.as_ref().map_or(0, |m| m.values().flatten().map(|b| b.bytes).sum());
+    let held_bytes: u64 = held.as_ref().map_or(0, |m| m.values().flatten().filter(|b| b.nonlocal.is_none()).map(|b| b.bytes).sum());
     drop(held);
     let Ok(unknown) = UNKNOWN_RES.try_lock() else { return };
     let unknown_bytes = unknown.bytes;
     drop(unknown);
-    let fenced_bytes = FENCED_BYTES.load(Ordering::Relaxed);
+    let fenced_nonlocal = FENCED_NONLOCAL_BYTES.load(Ordering::Relaxed);
+    let fenced_bytes = FENCED_BYTES.load(Ordering::Relaxed).saturating_sub(fenced_nonlocal);
     if LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
         return;
     }
@@ -415,6 +423,7 @@ fn note_two_pass_add(k: usize, delta: u64) {
         unknown_bytes >> 20,
         two_pass_cap() >> 20
     );
+    nonlocal::report(fenced_nonlocal);
 }
 
 fn hold_res_until_reset(allocator: usize, mut bufs: Vec<TwoPassBuf>) {
@@ -445,7 +454,8 @@ fn put_free_bufs(bufs: Vec<TwoPassBuf>) {
         let now = std::time::Instant::now();
         let mut gone = free.take_idle(now, FREE_RES_IDLE);
         for b in bufs {
-            gone.extend(free.put(now, b.bytes, b.dev, b));
+            if b.nonlocal.is_some() { gone.push(b); }
+            else { gone.extend(free.put(now, b.bytes, b.dev, b)); }
         }
         gone
     };
@@ -496,7 +506,8 @@ fn wait_oldest_fenced_until(deadline: std::time::Instant) -> WaitStep {
     let reclaimed_elsewhere = || RECLAIMS.load(Ordering::Acquire) != reclaims;
     let marks = {
         let fenced = FENCED_RES.lock().unwrap();
-        let Some(oldest) = fenced.iter().find(|b| !b.marks.iter().any(|(f, v)| unsafe { fence_state(f, *v) == FenceState::Removed })) else {
+        let Some(oldest) = fenced.iter().find(|b| b.bytes > b.nonlocal_bytes
+            && !b.marks.iter().any(|(f, v)| unsafe { fence_state(f, *v) == FenceState::Removed })) else {
             return WaitStep::Stopped;
         };
         oldest.marks.clone()
@@ -643,11 +654,14 @@ fn retire_recording_res(allocator: usize, bufs: Vec<TwoPassBuf>, marks: Vec<(usi
             put_free_bufs(bufs);
             return;
         }
-        let bytes: u64 = bufs.iter().map(|b| b.bytes).sum();
+        let (bytes, nonlocal_bytes) = bufs.iter().fold((0, 0), |(total, nonlocal), b| {
+            (total + b.bytes, nonlocal + if b.nonlocal.is_some() { b.bytes } else { 0 })
+        });
         let mut fenced = FENCED_RES.lock().unwrap();
-        fenced.push_back(FencedBatch { marks, bytes, bufs });
+        fenced.push_back(FencedBatch { marks, bytes, nonlocal_bytes, bufs });
         #[cfg(test)]
         tests::observe_fenced_batch_publication();
+        if nonlocal_bytes != 0 { FENCED_NONLOCAL_BYTES.fetch_add(nonlocal_bytes, Ordering::Release); }
         FENCED_BYTES.fetch_add(bytes, Ordering::Release);
         return;
     }
@@ -660,6 +674,7 @@ fn reclaim_fenced() -> u64 {
     }
     let mut reclaimed_bufs = Vec::new();
     let mut reclaimed = 0u64;
+    let mut nonlocal = 0u64;
     {
         let mut fenced = FENCED_RES.lock().unwrap();
         let mut i = 0;
@@ -668,6 +683,7 @@ fn reclaim_fenced() -> u64 {
             if done {
                 let batch = fenced.remove(i).unwrap();
                 reclaimed += batch.bytes;
+                nonlocal += batch.nonlocal_bytes;
                 reclaimed_bufs.extend(batch.bufs);
             } else {
                 i += 1;
@@ -675,12 +691,15 @@ fn reclaim_fenced() -> u64 {
         }
         if reclaimed > 0 {
             FENCED_BYTES.fetch_sub(reclaimed, Ordering::Release);
+        }
+        if nonlocal != 0 { FENCED_NONLOCAL_BYTES.fetch_sub(nonlocal, Ordering::Release); }
+        if reclaimed > nonlocal {
             WAIT_BACKOFF_UNTIL_MS.store(0, Ordering::Release);
             RECLAIMS.fetch_add(1, Ordering::Release);
         }
     }
     put_free_bufs(reclaimed_bufs);
-    reclaimed
+    reclaimed - nonlocal
 }
 
 pub(super) fn release_allocator_res(allocator: usize) {
@@ -2270,6 +2289,10 @@ unsafe fn emit_uav_and_transition(list: &ID3D12GraphicsCommandList, uav: Option<
 }
 
 unsafe fn default_uav_buffer(dev: &ID3D12Device, bytes: u64, what: &str) -> Result<ID3D12Resource, String> {
+    uav_buffer(dev, bytes, what, &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() })
+}
+
+unsafe fn uav_buffer(dev: &ID3D12Device, bytes: u64, what: &str, heap: &D3D12_HEAP_PROPERTIES) -> Result<ID3D12Resource, String> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Alignment: 0,
@@ -2284,7 +2307,7 @@ unsafe fn default_uav_buffer(dev: &ID3D12Device, bytes: u64, what: &str) -> Resu
     };
     let mut res: Option<ID3D12Resource> = None;
     dev.CreateCommittedResource(
-        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        heap,
         D3D12_HEAP_FLAG_NONE,
         &desc,
         D3D12_RESOURCE_STATE_COMMON,
@@ -2439,17 +2462,17 @@ unsafe fn run_two_pass_plan(
 /// `Halves` (with `two_pass_batch`) when twice the buffer the draw would have had whole fits
 /// `RECORD_MAX` and the two-pass buffers without waiting, shrinking, or refusing: each half
 /// holds what the whole one would.
-unsafe fn records_for(this: *mut c_void, need: u64, min_fit: u64, batch: bool) -> Result<(ID3D12Resource, u64, u64, Records), String> {
-    records_for_with_cap(this, need, min_fit, batch, two_pass_cap())
+unsafe fn records_for(this: *mut c_void, need: u64, min_fit: u64, batch: bool, pending: &mut Option<TwoPassBuf>) -> Result<(ID3D12Resource, u64, u64, Records), String> {
+    records_for_with_cap(this, need, min_fit, batch, two_pass_cap(), pending)
 }
 
-unsafe fn records_for_with_cap(this: *mut c_void, need: u64, min_fit: u64, batch: bool, budget_cap: u64) -> Result<(ID3D12Resource, u64, u64, Records), String> {
+unsafe fn records_for_with_cap(this: *mut c_void, need: u64, min_fit: u64, batch: bool, budget_cap: u64, pending: &mut Option<TwoPassBuf>) -> Result<(ID3D12Resource, u64, u64, Records), String> {
     if let Some(both) = halves_bytes(need, batch) {
         if let Some((buf, va, cap)) = try_ensure_res_buffer_exact_with_cap(this, both, budget_cap)? {
             return Ok((buf, va, cap / 2, Records::Halves));
         }
     }
-    let (buf, va, cap) = ensure_res_buffer_with_cap(this, need, min_fit, budget_cap)?;
+    let (buf, va, cap) = ensure_res_buffer_with_cap(this, need, min_fit, budget_cap, !batch, pending)?;
     Ok((buf, va, cap, Records::Whole))
 }
 
@@ -3517,7 +3540,7 @@ unsafe fn try_ensure_res_buffer_exact_with_cap(this: *mut c_void, need_bytes: u6
 
 /// The record buffer of this list for `need_bytes` (shrinking to `min_fit_bytes` if the cap is
 /// full after waiting on in-flight fences): buffer, address, bytes.
-unsafe fn ensure_res_buffer_with_cap(this: *mut c_void, need_bytes: u64, min_fit_bytes: u64, budget_cap: u64) -> Result<(ID3D12Resource, u64, u64), String> {
+unsafe fn ensure_res_buffer_with_cap(this: *mut c_void, need_bytes: u64, min_fit_bytes: u64, budget_cap: u64, immediate: bool, pending: &mut Option<TwoPassBuf>) -> Result<(ID3D12Resource, u64, u64), String> {
     let need = record_buffer_bytes(need_bytes);
     let existing = with(this, |s| s.res_buf.as_ref().map(|b| (b.res.clone(), b.bytes)));
     let existing_cap = existing.as_ref().map_or(0, |(_, c)| *c);
@@ -3536,6 +3559,15 @@ unsafe fn ensure_res_buffer_with_cap(this: *mut c_void, need_bytes: u64, min_fit
                     note_two_pass(TP_SHRUNK);
                     let va = buf.GetGPUVirtualAddress();
                     return Ok((buf, va, cur_cap));
+                }
+            }
+            // A missing mandatory draw takes its full requested capacity on L0. Keep it
+            // staged until this recording will actually reference the records.
+            if immediate {
+                if let Some(block) = nonlocal::mandatory(this, &dev, need, "two-pass record buffer") {
+                    let result = (block.res.clone(), block.res.GetGPUVirtualAddress(), block.bytes);
+                    *pending = Some(block);
+                    return Ok(result);
                 }
             }
             return Err(refuse_two_pass("two-pass res buffer", need, budget_cap));
@@ -3721,6 +3753,7 @@ struct ArgumentScratch {
     resource: ID3D12Resource,
     offset: u64,
     end: u64,
+    pending: Option<TwoPassBuf>,
 }
 
 /// Reserve the space before choosing a mesh record buffer. Advance the cursor only when
@@ -3733,7 +3766,7 @@ unsafe fn reserve_scratch_args(this: *mut c_void, dev: &ID3D12Device, bytes: u64
     if let Some(r) = with(this, |s| {
         let (resource, cap) = s.scratch.as_ref()?;
         let end = s.scratch_used + bytes;
-        (end <= *cap).then(|| ArgumentScratch { resource: resource.clone(), offset: s.scratch_used, end })
+        (end <= *cap).then(|| ArgumentScratch { resource: resource.clone(), offset: s.scratch_used, end, pending: None })
     }) {
         return Ok(r);
     }
@@ -3750,9 +3783,20 @@ unsafe fn reserve_scratch_args(this: *mut c_void, dev: &ID3D12Device, bytes: u64
     }
     let cap = two_pass_cap();
     let preferred_max = if immediate { size } else { remaining };
-    let block = acquire_two_pass_buf_with_cap(dev, size, preferred_max, remaining, "two-pass argument scratch", cap, FENCE_WAIT_LIMIT)?
-        .ok_or_else(|| refuse_two_pass("two-pass argument scratch", size, cap))?;
+    let Some(block) = acquire_two_pass_buf_with_cap(dev, size, preferred_max, remaining, "two-pass argument scratch", cap, FENCE_WAIT_LIMIT)? else {
+        if immediate && size == u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) {
+            if let Some(block) = nonlocal::mandatory(this, dev, size, "two-pass argument scratch") {
+                return Ok(ArgumentScratch { resource: block.res.clone(), offset: 0, end: bytes, pending: Some(block) });
+            }
+        }
+        return Err(refuse_two_pass("two-pass argument scratch", size, cap));
+    };
     let b = block.res.clone();
+    install_argument_block(this, block);
+    Ok(ArgumentScratch { resource: b, offset: 0, end: bytes, pending: None })
+}
+
+fn install_argument_block(this: *mut c_void, block: TwoPassBuf) {
     with(this, |s| {
         mark_two_pass_tracking(this, &mut s.res_untracked);
         s.scratch_taken += block.bytes;
@@ -3762,7 +3806,6 @@ unsafe fn reserve_scratch_args(this: *mut c_void, dev: &ID3D12Device, bytes: u64
         s.res_retired.push(block);
     });
     track_two_pass_list(this as usize);
-    Ok(ArgumentScratch { resource: b, offset: 0, end: bytes })
 }
 
 /// Both passes consumed this range on the recorded list. The transition orders their reads
@@ -3877,11 +3920,12 @@ unsafe fn prepare_scaled_args(
         }
         None => None,
     };
-    let ArgumentScratch { resource: dst, offset: dst_off, end } = scratch;
+    let ArgumentScratch { resource: dst, offset: dst_off, end, pending } = scratch;
     let consts: Vec<u8> = [max, stride, mesh_offset, split, cap, 0, 0, count_va.is_some() as u32, 0, fb_slot].iter().flat_map(|w| w.to_le_bytes()).collect();
     let p = with(this, |s| s.arena.take(u, consts.len(), 256, &mut s.uma)).ok_or("unified memory is full")?;
     std::ptr::copy_nonoverlapping(consts.as_ptr(), p, consts.len());
     let consts_va = super::real::uma_va_of(p as usize).ok_or("unified memory is not open on the GPU")?;
+    if let Some(block) = pending { install_argument_block(this, block); }
     with(this, |s| s.scratch_used = end);
     let views = scale_views(consts_va, fb_va, src_va, dst.GetGPUVirtualAddress() + dst_off, count_va);
     // (the pair is the device's for good: `scale_indirect_pipeline` keeps it)
@@ -3988,7 +4032,8 @@ pub(super) unsafe extern "system" fn dispatch_mesh(this: *mut c_void, x: u32, y:
         let need = (groups as u64).saturating_mul(record_bytes);
         super::gpu_times::before(this, pso, super::gpu_times::Kind::Mesh(tp.kind), [x, y, z], false);
         let run = (|| -> Result<(), String> {
-            let (res_buf, res_va, cap, records) = records_for(this, need, record_bytes, two_pass_batch())?;
+            let mut pending_record = None;
+            let (res_buf, res_va, cap, records) = records_for(this, need, record_bytes, two_pass_batch(), &mut pending_record)?;
             let n = groups.min(record_groups(cap, record_bytes, tp.mesh_groups_per_record));
             if n == 0 {
                 return Err(format!("a record of {record_bytes} B does not fit the record buffer"));
@@ -4026,6 +4071,7 @@ pub(super) unsafe extern "system" fn dispatch_mesh(this: *mut c_void, x: u32, y:
                 }
             }
             let plan = two_pass_plan(slices, records, with(this, |s| s.record_open));
+            if let Some(block) = pending_record { install_res_buffer(this, block); }
             run_two_pass_plan(this, list, &plan, &res_buf, res_va, cap, |slice, compute, va| {
                 let first = slice * n;
                 let count = n.min(draw_groups - first);
@@ -4264,7 +4310,8 @@ unsafe fn execute_indirect_snapshot(
                 // Reserve both hardware argument streams before the mesh records can fill the shared budget.
                 let scratch = reserve_scratch_args(this, dev, (commands as u64).saturating_mul(2), !batch)?;
                 let scratch_end = scratch.end;
-                let (res_buf, res_va, region, records) = records_for(this, indirect_record_need_hint(record_bytes, tp.mesh_groups_per_record, hint), record_bytes, batch)?;
+                let mut pending_record = None;
+                let (res_buf, res_va, region, records) = records_for(this, indirect_record_need_hint(record_bytes, tp.mesh_groups_per_record, hint), record_bytes, batch, &mut pending_record)?;
                 let cap = record_groups(region, record_bytes, tp.mesh_groups_per_record);
                 if cap == 0 {
                     return Err(format!("a record of {record_bytes} B does not fit the record buffer"));
@@ -4272,6 +4319,7 @@ unsafe fn execute_indirect_snapshot(
                 // the groups past the record buffer, and the commands past the count, are dropped
                 // on the GPU (`SCALE_ARGS_HLSL`)
                 let (scaled, at) = make_scaled_args_buffer(this, list, dev, scratch, src, count, max, msig.byte_stride, msig.mesh_offset, tp.mesh_groups_per_record, cap, batch, fb_va, fb_slot)?;
+                if let Some(block) = pending_record { install_res_buffer(this, block); }
                 if fb_slot != 0 {
                     let dk = dev.as_raw() as usize;
                     with(this, |s| s.fb_uses.push((dk, fb_slot, cap)));
@@ -9665,7 +9713,7 @@ void main(uint t : SV_GroupIndex) {
     }
 
     unsafe fn scratch_args(list: *mut c_void, dev: &ID3D12Device, bytes: u64) -> Result<(ID3D12Resource, u64), String> {
-        let ArgumentScratch { resource, offset, end } = reserve_scratch_args(list, dev, bytes, false)?;
+        let ArgumentScratch { resource, offset, end, .. } = reserve_scratch_args(list, dev, bytes, false)?;
         with(list, |s| s.scratch_used = end);
         Ok((resource, offset))
     }
@@ -9733,11 +9781,11 @@ void main(uint t : SV_GroupIndex) {
             return;
         }
         let dev = dev.unwrap();
-        gpu_two_pass_records(&dev, Records::Whole);
-        gpu_two_pass_records(&dev, Records::Halves);
+        gpu_two_pass_records(&dev, Records::Whole, None);
+        gpu_two_pass_records(&dev, Records::Halves, None);
     }
 
-    fn gpu_two_pass_records(dev: &ID3D12Device, records: Records) {
+    fn gpu_two_pass_records(dev: &ID3D12Device, records: Records, record_override: Option<&ID3D12Resource>) {
         use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
         let src = r#"
 #define RS "RootConstants(num32BitConstants=1, b0), UAV(u0), UAV(u1)"
@@ -9797,7 +9845,8 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
                 dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap();
                 r.unwrap()
             };
-            let (indirect, rec, out) = (buffer(256, true), buffer(256, false), buffer(1024, true));
+            let rec = record_override.cloned().unwrap_or_else(|| buffer(256, false));
+            let (indirect, out) = (buffer(256, true), buffer(1024, true));
             let map = |b: &ID3D12Resource| -> *mut u32 {
                 let mut p = std::ptr::null_mut();
                 b.Map(0, None, Some(&mut p)).unwrap();
@@ -10127,6 +10176,109 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
         assert!(!still_in_alloc, "submitted buffers must wait on their fence, not alloc1");
         assert!(early.is_none(), "incomplete fence must keep buffers out of FREE_RES");
         assert!(got.contains(&first_scratch_raw) && got.contains(&rec_raw), "fence completion reclaims both without allocator reset: got={got:?}");
+    }
+
+    #[test]
+    fn nonlocal_record_keeps_indirect_results_and_its_credit_until_fence_completion() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        let _guard = lock_warp_tests();
+        let mut dev: Option<ID3D12Device> = None;
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev) }.is_err() {
+            crate::gpu::recomp::runner::skip_test("no GPU");
+            return;
+        }
+        let dev = dev.unwrap();
+        let before = nonlocal::alive_bytes();
+        let bytes = u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+        let limit = before + bytes * 2;
+        let Some(record) = (unsafe { nonlocal::make(&dev, bytes, "two-pass record fixture", limit) }) else {
+            crate::gpu::recomp::runner::skip_test("no usable discrete nonlocal UAV or system headroom");
+            return;
+        };
+        assert_eq!(record.bytes, bytes);
+        assert_eq!(nonlocal::alive_bytes(), before + bytes);
+        gpu_two_pass_records(&dev, Records::Whole, Some(&record.res));
+
+        // A pending argument reservation is abandoned if record allocation or binding fails.
+        let spare = unsafe { nonlocal::make(&dev, bytes, "two-pass scratch fixture", limit) }.unwrap();
+        let pending = ArgumentScratch { resource: spare.res.clone(), offset: 0, end: 256, pending: Some(spare) };
+        assert!(unsafe { nonlocal::make(&dev, bytes, "over credit", limit) }.is_none());
+        drop(pending);
+        assert_eq!(nonlocal::alive_bytes(), before + bytes);
+
+        let ids = Box::new([0u8; 4]);
+        let list = ids.as_ptr() as *mut c_void;
+        let allocator = list as usize + 1;
+        reset(list, allocator, 0);
+        let raw = record.res.as_raw() as usize;
+        with(list, |s| s.res_buf = Some(record));
+        track_two_pass_list(list as usize);
+        let (fence, current) = make_test_fence(4);
+        unsafe { two_pass_submitted((allocator + 1) as *mut c_void, Some(&fence), 5, &[list]); }
+        reclaim_fenced();
+        assert_eq!(nonlocal::alive_bytes(), before + bytes);
+        reset(list, allocator + 2, 0);
+        reclaim_fenced();
+        assert_eq!(nonlocal::alive_bytes(), before + bytes, "an incomplete fence retains the buffer");
+        current.store(5, Ordering::Release);
+        reclaim_fenced();
+        assert_eq!(nonlocal::alive_bytes(), before);
+        assert!(!FREE_RES.lock().unwrap().free.iter().any(|(_, _, _, b)| b.res.as_raw() as usize == raw),
+            "L0 buffers cannot enter the local reuse pool");
+        forget(list);
+    }
+
+    #[test]
+    fn nonlocal_record_stages_only_on_mandatory_tracked_immediate_local_misses() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use super::super::{list_x, real};
+        let _guard = lock_warp_tests();
+        let mut dev: Option<ID3D12Device> = None;
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev) }.is_err() {
+            crate::gpu::recomp::runner::skip_test("no GPU");
+            return;
+        }
+        let dev = dev.unwrap();
+        let before = nonlocal::alive_bytes();
+        let need = RECORD_MIN * 2;
+        let limit = before + need;
+        unsafe {
+            if nonlocal::make(&dev, need, "nonlocal test capability", limit).is_none() {
+                crate::gpu::recomp::runner::skip_test("no usable discrete nonlocal UAV or system headroom");
+                return;
+            }
+            let ty = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            let allocator: ID3D12CommandAllocator = dev.CreateCommandAllocator(ty).unwrap();
+            let owner = allocator.as_raw() as usize;
+            let native: ID3D12GraphicsCommandList = dev.CreateCommandList(0, ty, &allocator, None).unwrap();
+            let list = native.as_raw();
+            real::adopt(list, real::Kind::CommandList);
+            list_x::on_create(list, owner, 0, ty);
+            let key = real::list_device(list).unwrap().as_raw() as usize;
+            while FREE_RES.lock().unwrap().take(key, 0, u64::MAX).is_some() {}
+            nonlocal::TEST_LIMIT.set(Some(limit));
+            let mut pending = None;
+            reset(list, 0, 0);
+            assert!(records_for_with_cap(list, need, 4096, false, 0, &mut pending).is_err());
+            reset(list, owner, 0);
+            assert!(records_for_with_cap(list, need, 4096, true, 0, &mut pending).is_err());
+            assert!(pending.is_none());
+            assert_eq!(nonlocal::alive_bytes(), before);
+            let (buf, va, cap, layout) = records_for_with_cap(list, need, 4096, false, 0, &mut pending).unwrap();
+            assert_eq!((cap, layout), (need, Records::Whole));
+            assert!(with(list, |s| s.res_buf.is_none()));
+            drop(buf);
+            install_res_buffer(list, pending.take().unwrap());
+            let (again, again_va, _, _) = records_for_with_cap(list, need, 4096, false, 0, &mut pending).unwrap();
+            assert_eq!(again_va, va);
+            assert!(pending.is_none());
+            drop(again);
+            reset(list, 0, 0);
+            release_allocator_res(owner);
+            assert_eq!(nonlocal::alive_bytes(), before);
+            nonlocal::TEST_LIMIT.set(None);
+            forget(list);
+        }
     }
 
     #[test]
@@ -11145,7 +11297,7 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
             let refused_before = TWO_PASS[TP_REFUSED].load(Ordering::Relaxed);
             let shrunk_before = TWO_PASS[TP_SHRUNK].load(Ordering::Relaxed);
 
-            let (buf, _va, region_cap, layout) = records_for_with_cap(list, need, 47_632, true, tight_cap).unwrap();
+            let (buf, _va, region_cap, layout) = records_for_with_cap(list, need, 47_632, true, tight_cap, &mut None).unwrap();
             drop(buf);
             reset(list, 0, 0);
             forget(list);
