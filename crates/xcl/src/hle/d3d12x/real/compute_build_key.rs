@@ -161,6 +161,7 @@ mod tests {
             per_lane: false,
             disabled_dxil_optimizations: 0,
             verified_depth_lds: false,
+            cloud_lane_batches: false,
         }
     }
 
@@ -205,6 +206,7 @@ mod tests {
         mutate_policy(|p| p.per_lane = true);
         mutate_policy(|p| p.disabled_dxil_optimizations = 1);
         mutate_policy(|p| p.verified_depth_lds = true);
+        mutate_policy(|p| p.cloud_lane_batches = true);
 
         let other = ComputeBuildKey::from_parts(1, 2, 3, [4, 6].into(), 6, false, policy());
         assert_ne!(base, other, "shader");

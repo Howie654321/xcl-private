@@ -19,6 +19,7 @@ pub mod coverage;
 pub mod graphics;
 pub mod kernel;
 mod lanes;
+mod lane_batch;
 pub mod lower;
 mod lower_geom;
 mod lower_gfx;

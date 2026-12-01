@@ -40,6 +40,7 @@ pub(crate) struct ComputePolicyKey {
     pub wave64_spin: bool,
     pub safe_barrier: bool,
     pub verified_depth_lds: bool,
+    pub cloud_lane_batches: bool,
     pub force_bvh_miss: bool,
     pub direct_compact: Option<bool>,
     pub direct_compact_nest: Option<String>,
@@ -62,6 +63,7 @@ pub(crate) fn compute_policy_key() -> ComputePolicyKey {
         wave64_spin: std::env::var("XCL_WAVE64_SPIN").map_or(true, |v| v.trim() != "0"),
         safe_barrier: std::env::var("XCL_SAFE_BARRIER").map_or(true, |v| v.trim() != "0"),
         verified_depth_lds: depth_lds_experiment(),
+        cloud_lane_batches: cloud_lane_experiment(),
         force_bvh_miss: crate::gpu::recomp::force_bvh_miss(),
         // The HLSL path can route enormous compute programs through the direct translator too.
         direct_compact: crate::gpu::dxil::kernel::compact_mode(),
@@ -303,11 +305,11 @@ pub(crate) fn standalone_cache_artifact(
 /// `XCL_TRANSLATED_CACHE=0` turns it off.
 pub(crate) fn translation_cache_identity() -> u64 {
     // A preparation receipt covers the complete set of native recipes.
-    depth_lds_identity(translated::identity(), depth_lds_experiment())
+    cloud_lane_identity(depth_lds_identity(translated::identity(), depth_lds_experiment()), cloud_lane_experiment())
 }
 
 pub(crate) fn legacy_translation_cache_identity() -> u64 {
-    depth_lds_identity(translated::identity_from_source(env!("XCL_LEGACY_TRANSLATOR_SOURCE_ID")), depth_lds_experiment())
+    cloud_lane_identity(depth_lds_identity(translated::identity_from_source(env!("XCL_LEGACY_TRANSLATOR_SOURCE_ID")), depth_lds_experiment()), cloud_lane_experiment())
 }
 
 mod translated {
@@ -698,6 +700,8 @@ mod translated {
         // Only this exact shader needs different translated bytes for the A/B run.
         let compact = stage == Stage::Compute && split && super::depth_lds_experiment() && super::audited_depth_lds(blob);
         let ident = super::depth_lds_identity(identity(), compact);
+        let batch = stage == Stage::Compute && split && super::cloud_lane_experiment() && super::cloud_lane_candidate(blob);
+        let ident = super::cloud_lane_identity(ident, batch);
         cached_rerouted_for(dir, ident, direct_output(), blob, stage, sampler_base, windows, split, rt32_mask, translate)
     }
 
@@ -1358,7 +1362,9 @@ pub(crate) fn direct_compute(blob: &[u8], sampler_base: u32, windows: u32, split
         }
     }
     let lds_words = if o.split && depth_lds_experiment() && audited_depth_lds(blob) { fixed_compute_lds_words(f).filter(|&words| words > 16) } else { None };
-    let k = crate::gpu::dxil::kernel::translate_compute_with_lds(code, o, &cs, &rodata, lds_words)?;
+    let lane_batches = o.split && cloud_lane_experiment() && cloud_lane_candidate(blob);
+    let tuning = crate::gpu::dxil::kernel::ComputeTuning { lds_words, lane_batches };
+    let k = crate::gpu::dxil::kernel::translate_compute_tuned(code, o, &cs, &rodata, tuning)?;
     dump_direct(blob, &k.dxil);
     Ok(Compiled { dispatch_chain: k.dispatch_chain, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None })
 }
@@ -1366,6 +1372,25 @@ pub(crate) fn direct_compute(blob: &[u8], sampler_base: u32, windows: u32, split
 fn depth_lds_experiment() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("XCL_DEPTH_LDS_EXPERIMENT").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn cloud_lane_experiment() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_CLOUD_LANE_BATCH_EXPERIMENT").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn cloud_lane_identity(ident: u64, enabled: bool) -> u64 {
+    if ident == 0 || !enabled { ident } else { translated::identity_for(&ident.to_string(), "cloud-lane-batch-v1") }
+}
+
+// During A/B testing keep other shader entries reusable when the switch changes.
+// Eligibility for each exchange is proved on decoded instructions in dxil::lane_batch.
+fn cloud_lane_candidate(blob: &[u8]) -> bool {
+    const CLOUD: [u8; 32] = [
+        139, 148, 131, 145, 157, 141, 94, 153, 139, 61, 97, 200, 36, 159, 177, 229,
+        158, 234, 218, 146, 183, 160, 228, 242, 115, 23, 236, 118, 81, 5, 244, 180,
+    ];
+    blob.len() == 7252 && blake3::hash(blob).as_bytes() == &CLOUD
 }
 
 fn depth_lds_identity(ident: u64, experiment: bool) -> u64 {
@@ -2197,6 +2222,52 @@ mod slab_tests {
 #[cfg(test)]
 mod shader_cache_tests {
     use super::*;
+
+    #[test]
+    fn cloud_lane_cache_identity_changes_only_for_enabled_candidates() {
+        assert_eq!(cloud_lane_identity(0, true), 0);
+        assert_eq!(cloud_lane_identity(41, false), 41);
+        assert_ne!(cloud_lane_identity(41, true), 41);
+        assert!(!cloud_lane_candidate(&vec![0; 7252]));
+    }
+
+    #[test]
+    #[ignore = "local CS containers in XCL_LANE_BATCH_FIXTURES, XCL_CLOUD_LANE_BATCH_EXPERIMENT=1"]
+    fn compare_cloud_lane_batch_fixtures() {
+        use crate::gpu::dxil::{kernel, validate};
+        assert!(cloud_lane_experiment());
+        let mut candidates = 0;
+        for path in std::env::split_paths(&std::env::var_os("XCL_LANE_BATCH_FIXTURES").unwrap()) {
+            let blob = std::fs::read(&path).unwrap();
+            let sh = xbox::parse(&blob).unwrap();
+            let f = &sh.fssm[0];
+            let Some(Mode::Compute(cs)) = interface(&blob, &sh, f) else { panic!("expected compute fixture") };
+            let p = &f.programs[0];
+            let code = &f.data[p.offset..p.offset + p.len];
+            let wave64 = super::super::fssm_wave64(f, code);
+            let o = kernel::KernelOptions { wave64, split: wave64, mem_windows: 4, sampler_base: 0 };
+            let lds_words = if depth_lds_experiment() && audited_depth_lds(&blob) { fixed_compute_lds_words(f) } else { None };
+            let baseline = kernel::translate_compute_with_lds(code, o, &cs, &f.rodata(p), lds_words).unwrap();
+            let candidate = direct_compute(&blob, 0, 4, true).unwrap();
+            validate::validate(&baseline.dxil).unwrap();
+            validate::validate(&candidate.dxil).unwrap();
+            assert_eq!(baseline.static_samplers, candidate.samplers);
+            if cloud_lane_candidate(&blob) {
+                candidates += 1;
+                let before = validate::disassemble(&baseline.dxil).unwrap().matches("atomicrmw").count();
+                let after = validate::disassemble(&candidate.dxil).unwrap().matches("atomicrmw").count();
+                assert!(after < before);
+                println!("{}: {} -> {} bytes, {} -> {} atomicrmw", path.display(), baseline.dxil.len(), candidate.dxil.len(), before, after);
+                if let Some(out) = std::env::var_os("XCL_LANE_BATCH_DUMP") {
+                    std::fs::write(out, &candidate.dxil).unwrap();
+                }
+            } else {
+                assert_eq!(baseline.dxil, candidate.dxil, "{}", path.display());
+                println!("{}: {} identical bytes", path.display(), baseline.dxil.len());
+            }
+        }
+        assert!(candidates > 0);
+    }
 
     #[test]
     fn fixed_compute_lds_requires_an_unambiguous_descriptor() {
