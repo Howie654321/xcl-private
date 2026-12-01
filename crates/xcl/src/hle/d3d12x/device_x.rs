@@ -1426,15 +1426,25 @@ fn indirect_arg_bytes(arg: &[u32; 4]) -> u32 {
     }
 }
 
+/// Clamp a `D3D12_COMMAND_SIGNATURE_DESC::NodeMask` to single-adapter PC D3D12 (`0` or `1`).
+fn pc_command_signature_node_mask(mask: u32) -> u32 {
+    if mask == 0 { 0 } else { 1 }
+}
+
 /// device #41 CreateCommandSignature(desc, root signature, riid, signature): console argument
 /// types become the PC's (`pc_argument_type`); the root signature only goes with arguments
-/// that need one (constants, CBV / SRV / UAV)
+/// that need one (constants, CBV / SRV / UAV), and multi-bit node masks clamp to single-adapter `1`.
 pub(super) unsafe extern "system" fn create_command_signature_x(this: *mut c_void, desc: *const u8, root: usize, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
-    if desc.is_null() || ppv.is_null() {
+    if desc.is_null() || riid.is_null() || ppv.is_null() {
         return E_INVALIDARG;
     }
     let mut pc = [0u8; 24];
     std::ptr::copy_nonoverlapping(desc, pc.as_mut_ptr(), 24);
+    let orig_mask = u32::from_le_bytes(pc[16..20].try_into().unwrap());
+    let pc_mask = pc_command_signature_node_mask(orig_mask);
+    if pc_mask != orig_mask {
+        pc[16..20].copy_from_slice(&pc_mask.to_le_bytes());
+    }
     let n = u32::from_le_bytes(pc[4..8].try_into().unwrap()) as usize;
     let args = u64::from_le_bytes(pc[8..16].try_into().unwrap()) as *const [u32; 4];
     let mut list: Vec<[u32; 4]> = if args.is_null() || n > 64 { Vec::new() } else { (0..n).map(|i| args.add(i).read_unaligned()).collect() };
@@ -1446,13 +1456,12 @@ pub(super) unsafe extern "system" fn create_command_signature_x(this: *mut c_voi
     let hr = real::dev_create_command_signature(this, pc.as_ptr() as usize, if needs_root { root } else { 0 }, riid, ppv);
     if hr < 0 {
         crate::xlog_warn!(
-            "D3D12.X: CreateCommandSignature stride {} node mask {:#x} root {root:#x} arguments {:?} → {hr:#x}",
+            "D3D12.X: CreateCommandSignature stride {} node mask {orig_mask:#x} (PC {pc_mask:#x}) root {root:#x} arguments {:?} → {hr:#x}",
             u32::from_le_bytes(pc[0..4].try_into().unwrap()),
-            u32::from_le_bytes(pc[16..20].try_into().unwrap()),
             list
         );
     }
-    if hr >= 0 && !ppv.is_null() {
+    if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
         // noted at every creation, so a signature made at a freed one's address does not keep
         // its companion
         super::bind::forget_dispatch_mesh_signature(*ppv as usize);
@@ -1508,6 +1517,100 @@ mod tests {
         assert_eq!(pc_argument_type(107), D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH.0 as u32);
         for t in 0..=10 {
             assert_eq!(pc_argument_type(t), t, "PC type {t} stays");
+        }
+    }
+
+    #[test]
+    fn pc_command_signature_node_mask_clamps_to_single_adapter() {
+        assert_eq!(pc_command_signature_node_mask(0), 0);
+        assert_eq!(pc_command_signature_node_mask(1), 1);
+        assert_eq!(pc_command_signature_node_mask(2), 1);
+        assert_eq!(pc_command_signature_node_mask(0x3), 1);
+        assert_eq!(pc_command_signature_node_mask(u32::MAX), 1);
+    }
+
+    #[test]
+    fn create_command_signature_x_clamps_node_mask_and_guards_null_args() {
+        const CHILD_ENV: &str = "XCL_TEST_CMD_SIG_NODEMASK_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("test binary path");
+            let out = std::process::Command::new(exe)
+                .env(CHILD_ENV, "1")
+                .args([
+                    "--exact",
+                    "hle::d3d12x::device_x::tests::create_command_signature_x_clamps_node_mask_and_guards_null_args",
+                    "--nocapture",
+                ])
+                .output()
+                .expect("spawn child test");
+            assert!(
+                out.status.success(),
+                "child test failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            return;
+        }
+
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory4};
+
+        let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory4>() }) else {
+            return;
+        };
+        let Ok(warp) = (unsafe { factory.EnumWarpAdapter::<windows::Win32::Graphics::Dxgi::IDXGIAdapter>() }) else {
+            return;
+        };
+        let Ok(dev) = crate::gpu::agility::create_device(&warp, D3D_FEATURE_LEVEL_11_0) else {
+            return;
+        };
+
+        unsafe {
+            real::adopt(dev.as_raw(), real::Kind::Device);
+            let iid = GUID::from_u128(ID3D12CommandSignature::IID.to_u128());
+
+            // Console DispatchX argument with multi-bit NodeMask (0x3).
+            let dispatch_x_arg: [u32; 4] = [XBOX_ARG_DISPATCH_X, 0, 0, 0];
+            let mut desc = [0u8; 24];
+            desc[0..4].copy_from_slice(&12u32.to_le_bytes()); // ByteStride
+            desc[4..8].copy_from_slice(&1u32.to_le_bytes()); // NumArgumentDescs
+            desc[8..16].copy_from_slice(&(dispatch_x_arg.as_ptr() as u64).to_le_bytes());
+            desc[16..20].copy_from_slice(&0x3u32.to_le_bytes()); // NodeMask > 1
+
+            let mut out: *mut c_void = std::ptr::null_mut();
+            let hr = create_command_signature_x(dev.as_raw(), desc.as_ptr(), 0, &iid, &mut out);
+            assert_eq!(hr, S_OK, "NodeMask 0x3 must clamp to 1 on single-adapter PC D3D12, got {hr:#x}");
+            assert!(!out.is_null());
+            drop(ID3D12CommandSignature::from_raw(out));
+
+            // All-bits NodeMask (0xFFFF_FFFF) with DRAW argument.
+            let draw_arg: [u32; 4] = [D3D12_INDIRECT_ARGUMENT_TYPE_DRAW.0 as u32, 0, 0, 0];
+            let mut draw_desc = [0u8; 24];
+            draw_desc[0..4].copy_from_slice(&16u32.to_le_bytes());
+            draw_desc[4..8].copy_from_slice(&1u32.to_le_bytes());
+            draw_desc[8..16].copy_from_slice(&(draw_arg.as_ptr() as u64).to_le_bytes());
+            draw_desc[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+
+            let mut out2: *mut c_void = std::ptr::null_mut();
+            let hr2 = create_command_signature_x(dev.as_raw(), draw_desc.as_ptr(), 0, &iid, &mut out2);
+            assert_eq!(hr2, S_OK, "NodeMask 0xFFFF_FFFF must clamp to 1, got {hr2:#x}");
+            assert!(!out2.is_null());
+            drop(ID3D12CommandSignature::from_raw(out2));
+
+            // Null desc, riid, or ppv must return E_INVALIDARG without crashing.
+            let mut out3: *mut c_void = std::ptr::null_mut();
+            assert_eq!(create_command_signature_x(dev.as_raw(), std::ptr::null(), 0, &iid, &mut out3), E_INVALIDARG);
+            assert_eq!(create_command_signature_x(dev.as_raw(), desc.as_ptr(), 0, std::ptr::null(), &mut out3), E_INVALIDARG);
+            assert_eq!(create_command_signature_x(dev.as_raw(), desc.as_ptr(), 0, &iid, std::ptr::null_mut()), E_INVALIDARG);
+
+            // Invalid ByteStride (too small for DISPATCH) must still fail with E_INVALIDARG.
+            let mut bad_desc = desc;
+            bad_desc[0..4].copy_from_slice(&4u32.to_le_bytes());
+            let mut out4: *mut c_void = std::ptr::null_mut();
+            let hr_bad = create_command_signature_x(dev.as_raw(), bad_desc.as_ptr(), 0, &iid, &mut out4);
+            assert_eq!(hr_bad, E_INVALIDARG, "undersized ByteStride must remain E_INVALIDARG, got {hr_bad:#x}");
+            assert!(out4.is_null());
         }
     }
 
