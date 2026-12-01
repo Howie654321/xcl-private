@@ -954,12 +954,30 @@ fn state_entry(key: usize) -> Arc<BindEntry> {
     entry
 }
 
-/// draws / dispatches of console code: with a translated pipeline, skipped, with a PC one
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// One thread's draws / dispatches of console code: with a translated pipeline, skipped, with a
+/// PC one. Only that thread writes them, with a load and a store: an increment of one shared
+/// counter was a locked instruction each draw (one right after a driver call waits for its writes).
+struct ThreadCounts([AtomicU64; 5]);
+
+/// every thread's `ThreadCounts` (kept when the thread ends: the counts are so far)
+static THREAD_COUNTS: Mutex<Vec<&'static ThreadCounts>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static MY_COUNTS: &'static ThreadCounts = {
+        let mine: &'static ThreadCounts = Box::leak(Box::new(ThreadCounts([const { AtomicU64::new(0) }; 5])));
+        THREAD_COUNTS.lock().unwrap().push(mine);
+        mine
+    };
+}
+
+/// count `k` of all threads so far
+fn total(k: usize) -> u64 {
+    THREAD_COUNTS.lock().unwrap().iter().map(|c| c.0[k].load(Ordering::Relaxed)).sum()
+}
 
 /// draws and dispatches of console code so far (`XCL_ACTIVITY`)
 pub fn activity() -> (u64, u64) {
-    (COUNTS[DRAWS].load(Ordering::Relaxed), COUNTS[DISPATCHES].load(Ordering::Relaxed))
+    (total(DRAWS), total(DISPATCHES))
 }
 const DRAWS: usize = 0;
 const DRAWS_SKIPPED: usize = 1;
@@ -974,9 +992,14 @@ fn count(k: usize) {
         DRAWS_PC => Outcome::Pc,
         _ => Outcome::Skipped,
     });
-    let n = COUNTS[k].fetch_add(1, Ordering::Relaxed) + 1;
+    let n = MY_COUNTS.with(|c| {
+        let n = c.0[k].load(Ordering::Relaxed) + 1;
+        c.0[k].store(n, Ordering::Relaxed);
+        n
+    });
+    // (this thread's count: the line comes as often as it did with one thread drawing)
     if n.is_power_of_two() && n >= 64 {
-        let c: Vec<u64> = COUNTS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        let c: Vec<u64> = (0..5).map(total).collect();
         let (allocators, blocks) = console_list::pending_blocks();
         let (coherent_used, coherent_total, sparse_used) = crate::gpu::uma::get()
             .map_or((0, 0, 0), |u| (u.used() >> 20, u.size() >> 20, u.sparse_used() >> 20));
@@ -5637,7 +5660,7 @@ pub(super) fn last_draw_args() -> (bool, u32, u32, u32, i32) {
 
 #[cfg(test)]
 pub(super) fn counts_snapshot() -> [u64; 5] {
-    std::array::from_fn(|k| COUNTS[k].load(Ordering::Relaxed))
+    std::array::from_fn(total)
 }
 
 #[cfg(test)]
