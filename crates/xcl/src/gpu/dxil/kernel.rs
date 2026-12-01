@@ -142,7 +142,7 @@ pub fn translate_pixel(code: &[u8], o: KernelOptions, ps: &PsInterface) -> Resul
 
 /// `translate_pixel` with a bitmask of 32-bit-channel render targets (`ps_rt32_mask`).
 pub fn translate_pixel_rt32(code: &[u8], o: KernelOptions, ps: &PsInterface, ps_rt32_mask: u8) -> Result<Kernel, String> {
-    translate_entry_with(code, o, Entry::Pixel(ps.clone()), None, None, Vec::new(), ps_rt32_mask)
+    translate_entry_with(code, o, Entry::Pixel(ps.clone()), None, None, Vec::new(), ps_rt32_mask, None)
 }
 
 /// A geometry-mode (ES+GS) program: the compute pass that writes one mesh record per
@@ -211,7 +211,11 @@ pub fn translate_compute(code: &[u8], o: KernelOptions, cs: &CsInterface) -> Res
 
 /// `translate_compute` with the constant data after the program (`translate_entry_rodata`).
 pub fn translate_compute_rodata(code: &[u8], o: KernelOptions, cs: &CsInterface, rodata: &[(u32, Vec<u32>)]) -> Result<Kernel, String> {
-    translate_entry_with(code, o, Entry::Compute(cs.clone()), compact_mode(), None, rodata.to_vec(), 0)
+    translate_compute_with_lds(code, o, cs, rodata, None)
+}
+
+pub(crate) fn translate_compute_with_lds(code: &[u8], o: KernelOptions, cs: &CsInterface, rodata: &[(u32, Vec<u32>)], lds_words: Option<u32>) -> Result<Kernel, String> {
+    translate_entry_with(code, o, Entry::Compute(cs.clone()), compact_mode(), None, rodata.to_vec(), 0, lds_words)
 }
 
 fn translate_entry(
@@ -221,7 +225,7 @@ fn translate_entry(
     compact: Option<bool>,
     nest: Option<super::compact::Nest>,
 ) -> Result<Kernel, String> {
-    translate_entry_with(code, o, entry, compact, nest, Vec::new(), 0)
+    translate_entry_with(code, o, entry, compact, nest, Vec::new(), 0, None)
 }
 
 /// A program at `entry` with the constant data the console compiler put after it in the code
@@ -235,7 +239,7 @@ pub fn translate_entry_rodata(code: &[u8], o: KernelOptions, entry: Entry, rodat
 
 pub fn translate_entry_rodata_rt32(code: &[u8], o: KernelOptions, entry: Entry, rodata: &[(u32, Vec<u32>)], ps_rt32_mask: u8) -> Result<Kernel, String> {
     let compact = if matches!(entry, Entry::Kernel | Entry::Compute(_)) { compact_mode() } else { None };
-    translate_entry_with(code, o, entry, compact, None, rodata.to_vec(), ps_rt32_mask)
+    translate_entry_with(code, o, entry, compact, None, rodata.to_vec(), ps_rt32_mask, None)
 }
 
 fn translate_entry_with(
@@ -246,6 +250,7 @@ fn translate_entry_with(
     nest: Option<super::compact::Nest>,
     rodata: Vec<(u32, Vec<u32>)>,
     ps_rt32_mask: u8,
+    lds_words: Option<u32>,
 ) -> Result<Kernel, String> {
     // SSA construction recurses along the CFG (one level per guarded memory access between
     // a register's definition and its use): a thread with a large stack for big programs
@@ -258,7 +263,7 @@ fn translate_entry_with(
         .spawn(move || {
             #[cfg(test)]
             super::module::NO_SELECT_FOLD.with(|c| c.set(no_select_fold));
-            translate_on_this_thread(&code, o, entry, compact, nest, rodata, ps_rt32_mask)
+            translate_on_this_thread(&code, o, entry, compact, nest, rodata, ps_rt32_mask, lds_words)
         })
         .map_err(|e| format!("translator thread: {e}"))?
         .join()
@@ -291,6 +296,7 @@ fn translate_on_this_thread(
     nest: Option<super::compact::Nest>,
     rodata: Vec<(u32, Vec<u32>)>,
     ps_rt32_mask: u8,
+    lds_words: Option<u32>,
 ) -> Result<Kernel, String> {
     let geo = match &entry {
         Entry::Geometry(g) => Some(g.clone()),
@@ -326,7 +332,7 @@ fn translate_on_this_thread(
     if gfx && !crate::gpu::recomp::graphics_reductions(&cfg.insts, &leaders, o.wave64).reads.is_empty() {
         return Err("graphics whole-wave reduction needs the HLSL path".into());
     }
-    let mut lw = Lw::new(&cfg.insts, &leaders, o, &entry);
+    let mut lw = Lw::new_with_lds(&cfg.insts, &leaders, o, &entry, lds_words);
     lw.rodata = rodata;
     let uses_lds = lw.lds.is_some();
     let res = lw.res;
@@ -641,6 +647,10 @@ impl Lw {
     /// [`Lw::finish`]. #1426's block walk (`translate_on_this_thread`) and the recompiler's
     /// per-lane lowering (`recomp::lower_dxil`) both build their `Lw` here.
     pub fn new(insts: &[Decoded], leaders: &BTreeSet<u64>, o: KernelOptions, entry: &Entry) -> Lw {
+        Self::new_with_lds(insts, leaders, o, entry, None)
+    }
+
+    fn new_with_lds(insts: &[Decoded], leaders: &BTreeSet<u64>, o: KernelOptions, entry: &Entry, lds_words: Option<u32>) -> Lw {
         let split = o.wave64 && o.split;
         let kernel = matches!(entry, Entry::Kernel);
         let cs = match entry {
@@ -805,7 +815,7 @@ impl Lw {
         let safe_bar = lw.barrier_waves.is_some_and(|w| w > 1)
             && has_s_barrier
             && crate::gpu::recomp::emit::safe_barrier_wanted();
-        lw.setup_storage(uses_lds, if split { slot } else { 1 }, safe_bar);
+        lw.setup_storage(uses_lds, if split { slot } else { 1 }, safe_bar, lds_words);
         lw
     }
 

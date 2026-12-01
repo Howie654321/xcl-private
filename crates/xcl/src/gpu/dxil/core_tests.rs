@@ -104,6 +104,47 @@ fn a_single_split_wave_of_a_compute_group_exchanges_without_a_group_barrier() {
 {d}");
 }
 
+#[test]
+fn fixed_compute_lds_relocates_private_words_and_preserves_fallback() {
+    use super::kernel::translate_compute_with_lds;
+    use crate::gpu::recomp::CsInterface;
+    let cs = CsInterface { threads: [8, 8, 1], user_sgprs: 0, tgid: [false; 3], tg_size: false, tid_components: 2 };
+    let options = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+    let instructions: &[(&str, &str, &[(&str, u64)], Option<u32>)] = &[
+        ("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 130), ("VSRC1", 0)], None),
+        ("DS_WRITE_B32", "ENC_DS", &[("ADDR", 2), ("DATA0", 1)], None),
+        ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 1), ("SRC0", 256), ("SRC1", 160)], None),
+    ];
+    let code = prog(instructions);
+    let compile = |options, code: &[u8], words| translate_compute_with_lds(code, options, &cs, &[], words).unwrap().dxil;
+    let baseline = compile(options, &code, None);
+    let compact = compile(options, &code, Some(128));
+    let Ok(text) = super::validate::disassemble(&compact) else {
+        crate::gpu::recomp::runner::skip_test("no DXC");
+        return;
+    };
+    assert!(text.contains("@xcl_lds = external addrspace(3) global [135 x i32]"));
+    assert!(text.contains("@xcl_lds, i32 0, i32 134"), "thread mapping counter");
+    assert!(text.contains(", 132"), "half counters");
+    assert!(text.contains(", 128"), "exchange slots");
+    let original = super::validate::disassemble(&baseline).unwrap();
+    for operation in ["call void @dx.op.barrier", "atomicrmw"] {
+        assert_eq!(text.matches(operation).count(), original.matches(operation).count());
+    }
+    for unavailable in [Some(0), Some(8192), Some(u32::MAX)] {
+        assert_eq!(compile(options, &code, unavailable), baseline);
+    }
+    let native = KernelOptions { split: false, ..options };
+    assert_eq!(compile(native, &code, None), compile(native, &code, Some(128)));
+    let mut with_barrier = instructions.to_vec();
+    with_barrier.push(("S_BARRIER", "ENC_SOPP", &[], None));
+    if crate::gpu::recomp::emit::safe_barrier_wanted() {
+        let words = compile(options, &prog(&with_barrier), Some(128));
+        let text = super::validate::disassemble(&words).unwrap();
+        assert!(text.contains("@xcl_lds = external addrspace(3) global [137 x i32]"));
+    }
+}
+
 /// The split form keeps the console wave's order of LDS accesses (`Lw::lds_in_order`): an LDS
 /// read after a write, and a write after a read, meet the other half first (the kernel form's
 /// group barrier, a compute group's counters); a read with no write since the last meet does

@@ -278,6 +278,12 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
 <details>
 <summary><b>Switches, caches, logs and the files XCL writes</b></summary>
 
+- `XCL_DEPTH_LDS_EXPERIMENT=1` tests a smaller group-shared allocation on the
+  verified 8×8 depth-processing compute record `b78fa10b425b8e54` with direct
+  DXIL and split wave64. Compare its GPU time using `XCL_GPU_PROFILE` at the
+  same dispatch dimensions. The experiment changes that record's translated
+  cache key and the run's native preparation receipt.
+
 - XCL uses the game window to show preparation progress before executing title code. It prepares
   supported shader packs, supported loose shaders under `shaders/`, recorded graphics history and
   staged pipeline recipes. Closing the window cancels launch. A failed staged recipe stops launch.

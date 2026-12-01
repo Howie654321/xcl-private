@@ -22,27 +22,32 @@ impl Lw {
     /// (`safe_bar`, 2 words), and, in the split form, the halves' exchange
     /// words — in the top of the LDS block when there is one (D3D12 allows
     /// 32 KB, the whole LDS), as the HLSL kernel lays it out.
-    pub fn setup_storage(&mut self, lds: bool, slot: u32, safe_bar: bool) {
+    pub fn setup_storage(&mut self, lds: bool, slot: u32, safe_bar: bool, declared_words: Option<u32>) {
         let i32 = self.s.m.i32();
         self.xslot = slot.max(1);
         if lds {
-            let g = self.s.groupshared("xcl_lds", i32, 8192);
+            let slots = 4 * self.xslot * self.waves;
+            let private_words = slots + 2 * self.waves + 1 + if safe_bar { 2 } else { 0 };
+            // Only a split compute program with a fixed, representable allocation
+            // gets the compact layout. Unknown sizes retain the legacy bounds.
+            let words = declared_words.filter(|&n| self.split && n > 0)
+                .and_then(|n| n.checked_add(private_words))
+                .filter(|&n| n <= 8192)
+                .unwrap_or(8192);
+            let g = self.s.groupshared("xcl_lds", i32, u64::from(words));
             self.lds = Some(g);
             if safe_bar {
-                // Words 8189 = XCL_BAR_ALIVE, 8190 = XCL_BAR_STATE (8191 = XCL_XW / XCL_WT),
-                // matching `recomp::emit::safe_barrier_prelude`.
-                self.safe_bar = Some((g, 8189));
+                // ALIVE, STATE, followed by the thread-id allocation word.
+                self.safe_bar = Some((g, words - 3));
             }
             if self.split {
                 // HLSL: exchange base = 8192 - slots - counters - 1 (- 2 if safe_bar)
                 // (slots = 4 · slot per console wave, 2 counters each); program LDS stops below it.
-                let bar_words = if safe_bar { 2 } else { 0 };
-                let slots = 4 * self.xslot * self.waves;
-                let base = 8192 - slots - 2 * self.waves - 1 - bar_words;
+                let base = words - private_words;
                 self.lds_top = base - 1;
                 self.xs = Some((g, base));
                 self.xc = Some((g, base + slots));
-                self.xw = Some((g, 8191));
+                self.xw = Some((g, words - 1));
             } else {
                 self.lds_top = if safe_bar { 8188 } else { 8191 };
             }

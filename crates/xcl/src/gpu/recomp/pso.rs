@@ -39,6 +39,7 @@ pub(crate) struct ComputePolicyKey {
     pub precise_x64_masks: bool,
     pub wave64_spin: bool,
     pub safe_barrier: bool,
+    pub verified_depth_lds: bool,
     pub force_bvh_miss: bool,
     pub direct_compact: Option<bool>,
     pub direct_compact_nest: Option<String>,
@@ -60,6 +61,7 @@ pub(crate) fn compute_policy_key() -> ComputePolicyKey {
         precise_x64_masks: std::env::var_os("XCL_X64_ALL_MASKS").is_none(),
         wave64_spin: std::env::var("XCL_WAVE64_SPIN").map_or(true, |v| v.trim() != "0"),
         safe_barrier: std::env::var("XCL_SAFE_BARRIER").map_or(true, |v| v.trim() != "0"),
+        verified_depth_lds: depth_lds_experiment(),
         force_bvh_miss: crate::gpu::recomp::force_bvh_miss(),
         // The HLSL path can route enormous compute programs through the direct translator too.
         direct_compact: crate::gpu::dxil::kernel::compact_mode(),
@@ -299,10 +301,13 @@ pub(crate) fn standalone_cache_artifact(
 /// each at every start. Keyed by two hashes and the length of the bytes, the stage and the
 /// translation parameters; translator sources and the DXC toolchain identify compatible builds.
 /// `XCL_TRANSLATED_CACHE=0` turns it off.
-pub(crate) fn translation_cache_identity() -> u64 { translated::identity() }
+pub(crate) fn translation_cache_identity() -> u64 {
+    // A preparation receipt covers the complete set of native recipes.
+    depth_lds_identity(translated::identity(), depth_lds_experiment())
+}
 
 pub(crate) fn legacy_translation_cache_identity() -> u64 {
-    translated::identity_from_source(env!("XCL_LEGACY_TRANSLATOR_SOURCE_ID"))
+    depth_lds_identity(translated::identity_from_source(env!("XCL_LEGACY_TRANSLATOR_SOURCE_ID")), depth_lds_experiment())
 }
 
 mod translated {
@@ -690,7 +695,10 @@ mod translated {
         rt32_mask: u8,
         translate: impl FnOnce() -> Result<(Compiled, bool), String>,
     ) -> Result<Compiled, String> {
-        cached_rerouted_for(dir, identity(), direct_output(), blob, stage, sampler_base, windows, split, rt32_mask, translate)
+        // Only this exact shader needs different translated bytes for the A/B run.
+        let compact = stage == Stage::Compute && split && super::depth_lds_experiment() && super::audited_depth_lds(blob);
+        let ident = super::depth_lds_identity(identity(), compact);
+        cached_rerouted_for(dir, ident, direct_output(), blob, stage, sampler_base, windows, split, rt32_mask, translate)
     }
 
     /// What the direct translator's output depends on besides the HLSL path's identity: its
@@ -1349,9 +1357,47 @@ pub(crate) fn direct_compute(blob: &[u8], sampler_base: u32, windows: u32, split
             }
         }
     }
-    let k = crate::gpu::dxil::kernel::translate_compute_rodata(code, o, &cs, &rodata)?;
+    let lds_words = if o.split && depth_lds_experiment() && audited_depth_lds(blob) { fixed_compute_lds_words(f).filter(|&words| words > 16) } else { None };
+    let k = crate::gpu::dxil::kernel::translate_compute_with_lds(code, o, &cs, &rodata, lds_words)?;
     dump_direct(blob, &k.dxil);
     Ok(Compiled { dispatch_chain: k.dispatch_chain, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None })
+}
+
+fn depth_lds_experiment() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_DEPTH_LDS_EXPERIMENT").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn depth_lds_identity(ident: u64, experiment: bool) -> u64 {
+    if ident == 0 || !experiment { ident } else { translated::identity_for(&ident.to_string(), "verified-depth-lds-v1") }
+}
+
+/// These six DS operations in the 8x8 depth kernel are independently bounded.
+/// At 0xef0/0xf08/0xf1c the dword is ((thread_x << 1) & !3) + (thread_y >> 1),
+/// and at 0x1bdc/0x1bf0/0x1c20 it is 16. Other DS operations are swizzles.
+/// Check the entire container, including its entry ABI, before using this proof.
+/// A static RSRC2 alone cannot rule out a larger dispatch-time allocation.
+fn audited_depth_lds(blob: &[u8]) -> bool {
+    const VERIFIED_DEPTH: [u8; 32] = [
+        0x2f, 0x03, 0xa2, 0xdf, 0x10, 0x50, 0x3c, 0xef, 0xac, 0x67, 0xc0, 0x8f, 0x77, 0x6a, 0xf8, 0x75,
+        0x01, 0xae, 0xb2, 0x93, 0xf4, 0x36, 0xd5, 0x90, 0x05, 0x4c, 0xb8, 0xe8, 0x13, 0xd8, 0x41, 0xe8,
+    ];
+    blob.len() == 7096 && blake3::hash(blob).as_bytes() == &VERIFIED_DEPTH
+}
+
+/// The group allocation recorded in a single compiled RDNA2 compute descriptor.
+/// FSSM 0x101 COMPUTE_PGM_RSRC2.LDS_SIZE (bits 23:15) counts 128-dword blocks.
+/// Leave ambiguous containers, inferred code regions and zero (unspecified or
+/// dispatch-supplied) allocations on the existing layout.
+fn fixed_compute_lds_words(f: &xbox::Fssm) -> Option<u32> {
+    let [stage] = f.stages.as_slice() else { return None };
+    if f.version != 0x101 || !f.code_from_header || f.programs.len() != 1 || stage.hw != 6 || stage.api != 3 {
+        return None;
+    }
+    let descriptor = f.data.get(stage.offset..)?;
+    let rsrc2 = u32::from_le_bytes(descriptor.get(0x38..0x3c)?.try_into().ok()?);
+    let words = ((rsrc2 >> 15) & 0x1ff) * 128;
+    (words > 0).then_some(words)
 }
 
 /// `XCL_DXIL_DUMP=<hash>[,<hash>…]` (`[SHADER]` hashes, or `all`): writes the direct path's
@@ -2151,6 +2197,40 @@ mod slab_tests {
 #[cfg(test)]
 mod shader_cache_tests {
     use super::*;
+
+    #[test]
+    fn fixed_compute_lds_requires_an_unambiguous_descriptor() {
+        let mut f = xbox::Fssm {
+            data: vec![0; 0x13c], version: 0x101, code_from_header: true,
+            stages: vec![xbox::HwStage { offset: 0x100, hw: 6, api: 3 }],
+            programs: vec![xbox::Program { offset: 0, len: 4 }], ..Default::default()
+        };
+        assert_eq!(fixed_compute_lds_words(&f), None);
+        f.data[0x138..].copy_from_slice(&0x898cu32.to_le_bytes());
+        assert_eq!(fixed_compute_lds_words(&f), Some(128));
+        assert!(!audited_depth_lds(&vec![0xcd; 7096]));
+        assert_eq!(depth_lds_identity(42, false), 42);
+        assert_eq!(depth_lds_identity(0, true), 0);
+        assert_ne!(depth_lds_identity(42, true), 42);
+        f.data[0x138..].copy_from_slice(&(0x20000u32 | 0x7fff).to_le_bytes());
+        assert_eq!(fixed_compute_lds_words(&f), Some(512));
+        f.version = 0x100;
+        assert_eq!(fixed_compute_lds_words(&f), None);
+        f.version = 0x101;
+        f.code_from_header = false;
+        assert_eq!(fixed_compute_lds_words(&f), None);
+        f.code_from_header = true;
+        f.programs.push(f.programs[0]);
+        assert_eq!(fixed_compute_lds_words(&f), None);
+        f.programs.pop();
+        f.stages[0].api = 6;
+        assert_eq!(fixed_compute_lds_words(&f), None);
+        f.stages[0].api = 3;
+        f.data.pop();
+        assert_eq!(fixed_compute_lds_words(&f), None);
+        f.stages[0].offset = usize::MAX;
+        assert_eq!(fixed_compute_lds_words(&f), None);
+    }
 
     /// The switch form (no heap windows, or a pipeline retried in it) has 4 root UAVs: a wider
     /// count there is 4, which every translator takes; the heap form keeps all of them.
