@@ -4814,8 +4814,8 @@ unsafe fn graphics_bound(this: *mut c_void) -> Option<(ListRef, usize, usize)> {
     if super::present::trace_frame() {
         trace_ui_draw(this, pso, real, false);
     }
-    match bind_abi_resolved(this, &list, pso, real, true) {
-        Ok(_) => {
+    match bind_abi_draw(this, &list, pso, real) {
+        Ok(()) => {
             super::targets::note_draw(this, super::targets::RAN);
             count(DRAWS);
             Some((list, real, pso))
@@ -5721,11 +5721,15 @@ unsafe fn set_abi_gfx_roots(list: &ID3D12GraphicsCommandList, rs: &ID3D12RootSig
 }
 
 unsafe fn set_abi_roots(list: &ID3D12GraphicsCommandList, b: &Bound, gfx: bool) {
+    set_abi_roots_of(list, &b.rs, &b.views, gfx);
+}
+
+unsafe fn set_abi_roots_of(list: &ID3D12GraphicsCommandList, rs: &ID3D12RootSignature, views: &[u64; 6], gfx: bool) {
     if gfx {
-        set_abi_gfx_roots(list, &b.rs, &b.views);
+        set_abi_gfx_roots(list, rs, views);
     } else {
-        list.SetComputeRootSignature(&b.rs);
-        for (k, v) in b.views.iter().enumerate() {
+        list.SetComputeRootSignature(rs);
+        for (k, v) in views.iter().enumerate() {
             list.SetComputeRootUnorderedAccessView(k as u32, *v);
         }
     }
@@ -5757,12 +5761,12 @@ fn prepare_abi_state(
         note_arena_full(u, asked);
         "unified memory is full".to_string()
     };
+    // (the arguments go into this thread's buffer of the last bind: no allocation a bind)
+    let mut args = ARGS_BUF.with(|b| b.take());
     with(this, |state| {
-        let (layout, args) = if gfx {
-            (state.layout_gfx.clone(), state.args_gfx.clone())
-        } else {
-            (state.layout.clone(), state.args.clone())
-        };
+        let layout = if gfx { state.layout_gfx.clone() } else { state.layout.clone() };
+        args.clear();
+        args.extend_from_slice(if gfx { &state.args_gfx } else { &state.args });
         let inline = layout
             .as_ref()
             .map_or(0, |layout| if gfx { layout.inline_gfx } else { console_list::inline_for(layout, user_sgprs) } as usize)
@@ -5775,6 +5779,12 @@ fn prepare_abi_state(
         let res_at = state.arena.take(u, 256, 256, &mut state.uma).ok_or_else(|| full(256))? as usize;
         Ok(PreparedAbiState { layout, args, inline, table_at, io_at, res_at, allocator: state.allocator, heaps: state.heaps })
     })
+}
+
+thread_local! {
+    /// a bind's copy of the list's arguments (`prepare_abi_state`), kept for the thread's next
+    /// one (a bind in a bind finds it empty and makes its own)
+    static ARGS_BUF: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// The user SGPRs of a bind (`io`). `groups`: the thread groups of a dispatch whose counts are
@@ -5812,6 +5822,13 @@ unsafe fn bind_abi_resolved(
     bind_abi_with_root_resolved(this, list, original, pso, gfx, 0, [0; 3], None, 0)
 }
 
+/// A draw's bind on XCL's ABI (`bind_abi_resolved` without a `Bound`: it holds no references,
+/// whose release – locked instructions – would come right after the bind's driver calls and wait
+/// for their writes).
+unsafe fn bind_abi_draw(this: *mut c_void, list: &ID3D12GraphicsCommandList, original: usize, pso: usize) -> Result<(), String> {
+    bind_abi_raw(this, list, original, pso, true, 0, [0; 3], None, 0).map(|_| ())
+}
+
 /// A bind on XCL's ABI of `pso`, the PC pipeline resolved for the title's `original`. `root`:
 /// a root signature to bind in place of the pipeline's (a split chain's indirect form; the
 /// pipeline is then not bound here).
@@ -5819,6 +5836,20 @@ unsafe fn bind_abi_with_root_resolved(
     this: *mut c_void, list: &ID3D12GraphicsCommandList, original: usize, pso: usize, gfx: bool,
     root: usize, limits: [u32; 3], groups: Option<[u32; 3]>, group_limit: u32,
 ) -> Result<Bound, String> {
+    let (rs, views, allocator) = bind_abi_raw(this, list, original, pso, gfx, root, limits, groups, group_limit)?;
+    let rs = rs as *mut c_void;
+    let rs = ID3D12RootSignature::from_raw_borrowed(&rs).ok_or("root signature")?.clone();
+    let pc = ID3D12PipelineState::from_raw_borrowed(&(pso as *mut c_void)).ok_or("pipeline")?.clone();
+    Ok(Bound { rs, views, original, pso: pc, io: views[0], allocator })
+}
+
+/// `bind_abi_with_root_resolved`'s bind: the root signature (its address), the root views and
+/// the PC allocator. It takes no reference of any object (the title holds the pipeline, XCL's
+/// tables the root signature, while the call runs).
+unsafe fn bind_abi_raw(
+    this: *mut c_void, list: &ID3D12GraphicsCommandList, original: usize, pso: usize, gfx: bool,
+    root: usize, limits: [u32; 3], groups: Option<[u32; 3]>, group_limit: u32,
+) -> Result<(usize, [u64; 6], usize), String> {
     #[cfg(test)]
     {
         if STOP_ABI_LIST.load(Ordering::Acquire) == this as usize {
@@ -5858,16 +5889,21 @@ unsafe fn bind_abi_with_root_resolved(
     }
     std::ptr::copy_nonoverlapping(args[inline..].as_ptr(), table_at as *mut u8, args.len() - inline);
     let io = prepared_abi_io(layout.as_deref(), &args, table_at, gfx, user_sgprs, u.base(), heaps, limits, groups, group_limit);
-    let io_bytes = io.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>();
-    std::ptr::copy_nonoverlapping(io_bytes.as_ptr(), io_at as *mut u8, io_bytes.len());
+    // (the words as they are: x64 is little-endian, as the GPU reads them)
+    std::ptr::copy_nonoverlapping(io.as_ptr() as *const u8, io_at as *mut u8, io.len() * std::mem::size_of::<u32>());
+    console_list::give_back_sgprs(io);
+    ARGS_BUF.with(|b| b.set(args));
+    // (let go here, before the driver calls below: its count is a locked instruction)
+    drop(layout);
     std::ptr::write_bytes(res_at as *mut u8, 0, 256);
     let va = |p: usize| super::real::uma_va_of(p).unwrap_or(first);
-    let rs = (root != 0).then_some(root)
+    let rs_raw = (root != 0).then_some(root)
         .or_else(|| super::real::pso_root_signature_exact(pso))
         .or_else(|| super::real::abi_rs_cached().map(|p| p as usize))
         .ok_or("no XCL ABI root signature")?;
-    let rs = rs as *mut c_void;
-    let rs = ID3D12RootSignature::from_raw_borrowed(&rs).ok_or("root signature")?.clone();
+    let rs_ptr = rs_raw as *mut c_void;
+    let rs = ID3D12RootSignature::from_raw_borrowed(&rs_ptr).ok_or("root signature")?;
+    ID3D12PipelineState::from_raw_borrowed(&(pso as *mut c_void)).ok_or("pipeline")?;
     let mut views = [first; 6];
     views[0] = va(io_at);
     views[1] = va(res_at);
@@ -5875,16 +5911,14 @@ unsafe fn bind_abi_with_root_resolved(
     for k in 0..4 {
         views[2 + k] = super::real::uma_window_va(k).filter(|&v| v != 0).unwrap_or(first);
     }
-    let pc = ID3D12PipelineState::from_raw_borrowed(&(pso as *mut c_void)).ok_or("pipeline")?.clone();
-    let b = Bound { rs, views, original, pso: pc, io: views[0], allocator };
-    set_abi_roots(list, &b, gfx);
+    set_abi_roots_of(list, rs, &views, gfx);
     if root == 0 {
         super::real::bind_pipeline_exact(this, original, pso);
     }
     if shared_view_bound && super::vram::srv_tracking_enabled() {
         super::list_x::note_shared_view_heap_use(this);
     }
-    Ok(b)
+    Ok((rs_raw, views, allocator))
 }
 
 #[cfg(test)]

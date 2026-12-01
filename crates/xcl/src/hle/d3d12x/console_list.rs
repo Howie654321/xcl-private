@@ -261,8 +261,23 @@ pub fn user_data_ms(l: &Layout, args: &[u8], table_at: u64) -> Vec<u32> {
     s
 }
 
+thread_local! {
+    static SPARE_SGPRS: std::cell::Cell<Vec<u32>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// A bind is done with `sgprs` (from `user_data*`): the thread's next one takes its buffer (no
+/// allocation a draw).
+pub fn give_back_sgprs(sgprs: Vec<u32>) {
+    SPARE_SGPRS.with(|b| b.set(sgprs));
+}
+
 fn sgprs(first: usize, inline: u32, args: &[u8], table_at: u64) -> Vec<u32> {
-    let mut s = vec![0u32; first];
+    // room for all a bind's SGPRs (`with_heaps`, then `KERNEL_SGPRS`): this thread's buffer of a
+    // bind done with it (`give_back_sgprs`), or one made with that room (never grown)
+    let mut s = SPARE_SGPRS.with(|b| b.take());
+    s.clear();
+    s.reserve(crate::gpu::recomp::KERNEL_SGPRS.max(first + (inline as usize).div_ceil(4) + 2));
+    s.resize(first, 0u32);
     s[0] = table_at as u32;
     s[1] = (table_at >> 32) as u32;
     let inline = &args[..(inline as usize).min(args.len())];
