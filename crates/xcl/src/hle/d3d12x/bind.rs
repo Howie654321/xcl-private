@@ -3110,7 +3110,7 @@ unsafe fn defer_execute_indirect(this: *mut c_void, tp: &Arc<super::real::TwoPas
         return false;
     }
     let Some(dev) = &fb_dev else { return false };
-    let Ok(scratch) = reserve_scratch_args(this, dev, u64::from(msig.byte_stride) * 2) else { return false };
+    let Ok(scratch) = reserve_scratch_args(this, dev, u64::from(msig.byte_stride) * 2, false) else { return false };
     let Ok(records) = batch_region(this, region) else { return false };
     super::list_x::ensure_view_heap(this);
     let (Ok(compute), Ok(mesh)) = (prepare_two_pass_stage(this, pso, tp, records, true, 0), prepare_two_pass_stage(this, pso, tp, records, false, 0)) else { return false };
@@ -3725,7 +3725,7 @@ struct ArgumentScratch {
 
 /// Reserve the space before choosing a mesh record buffer. Advance the cursor only when
 /// the rewrite is ready, so a failed draw can leave its argument range available.
-unsafe fn reserve_scratch_args(this: *mut c_void, dev: &ID3D12Device, bytes: u64) -> Result<ArgumentScratch, String> {
+unsafe fn reserve_scratch_args(this: *mut c_void, dev: &ID3D12Device, bytes: u64, immediate: bool) -> Result<ArgumentScratch, String> {
     if bytes > SCRATCH_CAP {
         return Err(format!("its rewritten arguments are past {} MiB this recording", SCRATCH_CAP >> 20));
     }
@@ -3737,13 +3737,20 @@ unsafe fn reserve_scratch_args(this: *mut c_void, dev: &ID3D12Device, bytes: u64
     }) {
         return Ok(r);
     }
-    let size = bytes.max(SCRATCH_BLOCK);
+    // An immediate draw finishes reading this range before the next rewrite. One committed
+    // resource allocation unit is enough for the usual pair of 12-byte indirect commands.
+    let size = if immediate {
+        bytes.max(1).next_multiple_of(u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT))
+    } else {
+        bytes.max(SCRATCH_BLOCK)
+    };
     let remaining = SCRATCH_CAP.saturating_sub(with(this, |s| s.scratch_taken));
     if size > remaining {
         return Err(format!("its rewritten arguments are past {} MiB this recording", SCRATCH_CAP >> 20));
     }
     let cap = two_pass_cap();
-    let block = acquire_two_pass_buf_with_cap(dev, size, remaining, remaining, "two-pass argument scratch", cap, FENCE_WAIT_LIMIT)?
+    let preferred_max = if immediate { size } else { remaining };
+    let block = acquire_two_pass_buf_with_cap(dev, size, preferred_max, remaining, "two-pass argument scratch", cap, FENCE_WAIT_LIMIT)?
         .ok_or_else(|| refuse_two_pass("two-pass argument scratch", size, cap))?;
     let b = block.res.clone();
     with(this, |s| {
@@ -3756,6 +3763,17 @@ unsafe fn reserve_scratch_args(this: *mut c_void, dev: &ID3D12Device, bytes: u64
     });
     track_two_pass_list(this as usize);
     Ok(ArgumentScratch { resource: b, offset: 0, end: bytes })
+}
+
+/// Both passes consumed this range on the recorded list. The transition orders their reads
+/// before a later rewrite on this list, including on replay. Keep any older range reservations.
+unsafe fn finish_immediate_scratch_args(this: *mut c_void, list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource, offset: u64, end: u64) {
+    emit_transition(list, resource, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
+    with(this, |s| {
+        if s.scratch_used == end && s.scratch.as_ref().is_some_and(|(current, _)| current.as_raw() == resource.as_raw()) {
+            s.scratch_used = offset;
+        }
+    });
 }
 
 /// The root UAVs of the pass that rewrites a two-pass ExecuteIndirect's arguments
@@ -4244,7 +4262,8 @@ unsafe fn execute_indirect_snapshot(
                 };
                 let dev = fb_dev.as_ref().ok_or("no device for two-pass argument scratch")?;
                 // Reserve both hardware argument streams before the mesh records can fill the shared budget.
-                let scratch = reserve_scratch_args(this, dev, (commands as u64).saturating_mul(2))?;
+                let scratch = reserve_scratch_args(this, dev, (commands as u64).saturating_mul(2), !batch)?;
+                let scratch_end = scratch.end;
                 let (res_buf, res_va, region, records) = records_for(this, indirect_record_need_hint(record_bytes, tp.mesh_groups_per_record, hint), record_bytes, batch)?;
                 let cap = record_groups(region, record_bytes, tp.mesh_groups_per_record);
                 if cap == 0 {
@@ -4267,7 +4286,7 @@ unsafe fn execute_indirect_snapshot(
                 });
                 // (with `batch` the block stays in INDIRECT_ARGUMENT for the next rewrite)
                 if !batch {
-                    emit_transition(list, &scaled, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
+                    finish_immediate_scratch_args(this, list, &scaled, at, scratch_end);
                 }
                 passes
             })();
@@ -9646,7 +9665,7 @@ void main(uint t : SV_GroupIndex) {
     }
 
     unsafe fn scratch_args(list: *mut c_void, dev: &ID3D12Device, bytes: u64) -> Result<(ID3D12Resource, u64), String> {
-        let ArgumentScratch { resource, offset, end } = reserve_scratch_args(list, dev, bytes)?;
+        let ArgumentScratch { resource, offset, end } = reserve_scratch_args(list, dev, bytes, false)?;
         with(list, |s| s.scratch_used = end);
         Ok((resource, offset))
     }
@@ -9662,7 +9681,7 @@ void main(uint t : SV_GroupIndex) {
         let dev = dev.unwrap();
         let list = 0x7500_0001usize as *mut c_void;
         unsafe {
-            let failed = reserve_scratch_args(list, &dev, 256).unwrap();
+            let failed = reserve_scratch_args(list, &dev, 256, false).unwrap();
             assert_eq!(failed.offset, 0);
             assert_eq!(with(list, |s| s.scratch_used), 0);
             // small rewrites share one block
@@ -9794,30 +9813,61 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
             let done: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(ty).unwrap();
             let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, ty, &alloc, &pass1).unwrap();
-            emit_transition(&list, &indirect, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+            let indirect_state = if records == Records::Whole { D3D12_RESOURCE_STATE_COPY_SOURCE } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
+            emit_transition(&list, &indirect, D3D12_RESOURCE_STATE_COMMON, indirect_state);
             list.SetComputeRootSignature(&rs);
             list.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
             // (the recording's state: a key of its own)
             let this = 0x7500_0021usize as *mut c_void;
-            let draws: [&[u64]; 4] = [&[0, 1, 2], &[3], &[4], &[5]];
-            for draw in draws {
-                let plan = two_pass_plan(draw.len() as u32, records, with(this, |s| s.record_open));
+            // In whole-buffer mode save the last command first, as an outstanding range. Each
+            // intervening draw reuses the next range, then the GPU consumes the saved command.
+            let saved = if records == Records::Whole {
+                let args = reserve_scratch_args(this, dev, 16, true).unwrap();
+                with(this, |s| s.scratch_used = args.end);
+                assert_eq!(args.offset, 0);
+                emit_transition(&list, &args.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                list.CopyBufferRegion(&args.resource, args.offset, &indirect, 5 * 16, 16);
+                emit_transition(&list, &args.resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+                Some(args)
+            } else { None };
+            let draws = [(0u64, 3u32), (3, 1), (4, 1), (5, 1)];
+            for (first, count) in draws {
+                let immediate = if let Some(saved) = &saved {
+                    if first == 5 {
+                        emit_transition(&list, &saved.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                        None
+                    } else {
+                        let args = reserve_scratch_args(this, dev, u64::from(count) * 16, true).unwrap();
+                        assert_eq!((args.resource.as_raw(), args.offset), (saved.resource.as_raw(), saved.end));
+                        with(this, |s| s.scratch_used = args.end);
+                        emit_transition(&list, &args.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                        list.CopyBufferRegion(&args.resource, args.offset, &indirect, first * 16, u64::from(count) * 16);
+                        emit_transition(&list, &args.resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                        Some(args)
+                    }
+                } else { None };
+                let (arg_buffer, offset) = immediate.as_ref().or(saved.as_ref())
+                    .map_or((&indirect, first * 16), |args| (&args.resource, args.offset));
+                let plan = two_pass_plan(count, records, with(this, |s| s.record_open));
                 // (the 256 B of records in halves of 128 B: 4 groups at most)
                 run_two_pass_plan(this, &list, &plan, &rec, rec.GetGPUVirtualAddress(), 128, |k, compute, va| {
                     list.SetComputeRootUnorderedAccessView(1, va);
                     list.SetPipelineState(if compute { &pass1 } else { &pass2 });
-                    list.ExecuteIndirect(&sig, 1, &indirect, draw[k as usize] * 16, None::<&ID3D12Resource>, 0);
+                    list.ExecuteIndirect(&sig, 1, arg_buffer, offset + u64::from(k) * 16, None::<&ID3D12Resource>, 0);
                     Ok(())
                 })
                 .unwrap();
+                if let Some(args) = immediate {
+                    finish_immediate_scratch_args(this, &list, &args.resource, args.offset, args.end);
+                }
             }
             assert_eq!(with(this, |s| s.record_open).is_some(), records == Records::Halves, "a mesh pass left with no barrier after it");
-            forget(this);
-            emit_transition(&list, &indirect, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
+            emit_transition(&list, &indirect, indirect_state, D3D12_RESOURCE_STATE_COMMON);
             list.Close().unwrap();
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
             queue.Signal(&done, 1).unwrap();
             crate::gpu::fence::wait(&done, 1, dev, None, 10_000).unwrap();
+            forget(this);
             for &(v, x) in &commands {
                 let got: Vec<u32> = (0..x).map(|g| *o.add((v * 16 + g) as usize)).collect();
                 assert_eq!(got, vec![v; x as usize], "the records the mesh pass of command {v} read ({records:?})");
@@ -9948,6 +9998,15 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
             let second = scratch_args(consumer, &dev, SCRATCH_BLOCK).unwrap();
             let taken = with(consumer, |s| s.scratch_taken);
             println!("POOLED_SCRATCH taken={taken} second_bytes={} cap={SCRATCH_CAP}", second.0.GetDesc().Width);
+            let immediate = 0x7500_1015usize as *mut c_void;
+            let pair = reserve_scratch_args(immediate, &dev, 24, true).unwrap();
+            assert_eq!(pair.resource.GetDesc().Width, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64);
+            assert_ne!(pair.resource.as_raw(), large.0.as_raw(), "keep the 16 MiB block for a recording that needs it");
+            drop(pair);
+            let wide = reserve_scratch_args(immediate, &dev, (64 << 10) + 1, true).unwrap();
+            assert_eq!(wide.resource.GetDesc().Width, 128 << 10);
+            assert_eq!(with(immediate, |s| s.scratch_taken), 192 << 10);
+            drop(wide);
             // If it was too large for consumer, the cached block remains reusable by an empty recording.
             let reused = if taken <= SCRATCH_CAP {
                 let r = scratch_args(empty, &dev, SCRATCH_CAP).unwrap();
@@ -9957,7 +10016,7 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
                 Some(r)
             } else { None };
             drop((first, second, large, reused));
-            for list in [consumer, producer, empty] { forget(list); }
+            for list in [consumer, producer, empty, immediate] { forget(list); }
             while FREE_RES.lock().unwrap().take(key, 0, u64::MAX).is_some() {}
             assert!(taken <= SCRATCH_CAP, "pooled block exceeds recording budget: {taken} > {SCRATCH_CAP}");
         }
