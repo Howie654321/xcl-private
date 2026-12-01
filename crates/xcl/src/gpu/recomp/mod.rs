@@ -208,7 +208,7 @@ pub(crate) fn patch_ps_32bit_exports(insts: &mut [Decoded], rt32_mask: u8) {
                 ((256..512).contains(&s0) && s1 < 256).then(|| (s0 - 256, s1))
             }
             "ENC_VOP3" => {
-                if f("ABS") != 0 || f("NEG") != 0 || f("CLMP") != 0 || f("OMOD") != 0 {
+                if f("ABS") != 0 || f("NEG") != 0 || f("CLAMP") != 0 || f("OMOD") != 0 {
                     return None;
                 }
                 let s0 = f("SRC0");
