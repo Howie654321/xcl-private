@@ -1617,13 +1617,16 @@ impl PcRootArgs {
 }
 
 /// What `replay_pc_root_args` copies out of the list's state, without allocating: a root
-/// signature has at most 64 DWORDs of arguments (a constant takes 1, a root view 2).
+/// signature has at most 64 DWORDs of arguments (a constant takes 1, a root view 2). The arrays
+/// are left uninitialised and filled in place (`PcRootArgs::fill`): zeroing and moving the whole
+/// struct on each draw was most of the replay's time.
 struct PcRootSnapshot {
-    /// (parameter, offset) of each constant, in order, and its value
-    keys: [(u32, u32); 64],
-    values: [u32; 64],
+    /// (parameter, offset) of each constant, in order, and its value: the first `constants`
+    keys: [std::mem::MaybeUninit<(u32, u32)>; 64],
+    values: [std::mem::MaybeUninit<u32>; 64],
     constants: usize,
-    views: [(u32, PcView, u64); 32],
+    /// the first `view_count`
+    views: [std::mem::MaybeUninit<(u32, PcView, u64)>; 32],
     view_count: usize,
 }
 
@@ -1636,36 +1639,60 @@ enum PcRootCall<'a> {
 }
 
 impl PcRootArgs {
-    fn snapshot(&self) -> PcRootSnapshot {
-        let mut out = PcRootSnapshot { keys: [(0, 0); 64], values: [0; 64], constants: 0, views: [(0, PcView::Cbv, 0); 32], view_count: 0 };
+    /// Fill `out` (emptied first) with these.
+    fn fill(&self, out: &mut PcRootSnapshot) {
+        out.constants = 0;
+        out.view_count = 0;
         for (&key, &v) in self.constants.iter().take(64) {
-            out.keys[out.constants] = key;
-            out.values[out.constants] = v;
+            out.keys[out.constants].write(key);
+            out.values[out.constants].write(v);
             out.constants += 1;
         }
         for (&i, &(kind, va)) in self.views.iter().take(32) {
-            out.views[out.view_count] = (i, kind, va);
+            out.views[out.view_count].write((i, kind, va));
             out.view_count += 1;
         }
+    }
+
+    #[cfg(test)]
+    fn snapshot(&self) -> PcRootSnapshot {
+        let mut out = PcRootSnapshot::new();
+        self.fill(&mut out);
         out
     }
 }
 
 impl PcRootSnapshot {
+    fn new() -> Self {
+        use std::mem::MaybeUninit;
+        PcRootSnapshot {
+            keys: [const { MaybeUninit::uninit() }; 64],
+            values: [const { MaybeUninit::uninit() }; 64],
+            constants: 0,
+            views: [const { MaybeUninit::uninit() }; 32],
+            view_count: 0,
+        }
+    }
+
     /// The calls that bind these: constants at consecutive offsets of a parameter in one call,
     /// then the views.
     fn calls(&self, mut call: impl FnMut(PcRootCall<'_>)) {
+        // SAFETY (the reads below): `fill` wrote the first `constants` keys and values and the
+        // first `view_count` views
+        let key = |k: usize| unsafe { self.keys[k].assume_init() };
         let mut k = 0;
         while k < self.constants {
-            let (i, first) = self.keys[k];
+            let (i, first) = key(k);
             let mut end = k + 1;
-            while end < self.constants && self.keys[end] == (i, first.wrapping_add((end - k) as u32)) {
+            while end < self.constants && key(end) == (i, first.wrapping_add((end - k) as u32)) {
                 end += 1;
             }
-            call(PcRootCall::Constants(i, &self.values[k..end], first));
+            let values = unsafe { std::slice::from_raw_parts(self.values[k..end].as_ptr() as *const u32, end - k) };
+            call(PcRootCall::Constants(i, values, first));
             k = end;
         }
-        for &(i, kind, va) in &self.views[..self.view_count] {
+        for v in &self.views[..self.view_count] {
+            let (i, kind, va) = unsafe { v.assume_init() };
             call(PcRootCall::View(i, kind, va));
         }
     }
@@ -1673,7 +1700,13 @@ impl PcRootSnapshot {
 
 /// After `bind_title_root_signature`: the title's root constants and views on the PC list.
 unsafe fn replay_pc_root_args(this: *mut c_void, list: &ID3D12GraphicsCommandList) {
-    let Some(snapshot) = with(this, |s| (!s.pc_args_gfx.is_empty()).then(|| s.pc_args_gfx.snapshot())) else { return };
+    let mut snapshot = PcRootSnapshot::new();
+    if !with(this, |s| {
+        s.pc_args_gfx.fill(&mut snapshot);
+        !s.pc_args_gfx.is_empty()
+    }) {
+        return;
+    }
     snapshot.calls(|call| match call {
         PcRootCall::Constants(i, values, offset) => {
             list.SetGraphicsRoot32BitConstants(i, values.len() as u32, values.as_ptr() as *const c_void, offset)
@@ -4293,8 +4326,8 @@ pub(super) unsafe extern "system" fn draw_instanced(this: *mut c_void, vertices:
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::DrawRecord);
     let _c = capture_work(this, || super::capture::WorkKind::Draw { vertices, instances, first_vertex, first_instance }, true);
     DRAW_ARGS.with(|d| d.set((false, vertices, instances, first_vertex, 0)));
-    if let Some((list, pso)) = graphics_bound(this) {
-        let t = super::gpu_profile::begin(this, with(this, |s| s.pso), super::gpu_profile::Kind::Draw, [vertices, instances, 0]);
+    if let Some((list, pso, title_pso)) = graphics_bound(this) {
+        let t = super::gpu_profile::begin(this, title_pso, super::gpu_profile::Kind::Draw, [vertices, instances, 0]);
         if !draw_rects(this, &list, pso, vertices, instances, first_vertex, first_instance) {
             super::list_x::sync_title_buffers(this, None, first_vertex, vertices, if first_instance != 0 { instances.max(2) } else { instances });
             list.DrawInstanced(vertices, instances, first_vertex, first_instance);
@@ -4337,7 +4370,7 @@ pub(super) unsafe fn prepare_indexed_draw(
     base_vertex: i32,
 ) -> Option<ListRef> {
     DRAW_ARGS.with(|d| d.set((true, indices, instances, first_index, base_vertex)));
-    graphics_bound(this).map(|(list, _)| list)
+    graphics_bound(this).map(|(list, _, _)| list)
 }
 
 /// Submit an indexed draw whose translated graphics state has already been prepared.
@@ -4377,7 +4410,8 @@ fn resolve_bound_graphics_pipeline(this: *mut c_void, list: usize) -> Option<(us
     resolve_pipeline(list, pso, resolution).map(|real| (pso, real))
 }
 
-unsafe fn graphics_bound(this: *mut c_void) -> Option<(ListRef, usize)> {
+/// The list, the pipeline the draw runs with and the title's pipeline object (for `gpu_profile`).
+unsafe fn graphics_bound(this: *mut c_void) -> Option<(ListRef, usize, usize)> {
     let list = list_ref(this)?;
     let Some((pso, real)) = resolve_bound_graphics_pipeline(this, list.as_raw() as usize) else {
         super::list_x::note_dropped_draw(this);
@@ -4429,7 +4463,7 @@ unsafe fn graphics_bound(this: *mut c_void) -> Option<(ListRef, usize)> {
             return None;
         }
         replay_pc_root_args(this, &list);
-        return Some((list, real));
+        return Some((list, real, pso));
     }
     if super::present::trace_frame() {
         trace_ui_draw(this, pso, real, false);
@@ -4438,7 +4472,7 @@ unsafe fn graphics_bound(this: *mut c_void) -> Option<(ListRef, usize)> {
         Ok(_) => {
             super::targets::note_draw(this, super::targets::RAN);
             count(DRAWS);
-            Some((list, real))
+            Some((list, real, pso))
         }
         Err(e) => {
             super::targets::note_draw(this, super::targets::SKIPPED);
