@@ -106,7 +106,7 @@ fn note_denied(bytes: u64, limit: u64, room: Option<Room>, why: &str) {
     }
 }
 
-pub(super) unsafe fn mandatory(list: *mut std::ffi::c_void, dev: &ID3D12Device, bytes: u64, what: &str) -> Option<TwoPassBuf> {
+pub(super) fn reserve_mandatory(list: *mut std::ffi::c_void, bytes: u64) -> Option<Reservation> {
     let limit = configured_limit();
     if limit == 0 { return None; }
     // Unidentified or bundle recordings may retire by age alone. Additional buffers only
@@ -118,56 +118,86 @@ pub(super) unsafe fn mandatory(list: *mut std::ffi::c_void, dev: &ID3D12Device, 
         note_denied(bytes, limit, None, "untracked recording");
         return None;
     }
-    make(dev, bytes, what, limit)
+    Reservation::take(bytes, limit)
+}
+
+pub(super) unsafe fn mandatory(list: *mut std::ffi::c_void, dev: &ID3D12Device, bytes: u64, what: &str) -> Option<TwoPassBuf> {
+    reserve_mandatory(list, bytes)?.create(dev, what)
 }
 
 #[cfg(test)]
 pub(super) fn alive_bytes() -> u64 { ALIVE.load(Ordering::Relaxed) }
 
+#[cfg(test)]
+pub(super) fn creation_attempts() -> u64 { MADE.load(Ordering::Relaxed) + FAILED.load(Ordering::Relaxed) }
+
+#[cfg(test)]
 pub(super) unsafe fn make(dev: &ID3D12Device, bytes: u64, what: &str, limit: u64) -> Option<TwoPassBuf> {
-    if limit == 0 { return None; }
-    let allocated = bytes.checked_next_multiple_of(u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT))?;
-    let before = ALIVE.load(Ordering::Relaxed);
-    if allocated > limit.saturating_sub(before) {
-        note_denied(allocated, limit, None, "credit limit");
-        return None;
+    Reservation::take(bytes, limit)?.create(dev, what)
+}
+
+/// Claim the configured credit before picking records for an indirect pair. Materialize
+/// only after the other parts of that draw are viable, with fresh OS and adapter budgets.
+pub(super) struct Reservation {
+    credit: Credit,
+    limit: u64,
+}
+
+impl Reservation {
+    fn take(bytes: u64, limit: u64) -> Option<Self> {
+        if limit == 0 { return None; }
+        let allocated = bytes.checked_next_multiple_of(u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT))?;
+        let Some(credit) = Credit::take(&ALIVE, allocated, limit) else {
+            note_denied(allocated, limit, None, "credit limit");
+            return None;
+        };
+        Some(Self { credit, limit })
     }
-    let luid = dev.GetAdapterLuid();
-    let id = (luid.LowPart, luid.HighPart);
-    let mut probe = PROBE.lock().unwrap();
-    let now = Instant::now();
-    if probe.denied.is_some_and(|(old, min, held, until)| old == id && allocated >= min && before >= held && now < until) {
-        note_denied(allocated, limit, None, "recently denied or failed allocation");
-        return None;
-    }
-    let room = probe.room(dev, id);
-    let Some(credit) = room.and_then(|r| Credit::take(&ALIVE, allocated, r.limit(limit))) else {
-        probe.denied = Some((id, allocated, before, now + Duration::from_millis(100)));
-        note_denied(allocated, limit, room, "adapter or system headroom");
-        return None;
-    };
-    // Credit covers simultaneously admitted creations, including any driver allocation
-    // that fails before returning a resource.
-    drop(probe);
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_CUSTOM, CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-        MemoryPoolPreference: D3D12_MEMORY_POOL_L0, CreationNodeMask: 1, VisibleNodeMask: 1,
-    };
-    let res = match uav_buffer(dev, allocated, what, &heap) {
-        Ok(r) => r,
-        Err(e) => {
-            let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
-            if n.is_power_of_two() { crate::xlog_warn!("D3D12.X: two-pass L0 creation failed #{n}: {e}"); }
-            PROBE.lock().unwrap().denied = Some((id, allocated, before, Instant::now() + Duration::from_millis(100)));
+
+    pub(super) fn bytes(&self) -> u64 { self.credit.bytes }
+
+    pub(super) unsafe fn create(self, dev: &ID3D12Device, what: &str) -> Option<TwoPassBuf> {
+        let Self { credit, limit } = self;
+        let allocated = credit.bytes;
+        let luid = dev.GetAdapterLuid();
+        let id = (luid.LowPart, luid.HighPart);
+        let mut probe = PROBE.lock().unwrap();
+        let claimed = ALIVE.load(Ordering::Relaxed);
+        let before = claimed - allocated;
+        let now = Instant::now();
+        if probe.denied.is_some_and(|(old, min, held, until)| old == id && allocated >= min && before >= held && now < until) {
+            note_denied(allocated, limit, None, "recently denied or failed allocation");
             return None;
         }
-    };
-    let n = MADE.fetch_add(1, Ordering::Relaxed) + 1;
-    if n.is_power_of_two() {
-        crate::xlog_info!("D3D12.X: two-pass L0 {what} #{n}: {} KiB, {} MiB alive, {} MiB configured, {} admission denials, {} creation failures, headroom bytes {room:?}",
-            allocated >> 10, ALIVE.load(Ordering::Relaxed) >> 20, limit >> 20, DENIED.load(Ordering::Relaxed), FAILED.load(Ordering::Relaxed));
+        let room = probe.room(dev, id);
+        if !room.is_some_and(|r| claimed <= r.limit(limit)) {
+            probe.denied = Some((id, allocated, before, now + Duration::from_millis(100)));
+            note_denied(allocated, limit, room, "adapter or system headroom");
+            return None;
+        }
+        // Credit covers simultaneously admitted creations, including any driver allocation
+        // that fails before returning a resource.
+        drop(probe);
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM, CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0, CreationNodeMask: 1, VisibleNodeMask: 1,
+        };
+        let res = match uav_buffer(dev, allocated, what, &heap) {
+            Ok(r) => r,
+            Err(e) => {
+                let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() { crate::xlog_warn!("D3D12.X: two-pass L0 creation failed #{n}: {e}"); }
+                PROBE.lock().unwrap().denied = Some((id, allocated, before, Instant::now() + Duration::from_millis(100)));
+                return None;
+            }
+        };
+        let n = MADE.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            crate::xlog_info!("D3D12.X: two-pass L0 {what} #{n}: {} KiB, {} MiB alive, {} MiB configured, {} admission denials, {} creation failures, headroom bytes {room:?}",
+                allocated >> 10, ALIVE.load(Ordering::Relaxed) >> 20, limit >> 20, DENIED.load(Ordering::Relaxed), FAILED.load(Ordering::Relaxed));
+        }
+        Some(TwoPassBuf { res, bytes: allocated, dev: dev.as_raw() as usize, nonlocal: Some(credit) })
     }
-    Some(TwoPassBuf { res, bytes: allocated, dev: dev.as_raw() as usize, nonlocal: Some(credit) })
 }
 
 #[cfg(test)]

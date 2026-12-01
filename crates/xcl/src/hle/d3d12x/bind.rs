@@ -3750,15 +3750,45 @@ unsafe fn scale_indirect_pipeline(dev: &ID3D12Device) -> Result<(ID3D12RootSigna
 }
 
 struct ArgumentScratch {
-    resource: ID3D12Resource,
+    storage: ArgumentStorage,
     offset: u64,
     end: u64,
-    pending: Option<TwoPassBuf>,
+}
+
+enum ArgumentStorage {
+    Ready(ID3D12Resource),
+    Nonlocal(nonlocal::Reservation),
+}
+
+impl ArgumentStorage {
+    unsafe fn materialize(self, dev: &ID3D12Device) -> Result<(ID3D12Resource, Option<TwoPassBuf>), String> {
+        match self {
+            Self::Ready(resource) => Ok((resource, None)),
+            Self::Nonlocal(reservation) => {
+                let size = reservation.bytes();
+                let block = reservation.create(dev, "two-pass argument scratch")
+                    .ok_or_else(|| refuse_two_pass("two-pass argument scratch", size, two_pass_cap()))?;
+                Ok((block.res.clone(), Some(block)))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn local(&self) -> &ID3D12Resource {
+        match self {
+            Self::Ready(resource) => resource,
+            Self::Nonlocal(_) => panic!("expected a local test buffer"),
+        }
+    }
 }
 
 /// Reserve the space before choosing a mesh record buffer. Advance the cursor only when
 /// the rewrite is ready, so a failed draw can leave its argument range available.
 unsafe fn reserve_scratch_args(this: *mut c_void, dev: &ID3D12Device, bytes: u64, immediate: bool) -> Result<ArgumentScratch, String> {
+    reserve_scratch_args_with_cap(this, dev, bytes, immediate, two_pass_cap)
+}
+
+unsafe fn reserve_scratch_args_with_cap(this: *mut c_void, dev: &ID3D12Device, bytes: u64, immediate: bool, local_limit: impl FnOnce() -> u64) -> Result<ArgumentScratch, String> {
     if bytes > SCRATCH_CAP {
         return Err(format!("its rewritten arguments are past {} MiB this recording", SCRATCH_CAP >> 20));
     }
@@ -3766,7 +3796,7 @@ unsafe fn reserve_scratch_args(this: *mut c_void, dev: &ID3D12Device, bytes: u64
     if let Some(r) = with(this, |s| {
         let (resource, cap) = s.scratch.as_ref()?;
         let end = s.scratch_used + bytes;
-        (end <= *cap).then(|| ArgumentScratch { resource: resource.clone(), offset: s.scratch_used, end, pending: None })
+        (end <= *cap).then(|| ArgumentScratch { storage: ArgumentStorage::Ready(resource.clone()), offset: s.scratch_used, end })
     }) {
         return Ok(r);
     }
@@ -3781,19 +3811,19 @@ unsafe fn reserve_scratch_args(this: *mut c_void, dev: &ID3D12Device, bytes: u64
     if size > remaining {
         return Err(format!("its rewritten arguments are past {} MiB this recording", SCRATCH_CAP >> 20));
     }
-    let cap = two_pass_cap();
+    let cap = local_limit();
     let preferred_max = if immediate { size } else { remaining };
     let Some(block) = acquire_two_pass_buf_with_cap(dev, size, preferred_max, remaining, "two-pass argument scratch", cap, FENCE_WAIT_LIMIT)? else {
         if immediate && size == u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) {
-            if let Some(block) = nonlocal::mandatory(this, dev, size, "two-pass argument scratch") {
-                return Ok(ArgumentScratch { resource: block.res.clone(), offset: 0, end: bytes, pending: Some(block) });
+            if let Some(reservation) = nonlocal::reserve_mandatory(this, size) {
+                return Ok(ArgumentScratch { storage: ArgumentStorage::Nonlocal(reservation), offset: 0, end: bytes });
             }
         }
         return Err(refuse_two_pass("two-pass argument scratch", size, cap));
     };
     let b = block.res.clone();
     install_argument_block(this, block);
-    Ok(ArgumentScratch { resource: b, offset: 0, end: bytes, pending: None })
+    Ok(ArgumentScratch { storage: ArgumentStorage::Ready(b), offset: 0, end: bytes })
 }
 
 fn install_argument_block(this: *mut c_void, block: TwoPassBuf) {
@@ -3920,7 +3950,11 @@ unsafe fn prepare_scaled_args(
         }
         None => None,
     };
-    let ArgumentScratch { resource: dst, offset: dst_off, end, pending } = scratch;
+    let ArgumentScratch { storage, offset: dst_off, end } = scratch;
+    // The records, source, count and pipeline are ready. A skipped draw releases its
+    // provisional credit without committing a physical argument buffer. Admission here
+    // also avoids consuming title-side arena space if the OS now refuses the allocation.
+    let (dst, pending) = storage.materialize(dev)?;
     let consts: Vec<u8> = [max, stride, mesh_offset, split, cap, 0, 0, count_va.is_some() as u32, 0, fb_slot].iter().flat_map(|w| w.to_le_bytes()).collect();
     let p = with(this, |s| s.arena.take(u, consts.len(), 256, &mut s.uma)).ok_or("unified memory is full")?;
     std::ptr::copy_nonoverlapping(consts.as_ptr(), p, consts.len());
@@ -9713,7 +9747,8 @@ void main(uint t : SV_GroupIndex) {
     }
 
     unsafe fn scratch_args(list: *mut c_void, dev: &ID3D12Device, bytes: u64) -> Result<(ID3D12Resource, u64), String> {
-        let ArgumentScratch { resource, offset, end, .. } = reserve_scratch_args(list, dev, bytes, false)?;
+        let ArgumentScratch { storage, offset, end } = reserve_scratch_args(list, dev, bytes, false)?;
+        let (resource, _) = storage.materialize(dev)?;
         with(list, |s| s.scratch_used = end);
         Ok((resource, offset))
     }
@@ -9734,7 +9769,7 @@ void main(uint t : SV_GroupIndex) {
             assert_eq!(with(list, |s| s.scratch_used), 0);
             // small rewrites share one block
             let (a, at_a) = scratch_args(list, &dev, 100).unwrap();
-            assert_eq!(a.as_raw(), failed.resource.as_raw());
+            assert_eq!(a.as_raw(), failed.storage.local().as_raw());
             drop(failed);
             // (a rewrite left it in INDIRECT_ARGUMENT, `two_pass_batch`)
             with(list, |s| s.scratch_in_args = true);
@@ -9874,29 +9909,29 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
                 let args = reserve_scratch_args(this, dev, 16, true).unwrap();
                 with(this, |s| s.scratch_used = args.end);
                 assert_eq!(args.offset, 0);
-                emit_transition(&list, &args.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyBufferRegion(&args.resource, args.offset, &indirect, 5 * 16, 16);
-                emit_transition(&list, &args.resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+                emit_transition(&list, args.storage.local(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                list.CopyBufferRegion(args.storage.local(), args.offset, &indirect, 5 * 16, 16);
+                emit_transition(&list, args.storage.local(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
                 Some(args)
             } else { None };
             let draws = [(0u64, 3u32), (3, 1), (4, 1), (5, 1)];
             for (first, count) in draws {
                 let immediate = if let Some(saved) = &saved {
                     if first == 5 {
-                        emit_transition(&list, &saved.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                        emit_transition(&list, saved.storage.local(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
                         None
                     } else {
                         let args = reserve_scratch_args(this, dev, u64::from(count) * 16, true).unwrap();
-                        assert_eq!((args.resource.as_raw(), args.offset), (saved.resource.as_raw(), saved.end));
+                        assert_eq!((args.storage.local().as_raw(), args.offset), (saved.storage.local().as_raw(), saved.end));
                         with(this, |s| s.scratch_used = args.end);
-                        emit_transition(&list, &args.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-                        list.CopyBufferRegion(&args.resource, args.offset, &indirect, first * 16, u64::from(count) * 16);
-                        emit_transition(&list, &args.resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                        emit_transition(&list, args.storage.local(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                        list.CopyBufferRegion(args.storage.local(), args.offset, &indirect, first * 16, u64::from(count) * 16);
+                        emit_transition(&list, args.storage.local(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
                         Some(args)
                     }
                 } else { None };
                 let (arg_buffer, offset) = immediate.as_ref().or(saved.as_ref())
-                    .map_or((&indirect, first * 16), |args| (&args.resource, args.offset));
+                    .map_or((&indirect, first * 16), |args| (args.storage.local(), args.offset));
                 let plan = two_pass_plan(count, records, with(this, |s| s.record_open));
                 // (the 256 B of records in halves of 128 B: 4 groups at most)
                 run_two_pass_plan(this, &list, &plan, &rec, rec.GetGPUVirtualAddress(), 128, |k, compute, va| {
@@ -9907,7 +9942,7 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
                 })
                 .unwrap();
                 if let Some(args) = immediate {
-                    finish_immediate_scratch_args(this, &list, &args.resource, args.offset, args.end);
+                    finish_immediate_scratch_args(this, &list, args.storage.local(), args.offset, args.end);
                 }
             }
             assert_eq!(with(this, |s| s.record_open).is_some(), records == Records::Halves, "a mesh pass left with no barrier after it");
@@ -10049,11 +10084,11 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
             println!("POOLED_SCRATCH taken={taken} second_bytes={} cap={SCRATCH_CAP}", second.0.GetDesc().Width);
             let immediate = 0x7500_1015usize as *mut c_void;
             let pair = reserve_scratch_args(immediate, &dev, 24, true).unwrap();
-            assert_eq!(pair.resource.GetDesc().Width, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64);
-            assert_ne!(pair.resource.as_raw(), large.0.as_raw(), "keep the 16 MiB block for a recording that needs it");
+            assert_eq!(pair.storage.local().GetDesc().Width, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64);
+            assert_ne!(pair.storage.local().as_raw(), large.0.as_raw(), "keep the 16 MiB block for a recording that needs it");
             drop(pair);
             let wide = reserve_scratch_args(immediate, &dev, (64 << 10) + 1, true).unwrap();
-            assert_eq!(wide.resource.GetDesc().Width, 128 << 10);
+            assert_eq!(wide.storage.local().GetDesc().Width, 128 << 10);
             assert_eq!(with(immediate, |s| s.scratch_taken), 192 << 10);
             drop(wide);
             // If it was too large for consumer, the cached block remains reusable by an empty recording.
@@ -10201,9 +10236,8 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
 
         // A pending argument reservation is abandoned if record allocation or binding fails.
         let spare = unsafe { nonlocal::make(&dev, bytes, "two-pass scratch fixture", limit) }.unwrap();
-        let pending = ArgumentScratch { resource: spare.res.clone(), offset: 0, end: 256, pending: Some(spare) };
         assert!(unsafe { nonlocal::make(&dev, bytes, "over credit", limit) }.is_none());
-        drop(pending);
+        drop(spare);
         assert_eq!(nonlocal::alive_bytes(), before + bytes);
 
         let ids = Box::new([0u8; 4]);
@@ -10264,10 +10298,41 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
             assert!(records_for_with_cap(list, need, 4096, true, 0, &mut pending).is_err());
             assert!(pending.is_none());
             assert_eq!(nonlocal::alive_bytes(), before);
+
+            // Each argument would fit by itself and each record would fit by itself, but
+            // the pair does not. The tentative argument claims credit without a GPU call.
+            let scratch_bytes = u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+            let attempts = nonlocal::creation_attempts();
+            for _ in 0..32 {
+                let scratch = reserve_scratch_args_with_cap(list, &dev, 24, true, || 0).unwrap();
+                assert_eq!(nonlocal::alive_bytes(), before + scratch_bytes);
+                assert!(records_for_with_cap(list, need, 4096, false, 0, &mut pending).is_err());
+                drop(scratch);
+            }
+            assert_eq!(nonlocal::creation_attempts(), attempts, "losing pairs never create native resources");
+            assert_eq!(nonlocal::alive_bytes(), before);
+            nonlocal::TEST_LIMIT.set(Some(limit + scratch_bytes));
+
+            // The records fit, then binding fails on an invalid title address. Neither
+            // resource is attached to a recording, and the argument never gets committed.
+            let scratch = reserve_scratch_args_with_cap(list, &dev, 24, true, || 0).unwrap();
+            let (buf, _, _, _) = records_for_with_cap(list, need, 4096, false, 0, &mut pending).unwrap();
+            assert!(prepare_scaled_args(list, &dev, scratch, 0, None, 1, 12, 0, 1, 16, None, 0).is_err());
+            drop(buf);
+            drop(pending.take());
+            assert_eq!(nonlocal::alive_bytes(), before);
+            assert_eq!(nonlocal::creation_attempts(), attempts + 1);
+            assert!(with(list, |s| s.res_buf.is_none() && s.scratch.is_none()));
+
+            let scratch = reserve_scratch_args_with_cap(list, &dev, 24, true, || 0).unwrap();
             let (buf, va, cap, layout) = records_for_with_cap(list, need, 4096, false, 0, &mut pending).unwrap();
             assert_eq!((cap, layout), (need, Records::Whole));
             assert!(with(list, |s| s.res_buf.is_none()));
             drop(buf);
+            let (argument, arg_block) = scratch.storage.materialize(&dev).unwrap();
+            install_argument_block(list, arg_block.unwrap());
+            drop(argument);
+            assert_eq!(nonlocal::creation_attempts(), attempts + 3);
             install_res_buffer(list, pending.take().unwrap());
             let (again, again_va, _, _) = records_for_with_cap(list, need, 4096, false, 0, &mut pending).unwrap();
             assert_eq!(again_va, va);
