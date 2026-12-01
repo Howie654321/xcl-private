@@ -3324,15 +3324,13 @@ unsafe fn copy_committed_region(src: usize, dst: *mut u8, len: usize) {
     copy_rec(GetCurrentProcess(), src, dst, len);
 }
 
-/// The bytes at `at` into `to` in one read, all zeros when it fails: for memory committed whole
-/// or not at all (a physical page where it is kept), with no question to Windows about it.
-pub(super) unsafe fn copy_or_zeros(at: usize, to: &mut [u8]) {
+/// Read the whole range in one operation. A failed or partial read leaves the destination
+/// unspecified until the caller retries or fills it.
+pub(super) unsafe fn try_copy_title_bytes(at: usize, to: &mut [u8]) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut read = 0usize;
-    if ReadProcessMemory(GetCurrentProcess(), at as *const c_void, to.as_mut_ptr() as *mut c_void, to.len(), &mut read) == 0 || read < to.len() {
-        to.fill(0);
-    }
+    ReadProcessMemory(GetCurrentProcess(), at as *const c_void, to.as_mut_ptr() as *mut c_void, to.len(), &mut read) != 0 && read == to.len()
 }
 
 /// `len` bytes at `at`: the committed, readable pages copied, the rest zero (a streaming pool

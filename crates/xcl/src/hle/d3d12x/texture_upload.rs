@@ -376,22 +376,48 @@ impl PageMap {
         PageMap { first: va & !(Self::PAGE - 1), at: at.into_boxed_slice() }
     }
 
-    /// The bytes of the texture's address `at` on into `to`, a 64 KiB page at a time: zeros for a
-    /// page that shows nothing (or lies past the table), where it is kept for a mapped page (one
-    /// read: a physical page is committed whole or not at all), as any title memory otherwise.
+    /// Read adjacent pages in one operation when they have adjacent backing addresses and
+    /// the same mapping type. A failed read of mapped pages falls back to the original
+    /// page boundaries so one decommitted page cannot erase its readable neighbours.
     pub unsafe fn copy(&self, at: usize, to: &mut [u8]) {
         let mut done = 0;
         while done < to.len() {
             let a = at + done;
             let (k, off) = (a.wrapping_sub(self.first) / Self::PAGE, a & (Self::PAGE - 1));
-            let n = (Self::PAGE - off).min(to.len() - done);
+            let backing = self.at.get(k).copied().filter(|_| a >= self.first).unwrap_or(0);
+            let remaining = to.len() - done;
+            let first_len = (Self::PAGE - off).min(remaining);
+            let mut n = first_len;
+            let mut next_page = k;
+            if backing != 0 {
+                while n < remaining {
+                    next_page += 1;
+                    let distance = (next_page - k) * Self::PAGE;
+                    let Some(expected) = backing.checked_add(distance) else { break };
+                    if self.at.get(next_page) != Some(&expected) { break; }
+                    n += Self::PAGE.min(remaining - n);
+                }
+            }
             let piece = &mut to[done..done + n];
-            match self.at.get(k).copied().filter(|_| a >= self.first).unwrap_or(0) {
+            match backing {
                 0 => piece.fill(0),
                 p if p & 1 != 0 => super::title_textures::read_committed_into((p & !1) + off, piece),
-                p => super::title_textures::copy_or_zeros(p + off, piece),
+                p => Self::copy_mapped_run(p + off, first_len, piece),
             }
             done += n;
+        }
+    }
+
+    unsafe fn copy_mapped_run(mut src: usize, first_len: usize, out: &mut [u8]) {
+        if super::title_textures::try_copy_title_bytes(src, out) { return; }
+        if first_len == out.len() {
+            out.fill(0);
+            return;
+        }
+        let (first, rest) = out.split_at_mut(first_len);
+        for page in std::iter::once(first).chain(rest.chunks_mut(Self::PAGE)) {
+            if !super::title_textures::try_copy_title_bytes(src, page) { page.fill(0); }
+            src += page.len();
         }
     }
 }
@@ -1320,12 +1346,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn adjacent_page_reads_keep_both_neighbours_of_an_unreadable_page() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        let page = PageMap::PAGE;
+        let va = 0x40000000;
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 3 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            std::ptr::write_bytes(base as *mut u8, 0x35, 3 * page);
+            assert_ne!(VirtualFree((base + page + PAGE) as *mut _, PAGE, MEM_DECOMMIT), 0);
+            let offset = 113;
+            let mut out = vec![0xcd; 3 * page - 2 * offset];
+            for tag in [0, 1] {
+                let map = PageMap::new(va, (0..3).map(|i| (base + i * page) | tag).collect());
+                map.copy(va + offset, &mut out);
+                assert!(out.iter().enumerate().all(|(i, &got)| {
+                    let original = i + offset;
+                    // A mapped physical page is read atomically. Default-view pages use
+                    // the readable parts of their committed Windows regions.
+                    let missing = if tag == 0 { page..2 * page } else { page + PAGE..page + 2 * PAGE };
+                    got == if missing.contains(&original) { 0 } else { 0x35 }
+                }), "mapping type {tag}");
+            }
+            assert_ne!(VirtualFree(base as *mut _, 0, MEM_RELEASE), 0);
+        }
+    }
+
     /// A texture whose GPU-view pages are kept apart is read through its table, in one read across
     /// them: two pages where they are kept, a page that shows nothing, a page never mapped (read as
     /// any memory) and a page whose memory is gone; and `changed` compares through the table.
     #[test]
     fn an_upload_reads_pages_kept_apart() {
-        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
         const VIEW: usize = 0x1_0000;
         unsafe {
             let page = |v: u8| {
@@ -1335,7 +1388,9 @@ mod tests {
                 p
             };
             let (a, b, c, gone) = (page(0x11), page(0x22), page(0x33), page(0x44));
-            VirtualFree(gone as *mut c_void, 0, MEM_RELEASE);
+            // Preserve the address while it stands for an unreadable page in the map.
+            // Concurrent allocations can reuse a released address before the read.
+            assert_ne!(VirtualFree(gone as *mut c_void, VIEW, MEM_DECOMMIT), 0);
             // (the texture's own address: a GPU view's, never touched here)
             let first = 0x7E5A_0000_0000usize;
             let m = PageMap::new(first + 0x8000, vec![a, b, 0, c | 1, gone]);
@@ -1362,7 +1417,7 @@ mod tests {
             assert_eq!(look(), Change::None);
             *((b + 0x1005) as *mut u8) ^= 1;
             assert_eq!(look(), Change::Parts(vec![(VIEW + 0x1000, VIEW + 0x2000)]), "the page that differs where it is kept");
-            for p in [a, b, c] {
+            for p in [a, b, c, gone] {
                 VirtualFree(p as *mut c_void, 0, MEM_RELEASE);
             }
         }
