@@ -1277,6 +1277,8 @@ pub(super) fn on_execute_bundle(parent: usize, bundle: usize) {
 
 pub(super) unsafe extern "system" fn execute_bundle(this: *mut c_void, bundle: *mut c_void) {
     on_execute_bundle(this as usize, bundle as usize);
+    // the bundle's root signature and arguments stay on this list after it
+    super::bind::note_graphics_roots_changed(this);
     pc::<unsafe extern "system" fn(*mut c_void, *mut c_void)>(this, 27)(this, bundle);
 }
 
@@ -4719,7 +4721,7 @@ pub(super) unsafe fn record_deferred(wrapper: *mut c_void) {
             None => super::alloc_pool::title_reset(own).unwrap_or_else(|| real::reset_pc_allocator(own)),
         };
         if hr >= 0 {
-            hr = super::alloc_pool::reset_list(seg as usize, own as usize, ty.0, |pc_alloc| pc::<unsafe extern "system" fn(*mut c_void, usize, usize) -> i32>(seg, PC_RESET)(seg, pc_alloc, 0));
+            hr = super::alloc_pool::reset_list(seg as usize, own as usize, ty.0, |pc_alloc| pc_reset(seg, pc_alloc, 0));
         }
         real::preserve_vtable(seg, ext);
         if hr < 0 {
@@ -5090,6 +5092,14 @@ unsafe fn reserve_closed_segment(
 }
 
 /// A closed standby must not look recordable if its Reset as the continuation later fails.
+/// The PC Reset of `list` (its allocator, initial pipeline). A Reset drops the list's root
+/// signature and arguments: `bind` binds the title's again in full (`note_graphics_roots_changed`).
+unsafe fn pc_reset(list: *mut c_void, alloc: usize, pso: usize) -> i32 {
+    let hr = pc::<unsafe extern "system" fn(*mut c_void, usize, usize) -> i32>(list, PC_RESET)(list, alloc, pso);
+    super::bind::note_graphics_roots_changed(list);
+    hr
+}
+
 fn note_reserved_closed(list: usize, ty: D3D12_COMMAND_LIST_TYPE) {
     clear_segment_state(list);
     let mut g = LISTS.lock().unwrap();
@@ -5101,7 +5111,7 @@ fn note_reserved_closed(list: usize, ty: D3D12_COMMAND_LIST_TYPE) {
 unsafe fn reset_reserved_segment(list: *mut c_void, alloc: usize, ty: D3D12_COMMAND_LIST_TYPE, init_pso: usize) -> bool {
     let ext = *(list as *const usize);
     let hr = super::alloc_pool::reset_list(list as usize, alloc, ty.0, |pc_alloc| {
-        pc::<unsafe extern "system" fn(*mut c_void, usize, usize) -> i32>(list, PC_RESET)(list, pc_alloc, init_pso)
+        pc_reset(list, pc_alloc, init_pso)
     });
     real::preserve_vtable(list, ext);
     if hr >= 0 {
@@ -5816,7 +5826,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     let ext_closed = *(target as *const usize);
     let (init_pso, init_generation) = super::bind::initial_pipeline(target);
     let reset_hr = super::alloc_pool::reset_list(target as usize, alloc, list_type(target).0, |pc_alloc| {
-        pc::<unsafe extern "system" fn(*mut c_void, usize, usize) -> i32>(target, PC_RESET)(target, pc_alloc, init_pso)
+        pc_reset(target, pc_alloc, init_pso)
     });
     real::preserve_vtable(target, ext_closed);
     settle_kickoff_standby(
@@ -6602,7 +6612,7 @@ unsafe fn reset_pc_inner(this: *mut c_void, alloc: usize, pso: usize) -> i32 {
     let mut on = alloc;
     let hr = super::alloc_pool::reset_list(this as usize, alloc, ty, |pc_alloc| {
         on = pc_alloc;
-        pc::<unsafe extern "system" fn(*mut c_void, usize, usize) -> i32>(this, PC_RESET)(this, pc_alloc, resolved)
+        pc_reset(this, pc_alloc, resolved)
     });
     real::preserve_vtable(this, ext);
     if hr < 0 {

@@ -30,8 +30,11 @@ struct State {
     /// untranslated pipeline – created with it – since SetGraphicsRootSignature binds nothing
     rs_gfx: usize,
     /// the title's graphics root arguments as the PC takes them, for a draw with an untranslated
-    /// pipeline (`replay_pc_root_args`)
+    /// pipeline (`bind_title_root_args`)
     pc_args_gfx: PcRootArgs,
+    /// the title's root signature and arguments are on the PC list as of this `gfx_epoch` (with
+    /// that root signature): a draw sends only the arguments changed since
+    pc_applied: Option<(u64, usize)>,
     pso: usize,
     /// Retained nonblocking decision for `pso`.
     resolution: Option<super::pso_async::PipelineResolution>,
@@ -818,12 +821,23 @@ const STATE_SHARDS: usize = 64;
 struct BindEntry {
     live: AtomicBool,
     state: Mutex<State>,
+    /// bumped whenever XCL itself changes the PC list's graphics root signature or arguments
+    /// (`note_graphics_roots_changed`), outside `state`'s lock: `bind_title_root_args` then binds
+    /// the title's again in full
+    gfx_epoch: AtomicU64,
 }
 
 impl Default for BindEntry {
     fn default() -> Self {
-        Self { live: AtomicBool::new(true), state: Mutex::new(State::default()) }
+        Self { live: AtomicBool::new(true), state: Mutex::new(State::default()), gfx_epoch: AtomicU64::new(0) }
     }
+}
+
+/// XCL is about to bind a graphics root signature or arguments of its own on `list` (a translated
+/// pipeline's, a two-pass stage's, a bundle's): what `bind_title_root_args` left on the PC list
+/// is gone. Takes no state lock.
+pub(super) fn note_graphics_roots_changed(list: *mut c_void) {
+    state_entry(list as usize).gfx_epoch.fetch_add(1, Ordering::AcqRel);
 }
 
 const STATE_CACHE_ENTRIES: usize = 4;
@@ -1013,7 +1027,7 @@ impl BindStateBench {
                     resolution: Some(resolutions[worker].retained_resolution()),
                     ..Default::default()
                 }),
-            });
+            gfx_epoch: AtomicU64::new(0), });
             assert!(STATES.insert(list, entry).is_none());
         }
         Self { _resolutions: resolutions, lists, _keys: keys }
@@ -1084,6 +1098,7 @@ fn install_reset(
         s.args_gfx.clear();
         s.rs_gfx = 0;
         s.pc_args_gfx.clear();
+        s.pc_applied = None;
         s.heaps = [0; 2];
         // (the scratch blocks are in `res_retired` already)
         (s.scratch, s.scratch_used, s.scratch_taken, s.scratch_in_args, s.record_open) = (None, 0, 0, false, None);
@@ -1188,6 +1203,7 @@ fn install_clear_state(
         s.args_gfx.clear();
         s.rs_gfx = 0;
         s.pc_args_gfx.clear();
+        s.pc_applied = None;
         s.heaps = [0; 2];
         old_resolution
     });
@@ -1288,6 +1304,8 @@ pub(super) fn install_prepared_split(prepared: PreparedSplit) {
         s.args_gfx = args_gfx;
         s.rs_gfx = rs_gfx;
         s.pc_args_gfx = pc_args_gfx;
+        // a new PC list: nothing of the title's is bound on it yet
+        s.pc_applied = None;
         s.pso = pso;
         s.heaps = heaps;
         std::mem::replace(&mut s.resolution, resolution)
@@ -1583,7 +1601,7 @@ enum PcView {
 
 /// The title's graphics root constants and root views as the PC's calls take them. A draw with
 /// an untranslated pipeline (the title's own PC shaders, a stand-in) binds the title's root
-/// signature; these go after it (`replay_pc_root_args`). They were kept for translated
+/// signature; these go after it (`bind_title_root_args`). They were kept for translated
 /// pipelines only: a PC pipeline drew with none (a root view at address 0 hung the device).
 /// Descriptor tables are not kept (a console heap's handle is not the PC heap's).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1593,30 +1611,77 @@ struct PcRootArgs {
     /// parameter → view and its PC address (`list_x::pc_va` of the title's, when it was set: a
     /// translation at each draw was a tenth of a draw's time)
     views: std::collections::BTreeMap<u32, (PcView, u64)>,
+    /// set since the last `take_*` (in the order set; duplicates allowed)
+    changed_constants: Vec<(u32, u32)>,
+    changed_views: Vec<u32>,
 }
 
 impl PcRootArgs {
     fn clear(&mut self) {
         self.constants.clear();
         self.views.clear();
+        self.changed_constants.clear();
+        self.changed_views.clear();
     }
 
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.constants.is_empty() && self.views.is_empty()
     }
 
     fn constants(&mut self, i: u32, offset: u32, values: &[u32]) {
         for (k, &v) in values.iter().enumerate() {
-            self.constants.insert((i, offset.wrapping_add(k as u32)), v);
+            let key = (i, offset.wrapping_add(k as u32));
+            self.constants.insert(key, v);
+            if self.changed_constants.len() < 64 {
+                self.changed_constants.push(key);
+            }
         }
     }
 
     fn view(&mut self, i: u32, kind: PcView, va: u64) {
         self.views.insert(i, (kind, va));
+        if self.changed_views.len() < 32 {
+            self.changed_views.push(i);
+        }
+    }
+
+    /// All of them into `out`; nothing is changed after.
+    fn take_all(&mut self, out: &mut PcRootSnapshot) {
+        self.fill(out);
+        self.changed_constants.clear();
+        self.changed_views.clear();
+    }
+
+    /// The ones set since the last `take_*` into `out` (in key order); nothing is changed after.
+    /// More than the snapshot holds (64 constants or 32 views set since): all of them.
+    fn take_changed(&mut self, out: &mut PcRootSnapshot) {
+        if self.changed_constants.len() >= 64 || self.changed_views.len() >= 32 {
+            return self.take_all(out);
+        }
+        out.constants = 0;
+        out.view_count = 0;
+        self.changed_constants.sort_unstable();
+        self.changed_constants.dedup();
+        for key in self.changed_constants.drain(..) {
+            if let Some(&v) = self.constants.get(&key) {
+                out.keys[out.constants].write(key);
+                out.values[out.constants].write(v);
+                out.constants += 1;
+            }
+        }
+        self.changed_views.sort_unstable();
+        self.changed_views.dedup();
+        for i in self.changed_views.drain(..) {
+            if let Some(&(kind, va)) = self.views.get(&i) {
+                out.views[out.view_count].write((i, kind, va));
+                out.view_count += 1;
+            }
+        }
     }
 }
 
-/// What `replay_pc_root_args` copies out of the list's state, without allocating: a root
+/// What `bind_title_root_args` copies out of the list's state, without allocating: a root
 /// signature has at most 64 DWORDs of arguments (a constant takes 1, a root view 2). The arrays
 /// are left uninitialised and filled in place (`PcRootArgs::fill`): zeroing and moving the whole
 /// struct on each draw was most of the replay's time.
@@ -1698,15 +1763,32 @@ impl PcRootSnapshot {
     }
 }
 
-/// After `bind_title_root_signature`: the title's root constants and views on the PC list.
-unsafe fn replay_pc_root_args(this: *mut c_void, list: &ID3D12GraphicsCommandList) {
+/// Before a draw with an untranslated pipeline: the title's graphics root signature and its root
+/// constants and views on the PC list. When they are there already (`pc_applied`: XCL bound
+/// nothing of its own since), only the arguments the title set since; else the root signature
+/// and all of them. False: no root signature to bind (`bind_root_signature`).
+unsafe fn bind_title_root_args(this: *mut c_void, list: &ID3D12GraphicsCommandList) -> bool {
+    let epoch = state_entry(this as usize).gfx_epoch.load(Ordering::Acquire);
     let mut snapshot = PcRootSnapshot::new();
-    if !with(this, |s| {
-        s.pc_args_gfx.fill(&mut snapshot);
-        !s.pc_args_gfx.is_empty()
-    }) {
-        return;
+    let (rs, full) = with(this, |s| {
+        let full = s.pc_applied != Some((epoch, s.rs_gfx));
+        if full {
+            s.pc_args_gfx.take_all(&mut snapshot);
+        } else {
+            s.pc_args_gfx.take_changed(&mut snapshot);
+        }
+        s.pc_applied = (s.rs_gfx != 0).then_some((epoch, s.rs_gfx));
+        (s.rs_gfx, full)
+    });
+    if full && !bind_root_signature(this, list, rs) {
+        return false;
     }
+    emit_pc_root_args(list, &snapshot);
+    true
+}
+
+/// The title's root constants and views of `snapshot` on the PC list.
+unsafe fn emit_pc_root_args(list: &ID3D12GraphicsCommandList, snapshot: &PcRootSnapshot) {
     snapshot.calls(|call| match call {
         PcRootCall::Constants(i, values, offset) => {
             list.SetGraphicsRoot32BitConstants(i, values.len() as u32, values.as_ptr() as *const c_void, offset)
@@ -2507,6 +2589,7 @@ fn batch_commands(steps: &[Step], records: usize, open: bool) -> Vec<Cmd> {
 /// `cmds` (`batch_commands` of `draws`) on the list `this`.
 /// `binds`: the run's pipeline sets (`RunItem::Bind`), in the order of their `Cmd::Bind`s.
 unsafe fn emit_commands(this: *mut c_void, list: &ID3D12GraphicsCommandList, cmds: &[Cmd], draws: &[&DeferredDraw], binds: &[(usize, Option<&super::pso_async::PipelineResolution>)]) {
+    note_graphics_roots_changed(this);
     let mut next_bind = binds.iter();
     type Ei = unsafe extern "system" fn(*mut c_void, usize, u32, usize, u64, usize, u64);
     type Dm = unsafe extern "system" fn(*mut c_void, u32, u32, u32);
@@ -3235,6 +3318,9 @@ struct StageBind {
 
 /// `stage` on `list`: root signature, root views, pipeline.
 unsafe fn emit_two_pass_stage(list: &ID3D12GraphicsCommandList, stage: &StageBind, compute_pass: bool) {
+    if !compute_pass {
+        note_graphics_roots_changed(list.as_raw());
+    }
     let (rs_raw, pso_raw) = (stage.rs as *mut c_void, stage.pso as *mut c_void);
     let (Some(rs), Some(pc)) = (ID3D12RootSignature::from_raw_borrowed(&rs_raw), ID3D12PipelineState::from_raw_borrowed(&pso_raw)) else { return };
     if compute_pass {
@@ -3549,8 +3635,10 @@ fn draw_pipeline(resolved: usize, bound_unbuilt: bool) -> DrawPipeline {
 /// False: the list has none (the draw is skipped – it would run under whatever root signature a
 /// translated draw left, XCL's ABI or a two-pass one), except on a bundle, which takes its
 /// caller's.
-unsafe fn bind_title_root_signature(this: *mut c_void, list: &ID3D12GraphicsCommandList) -> bool {
-    let rs = with(this, |s| s.rs_gfx) as *mut c_void;
+/// The title's root signature `rs` on the PC list (false: none, unless `this` is a bundle, which
+/// inherits its caller's).
+unsafe fn bind_root_signature(this: *mut c_void, list: &ID3D12GraphicsCommandList, rs: usize) -> bool {
+    let rs = rs as *mut c_void;
     if let Some(r) = ID3D12RootSignature::from_raw_borrowed(&rs) {
         list.SetGraphicsRootSignature(r);
         return true;
@@ -3558,7 +3646,7 @@ unsafe fn bind_title_root_signature(this: *mut c_void, list: &ID3D12GraphicsComm
     super::list_x::tracked_list_type(this) == Some(D3D12_COMMAND_LIST_TYPE_BUNDLE)
 }
 
-/// A draw skipped by `bind_title_root_signature` (logged the first 4 times).
+/// A draw skipped by `bind_title_root_args` (logged the first 4 times).
 fn note_no_root_signature() {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if N.fetch_add(1, Ordering::Relaxed) < 4 {
@@ -3684,13 +3772,12 @@ pub(super) unsafe extern "system" fn dispatch_mesh(this: *mut c_void, x: u32, y:
         return;
     }
     let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return };
-    if !bind_title_root_signature(this, list) {
+    if !bind_title_root_args(this, list) {
         note_no_root_signature();
         mesh_work(this, super::targets::SKIPPED);
         count(DRAWS_SKIPPED);
         return;
     }
-    replay_pc_root_args(this, list);
     mesh_work(this, super::targets::PC);
     count(DRAWS_PC);
     super::watch::note(raw_pso, super::watch::PC_MESH, [x, y, z]);
@@ -3972,7 +4059,7 @@ unsafe fn execute_indirect_snapshot(
         // a PC pipeline: the title's root signature, as for a draw (`graphics_bound`)
         // (a dispatch does not use it: it goes on without one)
         let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return };
-        if !bind_title_root_signature(this, list) && !dispatches {
+        if !bind_title_root_args(this, list) && !dispatches {
             note_no_root_signature();
             ei_work(this, dispatches, super::targets::SKIPPED);
             count(DRAWS_SKIPPED);
@@ -3981,6 +4068,8 @@ unsafe fn execute_indirect_snapshot(
         ei_work(this, dispatches, super::targets::PC);
         let t = super::gpu_profile::begin(this, pso, super::gpu_profile::Kind::PcIndirect, [max, 0, 0]);
         fresh_indirect_arguments(this, || pc(this, sig, max, args, args_off, count_buf, count_off));
+        // (its command signature can set root arguments of its own)
+        note_graphics_roots_changed(this);
         super::gpu_profile::end(this, t);
         return;
     }
@@ -4458,11 +4547,10 @@ unsafe fn graphics_bound(this: *mut c_void) -> Option<(ListRef, usize, usize)> {
             super::list_x::note_dropped_draw(this);
         }
         // a PC pipeline (also a stand-in or fallback): the title's root signature
-        if !bind_title_root_signature(this, &list) {
+        if !bind_title_root_args(this, &list) {
             note_no_root_signature();
             return None;
         }
-        replay_pc_root_args(this, &list);
         return Some((list, real, pso));
     }
     if super::present::trace_frame() {
@@ -5352,6 +5440,9 @@ pub(super) unsafe fn rebind(this: *mut c_void, list: &ID3D12GraphicsCommandList,
 /// A bind's root signature and its six root views (`io`, res, the four memory windows)
 unsafe fn set_abi_roots(list: &ID3D12GraphicsCommandList, b: &Bound, gfx: bool) {
     if gfx {
+        note_graphics_roots_changed(list.as_raw());
+    }
+    if gfx {
         list.SetGraphicsRootSignature(&b.rs);
         for (k, v) in b.views.iter().enumerate() {
             list.SetGraphicsRootUnorderedAccessView(k as u32, *v);
@@ -5556,6 +5647,37 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    /// After a full bind, a draw sends only what the title set since: each changed constant once
+    /// (consecutive ones in one call) and the changed views; then nothing; more changes than the
+    /// snapshot holds send everything.
+    #[test]
+    fn pc_root_args_send_only_what_changed_since() {
+        let calls = |snap: &PcRootSnapshot| {
+            let mut out = Vec::new();
+            snap.calls(|call| out.push(format!("{call:?}")));
+            out
+        };
+        let mut a = PcRootArgs::default();
+        a.constants(0, 0, &[1, 2, 3]);
+        a.view(1, PcView::Srv, 0x1000);
+        let mut snap = PcRootSnapshot::new();
+        a.take_all(&mut snap);
+        assert_eq!(calls(&snap), vec!["Constants(0, [1, 2, 3], 0)", "View(1, Srv, 4096)"]);
+        a.take_changed(&mut snap);
+        assert!(calls(&snap).is_empty(), "nothing set since");
+        a.constants(0, 2, &[30]);
+        a.constants(0, 1, &[20]);
+        a.constants(0, 2, &[31]);
+        a.view(1, PcView::Srv, 0x2000);
+        a.take_changed(&mut snap);
+        assert_eq!(calls(&snap), vec!["Constants(0, [20, 31], 1)", "View(1, Srv, 8192)"]);
+        for k in 0..70 {
+            a.constants(0, k % 3, &[k]);
+        }
+        a.take_changed(&mut snap);
+        assert_eq!(calls(&snap), vec!["Constants(0, [69, 67, 68], 0)", "View(1, Srv, 8192)"], "past the snapshot: all of them");
+    }
 
     /// A PC pipeline's root arguments: constants at consecutive offsets in one call, the newest
     /// value of each, nothing after a clear.

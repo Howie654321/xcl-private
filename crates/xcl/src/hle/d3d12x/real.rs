@@ -4319,6 +4319,8 @@ unsafe extern "system" fn cl_reset(this: *mut c_void, allocator: *mut c_void, in
             super::title_textures::forget_list_closed(this as usize);
         }
         super::list_x::on_pc_reset(this);
+        // a native Reset drops the list's root signature and arguments (`bind_title_root_args`)
+        super::bind::note_graphics_roots_changed(this);
         prepared.record_generation(this as usize);
         super::dred::reset(this);
         if !initial_state.is_null() && resolved != 0 {
@@ -11620,6 +11622,7 @@ pub(super) unsafe fn clear_pipeline_exact(this: *mut c_void, original: usize, ra
     type F = unsafe extern "system" fn(*mut c_void, *mut c_void);
     let f: F = std::mem::transmute(orig_fn(this, slot!(this, "ClearState")));
     f(this, raw as *mut c_void);
+    super::bind::note_graphics_roots_changed(this);
     if original != 0 && raw != 0 {
         super::dred::mark_pipeline(this, original, raw);
     }
@@ -11634,6 +11637,7 @@ unsafe extern "system" fn cl_execute_bundle(this: *mut c_void, bundle: *mut c_vo
     super::list_x::on_execute_bundle(this as usize, bundle as usize);
     let f: F = std::mem::transmute(orig_fn(this, slot!(this, "ExecuteBundle")));
     f(this, bundle);
+    super::bind::note_graphics_roots_changed(this);
 }
 
 /// The title's markers are counted for `XCL_DRED=1`'s pipeline labels (`dred`).
