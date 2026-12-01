@@ -4561,7 +4561,8 @@ unsafe fn graphics_bound(this: *mut c_void) -> Option<(ListRef, usize, usize)> {
             }
         }
         // a pending stand-in draws nothing: an occlusion query around it resolves as visible
-        if super::pso_async::is_pending(pso) {
+        // (asked only while a list has a query open: the lookup is a lock each draw)
+        if super::list_x::occlusion_open() && super::pso_async::is_pending(pso) {
             super::list_x::note_dropped_draw(this);
         }
         // a PC pipeline (also a stand-in or fallback): the title's root signature

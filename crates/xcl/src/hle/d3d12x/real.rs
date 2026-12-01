@@ -9146,6 +9146,14 @@ impl Drop for TwoPassPso {
 }
 
 static TWO_PASS: Mutex<Option<HashMap<usize, std::sync::Arc<TwoPassPso>>>> = Mutex::new(None);
+/// a pipeline was ever put in `TWO_PASS`: until then `two_pass_of_exact` (a lookup each draw with
+/// a PC pipeline) takes no lock (`ANY_RECT_LIST_GS`)
+static ANY_TWO_PASS: AtomicBool = AtomicBool::new(false);
+
+fn insert_two_pass(pso: usize, passes: TwoPassPso) {
+    TWO_PASS.lock().unwrap().get_or_insert_with(HashMap::new).insert(pso, std::sync::Arc::new(passes));
+    ANY_TWO_PASS.store(true, Ordering::Release);
+}
 
 /// The compute pass of a pipeline state XCL built from console MS / GS code.
 pub fn two_pass_of(pso: usize) -> Option<std::sync::Arc<TwoPassPso>> {
@@ -9156,6 +9164,9 @@ pub fn two_pass_of(pso: usize) -> Option<std::sync::Arc<TwoPassPso>> {
 /// (`pso_async::resolve_wait`) records its passes with what that gave. (Resolved again, a build
 /// that finished in between gave the two-pass entry while the draw held the stand-in.)
 pub fn two_pass_of_exact(pso: usize) -> Option<std::sync::Arc<TwoPassPso>> {
+    if !ANY_TWO_PASS.load(Ordering::Acquire) {
+        return None;
+    }
     TWO_PASS.lock().unwrap().as_ref()?.get(&pso).cloned()
 }
 
@@ -9178,16 +9189,16 @@ pub fn driver_cache_stats() -> (u64, u64, u64) {
 #[cfg(test)]
 pub(super) fn register_two_pass_for_test(pso: usize, kind: &'static str) {
     if pso != 0 {
-        TWO_PASS.lock().unwrap().get_or_insert_with(HashMap::new).insert(
+        insert_two_pass(
             pso,
-            std::sync::Arc::new(TwoPassPso {
+            TwoPassPso {
                 compute: 0,
                 compute_rs: 0,
                 mesh_rs: 0,
                 record: crate::gpu::recomp::MsInterface { outputs: Vec::new(), threads: 64, max_vertices: 64, max_primitives: 64 },
                 mesh_groups_per_record: 1,
                 kind,
-            }),
+            },
         );
     }
 }
@@ -9833,7 +9844,7 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
     let mesh_pso = mesh_pso.into_raw();
     *ppv = mesh_pso;
     note_pso_rs(mesh_pso, mesh_rs);
-    TWO_PASS.lock().unwrap().get_or_insert_with(HashMap::new).insert(mesh_pso as usize, std::sync::Arc::new(TwoPassPso { compute: compute as usize, compute_rs: rs as usize, mesh_rs: mesh_rs as usize, record: tp.record, mesh_groups_per_record: tp.mesh_groups_per_record, kind }));
+    insert_two_pass(mesh_pso as usize, TwoPassPso { compute: compute as usize, compute_rs: rs as usize, mesh_rs: mesh_rs as usize, record: tp.record, mesh_groups_per_record: tp.mesh_groups_per_record, kind });
     let n = TRANSLATED_PSO.fetch_add(1, Ordering::Relaxed);
     if n < 5 || n % 1000 == 0 || pso_trace() {
         crate::xlog_info!("D3D12.X: pipeline from the console {kind} in two passes (compute {} B + mesh {} B DXIL; blobs reused: compute {creused}, mesh {greused})", tp.cs.len(), tp.ms.len());

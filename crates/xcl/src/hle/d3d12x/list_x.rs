@@ -231,6 +231,11 @@ impl Occlusion {
 /// Called by `bind` when a graphics draw on `list` is skipped or uses a pending stand-in PSO:
 /// if `list` currently has an open occlusion query, force it to resolve as visible so the title
 /// does not falsely occlusion-cull world geometry while shaders compile or fail to bind.
+/// A list has an occlusion query open (`note_dropped_draw` has something to mark).
+pub(super) fn occlusion_open() -> bool {
+    ACTIVE_OCCLUSION_LISTS.load(Ordering::Relaxed) != 0
+}
+
 pub(super) fn note_dropped_draw(list: *mut c_void) {
     if list.is_null() || ACTIVE_OCCLUSION_LISTS.load(Ordering::Relaxed) == 0 {
         return;
