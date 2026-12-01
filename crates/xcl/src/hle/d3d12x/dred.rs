@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 use windows::core::Interface;
-use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, D3D12_AUTO_BREADCRUMB_OP_SETMARKER};
+use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12GraphicsCommandList_Vtbl, D3D12_AUTO_BREADCRUMB_OP_SETMARKER};
 
 /// translated pipeline → its label
 static LABELS: Mutex<Option<HashMap<usize, String>>> = Mutex::new(None);
@@ -65,14 +65,27 @@ pub unsafe fn mark_pipeline(list: *mut c_void, pso: usize, bound: usize) {
     push(list as usize, Some(text));
     if let Some(l) = ID3D12GraphicsCommandList::from_raw_borrowed(&list) {
         // DRED's node may give the list's name and not its pointer (NVIDIA, Windows 26300)
-        if first {
+        if first && has_method(list, SET_NAME) {
             let _ = l.SetName(&windows::core::HSTRING::from(format!("xcl list {:#x}", list as usize)));
         }
-        let w: Vec<u16> = "xcl pipeline".encode_utf16().chain([0]).collect();
-        OWN_MARKER.with(|f| f.set(true));
-        l.SetMarker(0, Some(w.as_ptr() as *const c_void), (w.len() * 2) as u32);
-        OWN_MARKER.with(|f| f.set(false));
+        if has_method(list, SET_MARKER) {
+            let w: Vec<u16> = "xcl pipeline".encode_utf16().chain([0]).collect();
+            OWN_MARKER.with(|f| f.set(true));
+            l.SetMarker(0, Some(w.as_ptr() as *const c_void), (w.len() * 2) as u32);
+            OWN_MARKER.with(|f| f.set(false));
+        }
     }
+}
+
+const SET_NAME: usize = std::mem::offset_of!(ID3D12GraphicsCommandList_Vtbl, base__.base__.base__.SetName) / std::mem::size_of::<usize>();
+const SET_MARKER: usize = std::mem::offset_of!(ID3D12GraphicsCommandList_Vtbl, SetMarker) / std::mem::size_of::<usize>();
+
+/// Whether `obj`'s vtable has `slot` filled. A PC list (adopted or not) has every method; the
+/// tests' stand-in lists fill only what they use, and calling an empty slot crashed them with
+/// `XCL_DRED` set.
+unsafe fn has_method(obj: *mut c_void, slot: usize) -> bool {
+    let vt = *(obj as *const *const usize);
+    !vt.is_null() && *vt.add(slot) != 0
 }
 
 /// The title's own `SetMarker` on `list`: counted, so the labels after it stay in step.
@@ -220,6 +233,19 @@ mod tests {
         assert_eq!(recording_of(&recordings, &new_history).unwrap()[0].as_deref(), Some("cs new"));
         // no recording with that many markers: the newest
         assert_eq!(recording_of(&recordings, &[46, 0, 0, 0, 6]).unwrap()[0].as_deref(), Some("cs new"));
+    }
+
+    #[test]
+    fn only_filled_vtable_slots_are_called() {
+        let mut vtable = [0usize; 64];
+        vtable[SET_MARKER] = 1;
+        let object = [vtable.as_ptr() as usize];
+        let list = object.as_ptr() as *mut c_void;
+        unsafe {
+            assert!(has_method(list, SET_MARKER));
+            assert!(!has_method(list, SET_NAME));
+        }
+        assert_eq!((SET_NAME, SET_MARKER), (6, 56), "ID3D12GraphicsCommandList: SetName, SetMarker");
     }
 
     #[test]

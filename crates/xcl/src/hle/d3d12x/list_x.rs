@@ -8356,7 +8356,9 @@ mod tests {
     fn reset_commits_state_only_after_native_success_and_always_restores_vtable() {
         let mut native = vec![0usize; PC_RESET + 1];
         native[PC_RESET] = reset_test_native as usize;
-        let extended = [native.as_ptr() as usize, 0usize];
+        // a whole (empty) vtable after the original's pointer: XCL_DRED asks for SetName/SetMarker
+        let mut extended = [0usize; 65];
+        extended[0] = native.as_ptr() as usize;
         let ext = unsafe { extended.as_ptr().add(1) as usize };
         let replacement = 0x1234_5678usize;
         let mut object = [ext];
