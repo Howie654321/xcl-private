@@ -3698,6 +3698,43 @@ mod tests {
         }
     }
 
+    /// A page freed twice and then a page mapped away from home: the mapping of the page freed
+    /// goes (its address keeps its bytes), and the block stays for the page still allocated.
+    #[test]
+    fn repeated_free_then_freeing_a_page_mapped_away_keeps_the_last_sibling() {
+        unsafe {
+            if crate::gpu::uma::get().is_none() {
+                crate::gpu::recomp::runner::skip_test("no UMA");
+                return;
+            }
+            let mut n = 3;
+            let mut pages = [0; 3];
+            assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()), 1);
+            let [first, mut away, mut last] = pages;
+            let at = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize;
+            assert_ne!(at, 0);
+            assert_eq!(MapTitlePhysicalPages(at as *mut c_void, 1, 0, 0, &mut away) as usize, at);
+            assert!(physical_page_at(at));
+            assert!(write_physical_pages(&[away], 0, &[0xB6]));
+            assert!(write_physical_pages(&[last], 0, &[0x5C]));
+
+            let mut twice = [first, first];
+            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 2, twice.as_mut_ptr()), 1);
+            assert!(physical_page_at(at), "a repeated free of another page keeps this mapping");
+
+            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, &mut away), 1);
+            assert!(!physical_page_at(at), "a freed page is no longer mapped there");
+            assert_eq!(*(at as *const u8), 0xB6, "the address keeps its bytes");
+            let mut byte = [0];
+            assert!(read_physical_pages(&[last], 0, &mut byte), "the page still allocated keeps its block");
+            assert_eq!(byte, [0x5C]);
+
+            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, &mut last), 1);
+            assert!(page_home(last).is_none());
+            mem::VirtualFree(at as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+
     #[test]
     fn physical_pages_in_uma() {
         unsafe {
