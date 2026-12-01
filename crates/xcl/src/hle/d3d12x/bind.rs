@@ -3809,13 +3809,13 @@ unsafe fn execute_indirect_snapshot(
     if gfx && super::present::trace_frame() {
         trace_ui_draw(this, raw_pso, pso, true);
     }
+    // (binds a compute root signature and a pipeline: before the dispatch's or draw's own)
+    let checked = super::indirect_guard::check(this, pso, sig, max, args, args_off, count_buf);
     // a split compute program's one Dispatch-only command runs its chain (`dispatch_chain`)
     if compute && max == 1 && count_buf == 0 && signature.dispatch_only().is_some() {
         use super::real::dispatch_chain::Indirect;
-        let chained = indirect_address(args, args_off_title, args_off).map_or(Ok(Indirect::Whole), |address| {
-            super::real::dispatch_chain::execute_indirect(list, raw_pso, pso, with(this, |s| s.allocator), address,
-                |root| bind_abi_with_root_resolved(this, list, raw_pso, pso, false, root, [0; 3], None, 0).map(|_| ()))
-        });
+        let chained = execute_indirect_chain(this, list, raw_pso, pso, with(this, |s| s.allocator), checked.as_ref(), args, args_off_title, args_off,
+            |root| bind_abi_with_root_resolved(this, list, raw_pso, pso, false, root, [0; 3], None, 0).map(|_| ()));
         match chained {
             Ok(Indirect::Ran) => {
                 ei_work(this, dispatches, super::targets::RAN);
@@ -3834,8 +3834,6 @@ unsafe fn execute_indirect_snapshot(
             }
         }
     }
-    // (binds a compute root signature and a pipeline: before the dispatch's or draw's own)
-    let checked = super::indirect_guard::check(this, pso, sig, max, args, args_off, count_buf);
     match bind_abi_resolved(this, list, raw_pso, pso, gfx) {
         Ok(b) => {
             let mut whole = None;
@@ -3958,6 +3956,36 @@ thread_local! {
 #[cfg(test)]
 fn take_indirect_skip_counts() -> [u32; 2] {
     INDIRECT_SKIP_COUNTS.with(|counts| counts.replace([0; 2]))
+}
+
+/// A split compute program's one Dispatch-only ExecuteIndirect through its chain
+/// (`dispatch_chain::execute_indirect`, `allocator` the list's), from the counts as the guard let
+/// them through (`checked`; the title's own where it checks none): the slicer clamps each count to
+/// 65 535 but runs a partial split's whole count in one dispatch, up to 65 535^3 groups of
+/// garbage. `bind(root)` binds the program's arguments under the chain's root signature.
+pub(super) unsafe fn execute_indirect_chain(
+    this: *mut c_void, list: &ID3D12GraphicsCommandList, raw_pso: usize, pso: usize, allocator: usize,
+    checked: Option<&super::indirect_guard::Checked>, args: usize, args_off_title: u64, args_off: u64,
+    bind: impl FnOnce(usize) -> Result<(), String>,
+) -> Result<super::real::dispatch_chain::Indirect, String> {
+    use super::real::dispatch_chain::Indirect;
+    let address = match checked {
+        Some(c) => Some(c.gpu_address()),
+        None => indirect_address(args, args_off_title, args_off),
+    };
+    let Some(address) = address else { return Ok(Indirect::Whole) };
+    let (out, _) = checked.map_or((0, 0), |c| c.arguments());
+    let chained = super::real::dispatch_chain::execute_indirect(list, raw_pso, pso, allocator, address, bind,
+        // (the slicer reads the checked counts as a root SRV; only when a chain records it)
+        |reading| if out != 0 {
+            let (uav, srv) = (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            let (before, after) = if reading { (uav, srv) } else { (srv, uav) };
+            super::list_x::transition(this, out, before, after);
+        });
+    if let (Some(c), Ok(Indirect::Ran) | Err(_)) = (checked, &chained) {
+        c.read(this);
+    }
+    chained
 }
 
 unsafe fn indirect_address(resource: usize, title_offset: u64, pc_offset: u64) -> Option<u64> {
