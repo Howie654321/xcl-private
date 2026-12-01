@@ -2787,19 +2787,27 @@ pub fn is_translated_graphics(pso: usize) -> bool {
 
 /// graphics pipelines given the generated rect list GS (`rect_list_gs`)
 static RECT_LIST_GS: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+/// a pipeline was ever put in `RECT_LIST_GS`: until then `has_rect_list_gs` takes no lock (a locked
+/// instruction right after a driver call waits for the driver's writes; most titles never draw one)
+static ANY_RECT_LIST_GS: AtomicBool = AtomicBool::new(false);
+
+fn insert_rect_list_gs(pso: usize) {
+    RECT_LIST_GS.lock().unwrap().get_or_insert_with(HashSet::new).insert(pso);
+    ANY_RECT_LIST_GS.store(true, Ordering::Release);
+}
 
 /// Whether `pso` (as `is_translated_graphics` takes it: a stand-in resolved) draws rect lists
 /// whole with the generated GS. Its draws must not be expanded to two triangles a rect as well:
 /// each half is three corners of the rect and the GS would complete both.
 pub fn has_rect_list_gs(pso: usize) -> bool {
-    pso != 0 && RECT_LIST_GS.lock().unwrap().as_ref().is_some_and(|s| s.contains(&pso))
+    pso != 0 && ANY_RECT_LIST_GS.load(Ordering::Acquire) && RECT_LIST_GS.lock().unwrap().as_ref().is_some_and(|s| s.contains(&pso))
 }
 
 /// Note `pso`, made from `copy`, if it kept the generated rect list GS (`rect_gs`; a pipeline
 /// made again without it, `retry_without_rect_gs`, did not).
 fn note_rect_list_gs(pso: usize, copy: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, rect_gs: bool) {
     if pso != 0 && rect_gs && !copy.GS.pShaderBytecode.is_null() {
-        RECT_LIST_GS.lock().unwrap().get_or_insert_with(HashSet::new).insert(pso);
+        insert_rect_list_gs(pso);
     }
 }
 
@@ -2841,7 +2849,7 @@ pub(super) fn register_translated_compute_for_test(pso: usize) {
 #[cfg(test)]
 pub(super) fn register_rect_list_gs_for_test(pso: usize) {
     if pso != 0 {
-        RECT_LIST_GS.lock().unwrap().get_or_insert_with(HashSet::new).insert(pso);
+        insert_rect_list_gs(pso);
     }
 }
 
@@ -11220,7 +11228,7 @@ unsafe fn translated_graphics_stream_once(this: *mut c_void, desc: *const c_void
         note_pso_rs(*ppv, rs);
         super::dred::label(*ppv as usize, &[("vs", Some(vs)), ("ps", console_ps)]);
         TRANSLATED_GRAPHICS.insert(*ppv as usize, ());
-        if build.used_rect_gs { RECT_LIST_GS.lock().unwrap().get_or_insert_with(HashSet::new).insert(*ppv as usize); }
+        if build.used_rect_gs { insert_rect_list_gs(*ppv as usize); }
     }
     if n < 5 || n % 1000 == 0 { crate::xlog_info!("D3D12.X: graphics stream PSO from translated console shaders (#{})", n + 1); }
     Some(hr)

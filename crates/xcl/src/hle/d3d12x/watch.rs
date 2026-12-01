@@ -7,7 +7,8 @@
 //! minutes with the desktop behind it. Three things, all cheap enough to be always on:
 //!
 //! - a ring of the last draws and dispatches (pipeline, kind, size, frame), written when one is
-//!   recorded on a list (an index and two stores) and read only for a report: which programs the
+//!   recorded on a list (two stores; a thread takes 64 slots at a time) and read only for a
+//!   report: which programs the
 //!   title recorded last (not necessarily submitted, and a list submitted again is not in it twice);
 //! - a thread (`xcl-gpu-watch`) that looks for a removed device ten times a second (a title
 //!   whose threads all wait submits nothing and would never notice), and times the calls into
@@ -38,7 +39,16 @@ use std::time::{Duration, Instant};
 /// draws and dispatches kept (about two frames of a retail title's world)
 const RING: usize = 1 << 14;
 
+/// slots handed out (in chunks: `note`)
 static AT: AtomicUsize = AtomicUsize::new(0);
+/// slots a thread takes at a time: a locked instruction right after a driver call waits for the
+/// driver's writes to leave the core (a fifth of a draw), so `note` takes one per chunk, not per
+/// draw. Within a thread the ring keeps the order; between threads, a chunk's.
+const CHUNK: usize = 64;
+thread_local! {
+    /// this thread's chunk: the next slot and the end
+    static MINE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
 static RING_PSO: [AtomicUsize; RING] = [const { AtomicUsize::new(0) }; RING];
 /// frame (28 bits) << 36 | work (32 bits) << 4 | kind
 static RING_INFO: [AtomicU64; RING] = [const { AtomicU64::new(0) }; RING];
@@ -83,7 +93,18 @@ fn unpack(info: u64) -> (u8, u32, u32) {
 
 /// A draw or dispatch with pipeline `pso` (the title's handle) is recorded on a list.
 pub(super) fn note(pso: usize, kind: u8, size: [u32; 3]) {
-    let i = AT.fetch_add(1, Ordering::Relaxed) & (RING - 1);
+    let (mut next, mut end) = MINE.with(|m| m.get());
+    // (a chunk handed out half a ring ago may be another thread's again)
+    if next == end || AT.load(Ordering::Relaxed).wrapping_sub(end) >= RING / 2 {
+        next = AT.fetch_add(CHUNK, Ordering::Relaxed);
+        end = next + CHUNK;
+        // what a lap before left there is not shown as this thread's
+        for k in next + 1..end {
+            RING_INFO[k & (RING - 1)].store(0, Ordering::Relaxed);
+        }
+    }
+    MINE.with(|m| m.set((next + 1, end)));
+    let i = next & (RING - 1);
     RING_PSO[i].store(pso, Ordering::Relaxed);
     RING_INFO[i].store(pack(kind, work_of(size), super::present::activity().0), Ordering::Relaxed);
 }
@@ -634,5 +655,28 @@ mod tests {
         assert!(a < b, "oldest first");
         assert_eq!((snap[a].kind, snap[a].work), (MESH, 7));
         assert_eq!((snap[b].kind, snap[b].work), (1, 30));
+    }
+
+    /// Threads noting at once each take their own slots: none is lost, each thread's in order.
+    #[test]
+    fn notes_of_threads_at_once_are_all_kept_in_order() {
+        const EACH: usize = 150;
+        let threads: Vec<_> = (0..2usize)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for k in 0..EACH {
+                        note(0xBEEF_0000 | t << 12 | k, 1, [1, 0, 0]);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let snap = snapshot();
+        for t in 0..2usize {
+            let mine: Vec<usize> = snap.iter().filter(|e| e.pso & !0xFFF == 0xBEEF_0000 | t << 12).map(|e| e.pso & 0xFFF).collect();
+            assert_eq!(mine, (0..EACH).collect::<Vec<_>>(), "thread {t}");
+        }
     }
 }
