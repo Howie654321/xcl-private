@@ -5794,37 +5794,43 @@ unsafe fn set_abi_roots_of(list: &ID3D12GraphicsCommandList, rs: &ID3D12RootSign
 /// arguments the console's way – compute or graphics) and the argument table in unified
 /// memory, u1 res, u2… the memory windows; then the pipeline. The list's arguments and its
 /// pieces of unified memory are taken under one lock.
-struct PreparedAbiState {
-    layout: Option<Arc<Layout>>,
-    args: Vec<u8>,
-    inline: usize,
+struct PreparedAbi {
+    /// (written already; the tests look at it)
+    #[cfg_attr(not(test), allow(dead_code))]
     table_at: usize,
     io_at: usize,
     res_at: usize,
     allocator: usize,
-    heaps: [u32; 2],
+    /// the layout and the arguments, when something after the bind looks at them (root views in
+    /// a view window, `want_root_views`; superseded placements): None for most binds
+    looked_at: Option<(Option<Arc<Layout>>, Vec<u8>)>,
 }
 
-fn prepare_abi_state(
-    this: *mut c_void,
-    u: &crate::gpu::uma::Uma,
-    gfx: bool,
+/// What a bind's user SGPRs take besides the list's state (`prepared_abi_io`).
+struct AbiIoInputs {
     user_sgprs: Option<u32>,
-) -> Result<PreparedAbiState, String> {
+    limits: [u32; 3],
+    groups: Option<[u32; 3]>,
+    group_limit: u32,
+}
+
+/// The list's arguments and pieces of unified memory for a bind, taken under one lock: the
+/// argument table and the user SGPRs (`io`) are written there from the list's state as it is,
+/// with no copy of the arguments and no reference of the layout taken (a reference count is a
+/// locked instruction; this runs right after the last draw's driver calls).
+fn prepare_abi_bind(this: *mut c_void, u: &crate::gpu::uma::Uma, gfx: bool, inputs: &AbiIoInputs) -> Result<PreparedAbi, String> {
     // 32-bit console addresses: window 0; pieces of the list's arena (not a 64 KiB grain each)
     let full = |asked: usize| {
         note_arena_full(u, asked);
         "unified memory is full".to_string()
     };
-    // (the arguments go into this thread's buffer of the last bind: no allocation a bind)
-    let mut args = ARGS_BUF.with(|b| b.take());
+    let span = view_span();
+    let superseded = super::placements::any_superseded();
     with(this, |state| {
-        let layout = if gfx { state.layout_gfx.clone() } else { state.layout.clone() };
-        args.clear();
-        args.extend_from_slice(if gfx { &state.args_gfx } else { &state.args });
+        let (layout, args) = if gfx { (&state.layout_gfx, &state.args_gfx) } else { (&state.layout, &state.args) };
         let inline = layout
             .as_ref()
-            .map_or(0, |layout| if gfx { layout.inline_gfx } else { console_list::inline_for(layout, user_sgprs) } as usize)
+            .map_or(0, |layout| if gfx { layout.inline_gfx } else { console_list::inline_for(layout, inputs.user_sgprs) } as usize)
             .min(args.len());
         let table_bytes = (args.len() - inline).max(16);
         let table_at = state.arena.take(u, table_bytes, 256, &mut state.uma)
@@ -5832,14 +5838,22 @@ fn prepare_abi_state(
         let io_bytes = crate::gpu::recomp::KERNEL_SGPRS * std::mem::size_of::<u32>();
         let io_at = state.arena.take(u, io_bytes, 256, &mut state.uma).ok_or_else(|| full(io_bytes))? as usize;
         let res_at = state.arena.take(u, 256, 256, &mut state.uma).ok_or_else(|| full(256))? as usize;
-        Ok(PreparedAbiState { layout, args, inline, table_at, io_at, res_at, allocator: state.allocator, heaps: state.heaps })
+        // SAFETY: the arena's pieces are unified memory of this recording, `table_bytes` and
+        // `io_bytes` long
+        unsafe {
+            std::ptr::copy_nonoverlapping(args[inline..].as_ptr(), table_at as *mut u8, args.len() - inline);
+            let io = prepared_abi_io(
+                layout.as_deref(), args, table_at, gfx, inputs.user_sgprs, u.base(), state.heaps, inputs.limits,
+                inputs.groups, inputs.group_limit,
+            );
+            // (the words as they are: x64 is little-endian, as the GPU reads them)
+            std::ptr::copy_nonoverlapping(io.as_ptr() as *const u8, io_at as *mut u8, io.len() * std::mem::size_of::<u32>());
+            console_list::give_back_sgprs(io);
+        }
+        let views = span.1 != 0 && layout.as_ref().is_some_and(|l| root_views_wanted(l, args, span).next().is_some());
+        let looked_at = (views || superseded).then(|| (layout.clone(), args.clone()));
+        Ok(PreparedAbi { table_at, io_at, res_at, allocator: state.allocator, looked_at })
     })
-}
-
-thread_local! {
-    /// a bind's copy of the list's arguments (`prepare_abi_state`), kept for the thread's next
-    /// one (a bind in a bind finds it empty and makes its own)
-    static ARGS_BUF: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// The user SGPRs of a bind (`io`). `groups`: the thread groups of a dispatch whose counts are
@@ -5938,20 +5952,14 @@ unsafe fn bind_abi_raw(
     let first = first_window(super::real::uma_window_va(0), u.shadowed())?;
     // a compute shader takes no more arguments from registers than it has (`inline_for`)
     let user_sgprs = if gfx { None } else { super::real::pso_user_sgprs_exact(pso) };
-    let prepared = prepare_abi_state(this, u, gfx, user_sgprs)?;
-    let PreparedAbiState { layout, args, inline, table_at, io_at, res_at, allocator, heaps } = prepared;
-    want_root_views(layout.as_deref(), &args, super::view_want::Path::RootView);
-    if super::placements::any_superseded() {
-        note_superseded_in_tables(u, layout.as_deref(), &args);
+    let inputs = AbiIoInputs { user_sgprs, limits, groups, group_limit };
+    let PreparedAbi { io_at, res_at, allocator, looked_at, .. } = prepare_abi_bind(this, u, gfx, &inputs)?;
+    if let Some((layout, args)) = looked_at {
+        want_root_views(layout.as_deref(), &args, super::view_want::Path::RootView);
+        if super::placements::any_superseded() {
+            note_superseded_in_tables(u, layout.as_deref(), &args);
+        }
     }
-    std::ptr::copy_nonoverlapping(args[inline..].as_ptr(), table_at as *mut u8, args.len() - inline);
-    let io = prepared_abi_io(layout.as_deref(), &args, table_at, gfx, user_sgprs, u.base(), heaps, limits, groups, group_limit);
-    // (the words as they are: x64 is little-endian, as the GPU reads them)
-    std::ptr::copy_nonoverlapping(io.as_ptr() as *const u8, io_at as *mut u8, io.len() * std::mem::size_of::<u32>());
-    console_list::give_back_sgprs(io);
-    ARGS_BUF.with(|b| b.set(args));
-    // (let go here, before the driver calls below: its count is a locked instruction)
-    drop(layout);
     std::ptr::write_bytes(res_at as *mut u8, 0, 256);
     let va = |p: usize| super::real::uma_va_of(p).unwrap_or(first);
     let rs_raw = (root != 0).then_some(root)
@@ -7938,7 +7946,7 @@ void main(uint t : SV_GroupIndex) {
     }
 
     #[test]
-    fn abi_preparation_snapshots_state_and_reserves_disjoint_regions() {
+    fn abi_preparation_writes_the_state_into_disjoint_regions() {
         let list = 0x7301_0001usize as *mut c_void;
         let u = crate::gpu::uma::Uma::with_windows(1, 8 << 20).expect("test UMA");
         let layout = Arc::new(Layout { size: 64, inline: 4, ..Default::default() });
@@ -7949,23 +7957,28 @@ void main(uint t : SV_GroupIndex) {
             state.allocator = 0x7301_1000;
         });
 
-        let prepared = prepare_abi_state(list, &u, false, None).unwrap();
-        assert!(Arc::ptr_eq(prepared.layout.as_ref().unwrap(), &layout));
-        assert_eq!(prepared.args, args);
-        assert_eq!(prepared.inline, 4);
+        let inputs = AbiIoInputs { user_sgprs: None, limits: [0; 3], groups: None, group_limit: 0 };
+        let prepared = prepare_abi_bind(list, &u, false, &inputs).unwrap();
         assert_eq!(prepared.allocator, 0x7301_1000);
         assert_eq!((prepared.table_at | prepared.io_at | prepared.res_at) & 255, 0);
         assert!(prepared.table_at + 60 <= prepared.io_at);
         assert!(prepared.io_at + crate::gpu::recomp::KERNEL_SGPRS * std::mem::size_of::<u32>() <= prepared.res_at);
+        assert!(prepared.looked_at.is_none(), "no root view and nothing superseded: nothing kept");
+        // the table (the arguments past the 4 inline bytes) and the SGPRs (the table's address,
+        // then the inline argument) are in unified memory, as the list's state had them
+        let table = unsafe { std::slice::from_raw_parts(prepared.table_at as *const u8, 60) };
+        assert_eq!(table, &args[4..]);
+        let io = unsafe { std::slice::from_raw_parts(prepared.io_at as *const u32, crate::gpu::recomp::KERNEL_SGPRS) };
+        let expected = prepared_abi_io(Some(&layout), &args, prepared.table_at, false, None, u.base(), [0; 2], [0; 3], None, 0);
+        assert_eq!(io, &expected[..]);
+        assert_eq!(io[0] as usize | (io[1] as usize) << 32, prepared.table_at);
 
-        with(list, |state| {
-            state.layout = None;
-            state.args.clear();
-            state.allocator = 0x7301_2000;
-        });
-        assert!(Arc::ptr_eq(prepared.layout.as_ref().unwrap(), &layout));
-        assert_eq!(prepared.args, args);
-        assert_eq!(prepared.allocator, 0x7301_1000);
+        // the next bind after the title changed its arguments writes the new ones
+        with(list, |state| state.args[10] = 0xEE);
+        let again = prepare_abi_bind(list, &u, false, &inputs).unwrap();
+        assert_ne!(again.table_at, prepared.table_at, "a bind's table is its own");
+        assert_eq!(unsafe { *(again.table_at as *const u8).add(6) }, 0xEE);
+        assert_eq!(table[6], 10, "an earlier bind's table stays as it was");
 
         let state = take_state(list as usize).unwrap();
         assert_eq!(state.uma.len(), 1, "the three reservations should share one arena block");
