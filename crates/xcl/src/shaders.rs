@@ -3859,10 +3859,15 @@ fn graphics_worker_parts(buildable: &[usize], workers: usize, first_use: usize, 
     let (known, extra) = buildable.split_at(first_use_end);
     let mesh_count = known.iter().filter(|&&index| is_mesh(index)).count();
     let ordinary_count = known.len() - mesh_count;
-    if workers < 2 || mesh_count == 0 || ordinary_count == 0 {
+    if workers < 2 || workers > known.len() || mesh_count == 0 || ordinary_count == 0 {
         return (0..workers).map(|i| buildable.iter().copied().skip(i).step_by(workers).collect()).collect();
     }
-    let mesh_workers = (workers / 3).max(1).max(workers.saturating_sub(ordinary_count)).min(mesh_count).min(workers - 1);
+    // Split the workers in proportion to the first-use recipes. Give an exact half worker
+    // to ordinary graphics, and keep at least one worker available to each kind.
+    let total = known.len() as u128;
+    let mesh_share = mesh_count as u128 * workers as u128;
+    let rounded_share = (mesh_share + (total - 1) / 2) / total;
+    let mesh_workers = (rounded_share as usize).clamp(1, workers - 1);
     let ordinary_workers = workers - mesh_workers;
     let mut parts = vec![Vec::new(); workers];
     for (i, index) in known.iter().copied().filter(|&index| !is_mesh(index)).enumerate() {
@@ -3883,6 +3888,34 @@ fn graphics_worker_parts(buildable: &[usize], workers: usize, first_use: usize, 
 fn recorded_mesh_and_ordinary_graphics_each_get_workers_before_variants() {
     let parts = graphics_worker_parts(&[0, 1, 2, 3, 4, 5, 6, 7, 8], 3, 6, |index| (3..=6).contains(&index));
     assert_eq!(parts, [vec![0, 2, 6], vec![1, 7], vec![3, 4, 5, 8]]);
+}
+
+#[cfg(test)]
+#[test]
+fn graphics_workers_share_mesh_heavy_history_proportionally() {
+    let history: Vec<_> = (0..1093).collect();
+    let parts = graphics_worker_parts(&history, 5, history.len(), |index| index >= 479);
+    for (lane, part) in parts.iter().enumerate() {
+        let expected = if lane < 2 {
+            (lane..479).step_by(2).collect::<Vec<_>>()
+        } else {
+            (479 + lane - 2..1093).step_by(3).collect()
+        };
+        assert_eq!(*part, expected);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn graphics_workers_keep_the_minority_and_use_spare_workers_for_variants() {
+    let history: Vec<_> = (0..20).collect();
+    let one_mesh = graphics_worker_parts(&history, 4, 20, |index| index == 19);
+    assert_eq!(one_mesh[3], [19]);
+    let one_ordinary = graphics_worker_parts(&history, 4, 20, |index| index != 0);
+    assert_eq!(one_ordinary[0], [0]);
+
+    let parts = graphics_worker_parts(&[0, 1, 2, 3, 4], 4, 2, |index| index == 1);
+    assert_eq!(parts, [vec![0, 4], vec![1], vec![2], vec![3]]);
 }
 
 fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress: &LaunchPreparation, staged_graphics: Option<&Path>, history: bool) -> Result<(), String> {

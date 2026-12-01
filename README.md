@@ -294,6 +294,8 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   Optional native worker passes in `used` mode have a 45-second compute budget and a
   90-second graphics budget. `XCL_PREPARE_USED_NATIVE_SECONDS` overrides both budgets, with
   `0` allowing the worker passes to run to completion.
+  When enough first-use recipes are available to occupy multiple workers, the graphics pass
+  assigns workers to mesh and ordinary graphics in proportion to their recipe counts.
   Full or staged-corpus preparation retains its completion requirements.
   In `used` mode, runtime preload uses recorded history. Set `XCL_PSO_AHEAD` to a positive
   count to also build speculative compute pipelines in the background.
