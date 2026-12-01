@@ -319,7 +319,7 @@ thread_local! {
     static BUILDING: std::cell::RefCell<Option<Arc<Build>>> = const { std::cell::RefCell::new(None) };
     /// this is one of the workers reserved for low-priority preload builds
     static PRELOAD_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// this thread serves the normal (`BoundSoon` through `Foreground`) worker band
+    /// this thread serves the normal (`BoundSoon` through `Blocking`) worker band
     static NORMAL_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -592,24 +592,39 @@ impl Build {
         }
     }
 
+    /// A promotion can arrive before the queued JobHandle exists. Read the demand again while
+    /// installing it. A future submit counts once among waiters; any others are blocked now.
+    fn queue_priority(&self, requested: Priority) -> Priority {
+        if self.wanted.load(Ordering::Acquire) {
+            let demand = self.demand.lock().unwrap();
+            if demand.waiters > u32::from(demand.ahead) {
+                return Priority::Blocking;
+            }
+            if demand.ahead {
+                return requested.max(Priority::Foreground);
+            }
+        }
+        if self.by_submit.load(Ordering::Acquire) { requested.max(Priority::Foreground) } else { requested }
+    }
+
     fn cancel_queued(&self) {
         if let Some(job) = self.queued.lock().unwrap().take() {
             let _ = job.cancel();
         }
     }
 
-    /// One of the title's threads waits or a recorded submit will wait for it: the worker
-    /// building it goes on now, at a normal priority.
+    /// One of the title's threads is blocked on this job. Run it before builds demanded by
+    /// recorded dispatches whose submission has yet to start waiting.
     fn want(&self) {
         self.add_waiter(&mut self.demand.lock().unwrap());
-        self.wanted_now();
+        self.wanted_now(Priority::Blocking);
     }
 
     /// What a new waiter starts besides its count (not under the `demand` lock: `promote` takes
     /// the queue's).
-    fn wanted_now(&self) {
+    fn wanted_now(&self, priority: Priority) {
         let _ = start_normal_workers();
-        self.promote(Priority::Foreground);
+        self.promote(priority);
     }
 
     /// (under the `demand` lock)
@@ -625,23 +640,36 @@ impl Build {
     /// waits, the build is no longer wanted – back at the lowest priority on a preload worker and
     /// behind the huge-pipeline gate as an unwanted one (`real::big_compile_turn`): it waits for
     /// free commit and for the unwanted slots, where a wanted build skips the commit wait and has
-    /// more slots, and many of those at once ran the process out of commit. (A job already
-    /// promoted to `Foreground` keeps its place in the queue.)
+    /// more slots, and many of those at once ran the process out of commit. Queued work gives
+    /// up its blocking priority once the last actual waiter leaves.
     fn unwant(&self) {
+        // Match the order used when installing a job. Concurrent waiters publish their count
+        // before promoting, so a later waiter cannot lose its promotion to this timeout.
+        let queued = self.queued.lock().unwrap();
         let mut d = self.demand.lock().unwrap();
+        self.remove_waiter(&mut d);
+        if d.waiters <= u32::from(d.ahead) {
+            drop(d);
+            if let Some(job) = queued.as_ref() {
+                job.release_blocking();
+            }
+        }
+    }
+
+    fn remove_waiter(&self, d: &mut Demand) {
         d.waiters = d.waiters.saturating_sub(1);
         if d.waiters == 0 {
             self.wanted.store(false, Ordering::Release);
-            Self::set_priority(&d, windows_sys::Win32::System::Threading::THREAD_PRIORITY_LOWEST);
+            Self::set_priority(d, windows_sys::Win32::System::Threading::THREAD_PRIORITY_LOWEST);
         }
     }
 
     /// The wait that ran out of its budget was the one a submit had counted ahead (`want`): that
     /// one leaves too.
     fn unwant_ahead(&self) {
-        let ahead = std::mem::take(&mut self.demand.lock().unwrap().ahead);
-        if ahead {
-            self.unwant();
+        let mut d = self.demand.lock().unwrap();
+        if std::mem::take(&mut d.ahead) {
+            self.remove_waiter(&mut d);
         }
     }
 
@@ -4015,7 +4043,7 @@ fn start_normal_workers() -> bool {
         let n = crate::gpu::recomp::dxc::compile_threads();
         let mut started = 0;
         for k in 0..n {
-            let worker = q.worker_between(Priority::BoundSoon, Priority::Foreground);
+            let worker = q.worker_between(Priority::BoundSoon, Priority::Blocking);
             if std::thread::Builder::new().name(format!("xcl-pso-{k}")).stack_size(WORKER_STACK).spawn(move || {
                 NORMAL_WORKER.set(true);
                 worker.run();
@@ -4065,7 +4093,7 @@ impl Drop for ParkedWorker {
 }
 
 fn spawn_normal_helper(k: usize) {
-    let worker = queue().worker_between(Priority::BoundSoon, Priority::Foreground);
+    let worker = queue().worker_between(Priority::BoundSoon, Priority::Blocking);
     let n = NORMAL_HELPERS_STARTED.fetch_add(1, Ordering::Relaxed) + 1;
     if n.is_power_of_two() {
         crate::xlog_info!("D3D12.X: a pipeline worker waits for a huge compile slot – a helper serves its queue meanwhile ({n} helpers so far)");
@@ -4216,7 +4244,7 @@ fn request_rehydrate(pso: usize) -> RehydrateRequest {
 
 fn submit_job(q: &BuildQueue, build: &Arc<Build>, priority: Priority, preload: bool, preload_rank: Option<usize>) -> Option<JobHandle> {
     let queued_build = build.clone();
-    q.submit_ranked(priority, preload_rank, Box::new(move || {
+    q.submit_ranked(build.queue_priority(priority), preload_rank, Box::new(move || {
         let on_preload_worker = PRELOAD_WORKER.get();
         let built = build_queued(&queued_build);
         if built && preload && on_preload_worker {
@@ -4243,11 +4271,6 @@ fn schedule(build: &Arc<Build>, priority: Priority, preload: bool, preload_rank:
     let mut queued = build.queued.lock().unwrap();
     let mut refused = false;
     if !build.sent.swap(true, Ordering::AcqRel) {
-        let priority = if build.wanted.load(Ordering::Acquire) || build.by_submit.load(Ordering::Acquire) {
-            Priority::Foreground
-        } else {
-            priority
-        };
         *queued = submit_job(queue(), build, priority, preload, preload_rank);
         if queued.is_some() {
             build.note_queued();
@@ -9754,10 +9777,58 @@ mod used_tests {
 
         build.want();
         assert!(!q.try_run_one_between(Priority::Speculative, Priority::Preload));
-        assert!(q.try_run_one_between(Priority::BoundSoon, Priority::Foreground));
+        assert!(q.try_run_one_between(Priority::Blocking, Priority::Blocking));
         assert!(!q.try_run_one());
         assert_eq!(runs.load(Ordering::Relaxed), 1);
         assert_eq!(build.real.swap(0, Ordering::AcqRel), 0xB017_D002);
+    }
+
+    #[test]
+    fn blocked_draw_and_submit_run_before_a_burst_of_future_submissions() {
+        let q = BuildQueue::new();
+        let (ran, order) = mpsc::channel();
+        let make = |id| {
+            let ran = ran.clone();
+            Arc::new(Build::new(Box::new(move || { ran.send(id).unwrap(); 0 }), true))
+        };
+
+        // The dispatch is recorded before its queue handle is installed. It retains
+        // foreground driver admission and starts ahead of other preloads.
+        let future = make(0);
+        need_pending_by_submit(&structured_pending(future.clone(), true));
+        assert!(future.wanted.load(Ordering::Acquire));
+        enqueue_on(&q, &future, Priority::Preload, true);
+        for id in 1..100 {
+            let ran = ran.clone();
+            q.submit(Priority::Foreground, Box::new(move || ran.send(id).unwrap())).unwrap();
+        }
+
+        let draw = make(100);
+        draw.want();
+        enqueue_on(&q, &draw, Priority::Preload, true);
+
+        // A queued dispatch becomes the one its submit actually waits for. A coalesced
+        // waiter timing out still leaves this submit blocked on the same single job.
+        let submit = make(101);
+        enqueue_on(&q, &submit, Priority::Preload, true);
+        need_pending_by_submit(&structured_pending(submit.clone(), true));
+        submit.want();
+        submit.want();
+        submit.unwant();
+        assert_eq!(submit.queue_priority(Priority::Preload), Priority::Blocking);
+
+        let expired = make(102);
+        enqueue_on(&q, &expired, Priority::Preload, true);
+        need_pending_by_submit(&structured_pending(expired.clone(), true));
+        expired.want();
+        expired.unwant();
+        assert!(expired.wanted.load(Ordering::Acquire), "its future submit still needs the build");
+
+        for expected in [100, 101].into_iter().chain(0..100).chain([102]) {
+            assert!(q.try_run_one_between(Priority::BoundSoon, Priority::Blocking));
+            assert_eq!(order.try_recv().unwrap(), expected);
+        }
+        assert!(!q.try_run_one());
     }
 
     #[test]
@@ -12542,7 +12613,7 @@ fn want_ahead(p: &Pending) -> bool {
         }
         p.build.add_waiter(&mut d);
     }
-    p.build.wanted_now();
+    p.build.wanted_now(Priority::Foreground);
     true
 }
 

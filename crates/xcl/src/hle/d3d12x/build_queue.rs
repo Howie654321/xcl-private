@@ -20,10 +20,12 @@ pub(super) enum Priority {
     Preload,
     BoundSoon,
     Foreground,
+    /// A title thread is waiting for this build to return.
+    Blocking,
 }
 
 impl Priority {
-    const COUNT: usize = 4;
+    const COUNT: usize = Self::Blocking as usize + 1;
 
     fn index(self) -> usize {
         self as usize
@@ -33,7 +35,7 @@ impl Priority {
 fn queue_stall_kind(priority: Priority) -> crate::stall::StallKind {
     match priority {
         Priority::Speculative | Priority::Preload => crate::stall::StallKind::PipelineQueueSpeculative,
-        Priority::BoundSoon | Priority::Foreground => crate::stall::StallKind::PipelineQueueDemand,
+        Priority::BoundSoon | Priority::Foreground | Priority::Blocking => crate::stall::StallKind::PipelineQueueDemand,
     }
 }
 
@@ -136,7 +138,14 @@ impl JobHandle {
 
     /// Raise this queued job to `priority`. Running and completed jobs cannot be promoted.
     pub(super) fn promote(&self, priority: Priority) -> bool {
-        self.queue.upgrade().is_some_and(|q| q.promote(self.id, priority))
+        self.queue.upgrade().is_some_and(|q| q.change_priority(self.id, priority, None))
+    }
+
+    /// The last blocking waiter timed out. Keep previously demanded work ahead of preloads.
+    pub(super) fn release_blocking(&self) {
+        if let Some(q) = self.queue.upgrade() {
+            q.change_priority(self.id, Priority::Foreground, Some(Priority::Blocking));
+        }
     }
 
     /// Cancel this job only if no worker has started it.
@@ -250,7 +259,7 @@ impl Inner {
         self.all_changed.notify_one();
     }
 
-    fn promote(&self, id: JobId, priority: Priority) -> bool {
+    fn change_priority(&self, id: JobId, priority: Priority, only_from: Option<Priority>) -> bool {
         // Stop admission at the authoritative transition, then wake the accepted work before
         // publishing timing. Reporting must never delay a worker that can now take the job.
         let admission = crate::stall::deferred_span();
@@ -263,7 +272,7 @@ impl Inner {
             }
             return false;
         };
-        if priority <= job.priority {
+        if !only_from.map_or(priority > job.priority, |previous| job.priority == previous) {
             let admission = admission.map(crate::stall::DeferredSpan::stop);
             drop(state);
             if let Some(admission) = admission {
@@ -315,7 +324,8 @@ impl Inner {
                 0 => Priority::Speculative,
                 1 => Priority::Preload,
                 2 => Priority::BoundSoon,
-                _ => Priority::Foreground,
+                3 => Priority::Foreground,
+                _ => Priority::Blocking,
             };
             while let Some(ticket) = state.pop(priority) {
                 let current = state.jobs.get(&ticket.id).is_some_and(|job| {
@@ -472,7 +482,7 @@ impl BuildQueue {
     }
 
     pub(super) fn worker(&self) -> Worker {
-        self.worker_between(Priority::Speculative, Priority::Foreground)
+        self.worker_between(Priority::Speculative, Priority::Blocking)
     }
 
     pub(super) fn ranked_preload_stats(&self) -> RankedPreloadSnapshot {
@@ -493,7 +503,7 @@ impl BuildQueue {
 
     /// Run one ready job on this thread, for callers that help drain a batch.
     pub(super) fn try_run_one(&self) -> bool {
-        self.try_run_one_between(Priority::Speculative, Priority::Foreground)
+        self.try_run_one_between(Priority::Speculative, Priority::Blocking)
     }
 
     pub(super) fn try_run_one_between(&self, low: Priority, high: Priority) -> bool {
