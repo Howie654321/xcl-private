@@ -700,16 +700,29 @@ impl Chain {
     /// Whether `detile_volume(mem, i)` contains any non-zero byte, without allocating or detiling.
     pub fn volume_has_nonzero(&self, mem: &[u8], i: usize) -> bool {
         let l = self.levels[i];
-        if l.width == 0 || l.height == 0 || l.depth == 0 || all_zero_bytes(mem) {
+        if l.width == 0 || l.height == 0 || l.depth == 0 {
             return false;
         }
+        let layer_depth = self.layout.block_d;
+        let range = self.level_bytes(i);
         let e = 1usize << self.layout.elem_log2;
-        for z in 0..l.depth {
-            for y in 0..l.height {
-                for x in 0..l.width {
-                    let o = self.element_at_z(&l, x, y, z);
-                    if mem.get(o..o + e).is_some_and(|s| s.iter().any(|&b| b != 0)) {
-                        return true;
+        for first_z in (0..l.depth).step_by(layer_depth) {
+            let base = first_z / layer_depth * self.slice_bytes;
+            if base >= mem.len() { break; }
+            let layer = &mem[base..];
+            // A thick block holds several depth slices. Other mip levels and depth
+            // layers cannot contribute texels here. Padding and shared tails still
+            // need the exact element lookup below when these bytes are nonzero.
+            if all_zero_bytes(&layer[range.start.min(layer.len())..range.end.min(layer.len())]) {
+                continue;
+            }
+            for z in first_z..(first_z + layer_depth).min(l.depth) {
+                for y in 0..l.height {
+                    for x in 0..l.width {
+                        let o = self.element_at_z(&l, x, y, z);
+                        if mem.get(o..o + e).is_some_and(|s| s.iter().any(|&b| b != 0)) {
+                            return true;
+                        }
                     }
                 }
             }
@@ -1580,6 +1593,28 @@ mod tests {
                 let want = !all_zero_bytes(&chain.detile_volume(&tiled, i));
                 assert_eq!(chain.volume_has_nonzero(&tiled, i), want, "3D mode {mode} level {i}");
                 assert_eq!(want, i == 1);
+            }
+        }
+    }
+
+    #[test]
+    fn volume_presence_checks_thick_layers_padding_and_truncated_elements() {
+        let cfg = configs()[3];
+        for mode in [5, 9, 24] {
+            let layout = Layout::new_3d(mode, 2, cfg).unwrap();
+            let c = Chain::new_3d(layout, 35, 21, 19, 1, 5);
+            let mut tiled = vec![0u8; 19usize.div_ceil(layout.block_d) * c.slice_bytes];
+            let l = c.levels[0];
+            let at = c.element_at_z(&l, l.width - 1, l.height - 1, l.depth - 1);
+            tiled[at] = 1;
+            let last = tiled.len() - 1;
+            tiled[last] = 2;
+            for len in [0, c.slice_bytes, at + 1, at + 4, tiled.len()] {
+                for i in 0..c.levels.len() {
+                    let view = &tiled[..len];
+                    assert_eq!(c.volume_has_nonzero(view, i), !all_zero_bytes(&c.detile_volume(view, i)),
+                        "mode {mode}, level {i}, {len} bytes");
+                }
             }
         }
     }
