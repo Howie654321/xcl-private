@@ -1555,19 +1555,22 @@ pub(super) unsafe extern "system" fn set_graphics_root_descriptor(this: *mut c_v
 /// #42 SetGraphicsRootConstantBufferView (PC #38): `set_graphics_root_descriptor`, and the view
 /// kept for an untranslated pipeline
 pub(super) unsafe extern "system" fn set_graphics_root_cbv(this: *mut c_void, i: u32, va: u64) {
-    with(this, |s| s.pc_args_gfx.view(i, PcView::Cbv, va));
+    let pc = super::list_x::pc_va_of(va);
+    with(this, |s| s.pc_args_gfx.view(i, PcView::Cbv, pc));
     set_graphics_root_descriptor(this, i, va);
 }
 
 /// #44 SetGraphicsRootShaderResourceView (PC #40), as `set_graphics_root_cbv`
 pub(super) unsafe extern "system" fn set_graphics_root_srv(this: *mut c_void, i: u32, va: u64) {
-    with(this, |s| s.pc_args_gfx.view(i, PcView::Srv, va));
+    let pc = super::list_x::pc_va_of(va);
+    with(this, |s| s.pc_args_gfx.view(i, PcView::Srv, pc));
     set_graphics_root_descriptor(this, i, va);
 }
 
 /// #46 SetGraphicsRootUnorderedAccessView (PC #42), as `set_graphics_root_cbv`
 pub(super) unsafe extern "system" fn set_graphics_root_uav(this: *mut c_void, i: u32, va: u64) {
-    with(this, |s| s.pc_args_gfx.view(i, PcView::Uav, va));
+    let pc = super::list_x::pc_va_of(va);
+    with(this, |s| s.pc_args_gfx.view(i, PcView::Uav, pc));
     set_graphics_root_descriptor(this, i, va);
 }
 
@@ -1587,7 +1590,8 @@ enum PcView {
 struct PcRootArgs {
     /// (parameter, offset) → value
     constants: std::collections::BTreeMap<(u32, u32), u32>,
-    /// parameter → view and the title's GPU address
+    /// parameter → view and its PC address (`list_x::pc_va` of the title's, when it was set: a
+    /// translation at each draw was a tenth of a draw's time)
     views: std::collections::BTreeMap<u32, (PcView, u64)>,
 }
 
@@ -1649,8 +1653,8 @@ impl PcRootArgs {
 
 impl PcRootSnapshot {
     /// The calls that bind these: constants at consecutive offsets of a parameter in one call,
-    /// the views' addresses through `pc_va` (the title's memory is a window buffer on the PC).
-    fn calls(&self, pc_va: impl Fn(u64) -> u64, mut call: impl FnMut(PcRootCall<'_>)) {
+    /// then the views.
+    fn calls(&self, mut call: impl FnMut(PcRootCall<'_>)) {
         let mut k = 0;
         while k < self.constants {
             let (i, first) = self.keys[k];
@@ -1662,7 +1666,7 @@ impl PcRootSnapshot {
             k = end;
         }
         for &(i, kind, va) in &self.views[..self.view_count] {
-            call(PcRootCall::View(i, kind, pc_va(va)));
+            call(PcRootCall::View(i, kind, va));
         }
     }
 }
@@ -1670,7 +1674,7 @@ impl PcRootSnapshot {
 /// After `bind_title_root_signature`: the title's root constants and views on the PC list.
 unsafe fn replay_pc_root_args(this: *mut c_void, list: &ID3D12GraphicsCommandList) {
     let Some(snapshot) = with(this, |s| (!s.pc_args_gfx.is_empty()).then(|| s.pc_args_gfx.snapshot())) else { return };
-    snapshot.calls(super::list_x::pc_va_of, |call| match call {
+    snapshot.calls(|call| match call {
         PcRootCall::Constants(i, values, offset) => {
             list.SetGraphicsRoot32BitConstants(i, values.len() as u32, values.as_ptr() as *const c_void, offset)
         }
@@ -4272,6 +4276,17 @@ fn cpu_rect_expansion(pso: usize) -> bool {
     !super::real::has_rect_list_gs(pso)
 }
 
+/// The title's list for the call it made: the title holds it until the call returns, so no
+/// reference of XCL's. (A clone's AddRef and its drop through the hooked Release were a fifth of
+/// a draw with a PC pipeline.)
+pub(super) type ListRef = std::mem::ManuallyDrop<ID3D12GraphicsCommandList>;
+
+/// `ListRef` of `this` (None: null).
+unsafe fn list_ref(this: *mut c_void) -> Option<ListRef> {
+    ID3D12GraphicsCommandList::from_raw_borrowed(&this)?;
+    Some(std::mem::ManuallyDrop::new(ID3D12GraphicsCommandList::from_raw(this)))
+}
+
 /// #12 DrawInstanced
 pub(super) unsafe extern "system" fn draw_instanced(this: *mut c_void, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailDraw);
@@ -4320,7 +4335,7 @@ pub(super) unsafe fn prepare_indexed_draw(
     instances: u32,
     first_index: u32,
     base_vertex: i32,
-) -> Option<ID3D12GraphicsCommandList> {
+) -> Option<ListRef> {
     DRAW_ARGS.with(|d| d.set((true, indices, instances, first_index, base_vertex)));
     graphics_bound(this).map(|(list, _)| list)
 }
@@ -4362,8 +4377,8 @@ fn resolve_bound_graphics_pipeline(this: *mut c_void, list: usize) -> Option<(us
     resolve_pipeline(list, pso, resolution).map(|real| (pso, real))
 }
 
-unsafe fn graphics_bound(this: *mut c_void) -> Option<(ID3D12GraphicsCommandList, usize)> {
-    let list = ID3D12GraphicsCommandList::from_raw_borrowed(&this)?.clone();
+unsafe fn graphics_bound(this: *mut c_void) -> Option<(ListRef, usize)> {
+    let list = list_ref(this)?;
     let Some((pso, real)) = resolve_bound_graphics_pipeline(this, list.as_raw() as usize) else {
         super::list_x::note_dropped_draw(this);
         count(DRAWS_SKIPPED);
@@ -5508,8 +5523,8 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-    /// A PC pipeline's root arguments: constants at consecutive offsets in one call, root views
-    /// at their PC addresses, the newest value of each, nothing after a clear.
+    /// A PC pipeline's root arguments: constants at consecutive offsets in one call, the newest
+    /// value of each, nothing after a clear.
     #[test]
     fn pc_root_args_replay_as_the_pc_takes_them() {
         let mut a = PcRootArgs::default();
@@ -5517,13 +5532,12 @@ mod tests {
         a.constants(0, 3, &[4]);
         a.constants(0, 1, &[20]);
         a.constants(2, 0, &[7]);
-        a.view(1, PcView::Srv, 0x4200_1000);
+        a.view(1, PcView::Srv, 0x3_6200_1000);
         a.view(3, PcView::Cbv, 0x9000);
-        a.view(1, PcView::Srv, 0x4200_2000);
-        let to_pc = |va: u64| if va >= 0x4000_0000 { va - 0x4000_0000 + 0x3_6000_0000 } else { va };
+        a.view(1, PcView::Srv, 0x3_6200_2000);
         let calls = |a: &PcRootArgs| {
             let mut out = Vec::new();
-            a.snapshot().calls(to_pc, |call| out.push(format!("{call:?}")));
+            a.snapshot().calls(|call| out.push(format!("{call:?}")));
             out
         };
         assert_eq!(calls(&a), vec![
