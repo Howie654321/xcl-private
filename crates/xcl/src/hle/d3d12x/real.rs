@@ -32,6 +32,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows_sys::core::GUID;
 
 use super::layout::{self, Iface};
+use super::pso_async::DriverDemand;
 use super::sharded::Sharded;
 use crate::shaders::warm_replay::{self, Pass as ReplayPass};
 use crate::stubs;
@@ -5576,20 +5577,22 @@ struct Slots {
     cv: std::sync::Condvar,
     most: usize,
     wanted_most: usize,
-    /// compiles that are not built ahead of their first use waiting for a slot (`big_compile_turn`)
+    /// Compiles past first use waiting for this lane (`driver_compile_turn`).
     urgent: AtomicUsize,
-    /// a build ahead of its pipeline's first use may take a slot (`big_compile_turn`)
+    /// Builds with a currently blocked title thread that are waiting for this particular lane.
+    blocking: AtomicUsize,
+    /// A build ahead of its pipeline's first use may take a slot (`driver_compile_turn`).
     ahead: bool,
 }
 
 impl Slots {
     const fn new(most: usize, wanted_most: usize) -> Slots {
-        Slots { n: Mutex::new(0), cv: std::sync::Condvar::new(), most, wanted_most, urgent: AtomicUsize::new(0), ahead: true }
+        Slots { n: Mutex::new(0), cv: std::sync::Condvar::new(), most, wanted_most, urgent: AtomicUsize::new(0), blocking: AtomicUsize::new(0), ahead: true }
     }
 
     /// `new` for a lane whose slots no build ahead of its pipeline's first use takes.
     const fn closed_to_ahead(most: usize, wanted_most: usize) -> Slots {
-        Slots { n: Mutex::new(0), cv: std::sync::Condvar::new(), most, wanted_most, urgent: AtomicUsize::new(0), ahead: false }
+        Slots { n: Mutex::new(0), cv: std::sync::Condvar::new(), most, wanted_most, urgent: AtomicUsize::new(0), blocking: AtomicUsize::new(0), ahead: false }
     }
 
     fn most(&self) -> usize {
@@ -5598,6 +5601,17 @@ impl Slots {
 
     fn wanted_most(&self) -> usize {
         if self.wanted_most == 0 { big_compiles_at_once(true) } else { self.wanted_most }
+    }
+
+    // Both counters are changed under n. An active waiter is also ahead of a preload.
+    fn add_waiter(&self, demand: DriverDemand) {
+        if demand != DriverDemand::Ahead { self.urgent.fetch_add(1, Ordering::Relaxed); }
+        if demand == DriverDemand::Blocking { self.blocking.fetch_add(1, Ordering::Relaxed); }
+    }
+
+    fn remove_waiter(&self, demand: DriverDemand) {
+        if demand != DriverDemand::Ahead { self.urgent.fetch_sub(1, Ordering::Relaxed); }
+        if demand == DriverDemand::Blocking { self.blocking.fetch_sub(1, Ordering::Relaxed); }
     }
 }
 
@@ -5688,7 +5702,7 @@ fn medium_compute_compile(kind: &str, bytes: usize, huge_bytes: usize, vendor: u
 }
 
 /// A driver compile of `bytes` of DXIL through `build`: a huge one on an `xcl-pso*` worker
-/// waits for its slot first (`big_compile_turn`; not a title thread's; one the title waits for
+/// waits for its slot first (`driver_compile_turn`; not a title thread's; one the title waits for
 /// does not wait for free commit and may take one of `Slots::wanted_most`). Logs its time, size
 /// and whether it was gated. (Every pipeline path passes its record
 /// to `driver_compile_identified` now; the gate's tests use this form.)
@@ -5717,11 +5731,10 @@ fn driver_compile_identified<R>(kind: &str, bytes: usize, gate: bool, record: Op
     let _slot = gated.then(|| {
         let _waiting = DRIVER_BUILDS.waiting();
         if medium {
-            big_compile_turn(
+            driver_compile_turn(
                 &MEDIUM_COMPILES,
                 || big_compile_commit_free(big_compile_headroom(bytes)),
-                super::pso_async::build_is_wanted,
-                super::pso_async::build_is_ahead,
+                super::pso_async::driver_demand,
             )
         } else {
             huge_compile_turn(bytes)
@@ -5813,37 +5826,48 @@ fn gate_compute_driver_compile(has_cached_blob: bool) -> bool {
 /// to builds ahead (`Slots::ahead`: giant compiles) it takes no slot at all and waits until its
 /// pipeline is used: a slot is never given back before the compile ends, so a giant compile
 /// nobody wants made a bind wait minutes for another one.
-fn big_compile_turn(slots: &'static Slots, commit_free: impl Fn() -> bool, wanted: impl Fn() -> bool, ahead: impl Fn() -> bool) -> SlotGuard {
+/// Among builds already at the gate, active draw/submit waiters take the next available slot
+/// before work requested by a recorded future submit. The same native concurrency caps apply.
+fn driver_compile_turn(slots: &'static Slots, commit_free: impl Fn() -> bool, demand: impl Fn() -> DriverDemand) -> SlotGuard {
     const LOOK: std::time::Duration = std::time::Duration::from_millis(50);
     let mut n = slots.n.lock().unwrap();
-    // (counted in `urgent` while it waits)
-    let mut queued = false;
+    let mut registered = None;
     let mut parked = None;
-    let guard = loop {
-        let is_wanted = wanted();
-        let cap = if is_wanted { slots.wanted_most() } else { slots.most() };
-        let ahead = !is_wanted && ahead();
-        let open = slots.ahead || !ahead;
-        if open && *n < cap && (is_wanted || commit_free()) && !(ahead && slots.urgent.load(Ordering::Acquire) > 0) {
+    loop {
+        let current = demand();
+        let wanted = matches!(current, DriverDemand::FutureSubmit | DriverDemand::Blocking);
+        let ahead = current == DriverDemand::Ahead;
+        let cap = if wanted { slots.wanted_most() } else { slots.most() };
+        // A timed-out or promoted worker changes class on its next wake. Remove its old
+        // registration first so it cannot wait behind its own former priority.
+        if let Some(prior) = registered.filter(|&p| p != current) {
+            slots.remove_waiter(prior);
+            registered = None;
+        }
+        let turn = (current == DriverDemand::Blocking || slots.blocking.load(Ordering::Relaxed) == 0)
+            && (!ahead || (slots.ahead && slots.urgent.load(Ordering::Relaxed) == 0));
+        if *n < cap && turn && (wanted || commit_free()) {
+            if let Some(prior) = registered { slots.remove_waiter(prior); }
             *n += 1;
-            break SlotGuard(slots);
+            return SlotGuard(slots);
         }
-        if !ahead && !queued {
-            queued = true;
-            slots.urgent.fetch_add(1, Ordering::AcqRel);
+        if registered.is_none() {
+            slots.add_waiter(current);
+            registered = Some(current);
         }
-        if parked.is_none() {
-            parked = Some(super::pso_async::parked_for_big_compile());
-        }
+        if parked.is_none() { parked = Some(super::pso_async::parked_for_big_compile()); }
         n = slots.cv.wait_timeout(n, LOOK).unwrap().0;
-    };
-    if queued {
-        slots.urgent.fetch_sub(1, Ordering::AcqRel);
     }
-    guard
 }
 
-/// `big_compile_turn` of a huge driver compile of `bytes` on a worker. A build ahead of its
+#[cfg(test)]
+fn big_compile_turn(slots: &'static Slots, commit_free: impl Fn() -> bool, wanted: impl Fn() -> bool, ahead: impl Fn() -> bool) -> SlotGuard {
+    driver_compile_turn(slots, commit_free, || {
+        if wanted() { DriverDemand::Blocking } else if ahead() { DriverDemand::Ahead } else { DriverDemand::Used }
+    })
+}
+
+/// `driver_compile_turn` of a huge driver compile of `bytes` on a worker. A build ahead of its
 /// pipeline's first use in a lane closed to it waits there until the pipeline is used; on a
 /// backlog worker another worker takes its place meanwhile (`pso_async::build_parks`).
 pub(super) fn huge_compile_turn(bytes: usize) -> SlotGuard {
@@ -5851,7 +5875,7 @@ pub(super) fn huge_compile_turn(bytes: usize) -> SlotGuard {
     if !slots.ahead && super::pso_async::build_is_ahead() {
         super::pso_async::build_parks();
     }
-    big_compile_turn(slots, || big_compile_commit_free(headroom_for(bytes, super::pso_async::build_is_late())), super::pso_async::build_is_wanted, super::pso_async::build_is_ahead)
+    driver_compile_turn(slots, || big_compile_commit_free(headroom_for(bytes, super::pso_async::build_is_late())), super::pso_async::driver_demand)
 }
 
 /// The commit headroom a huge compile of `bytes` waits for (`big_compile_headroom`), halved for
@@ -5960,6 +5984,84 @@ mod big_compile_tests {
         assert_eq!(headroom_for(1 << 20, true), 3 << 29);
         // a giant program keeps a headroom that grows with it
         assert_eq!(headroom_for(32 << 20, true), (32u64 << 20) * 256);
+    }
+
+    #[test]
+    fn native_slot_prefers_an_active_wait_over_recorded_future_submits() {
+        static S: Slots = Slots::new(1, 1);
+        let held = driver_compile_turn(&S, || true, || DriverDemand::Used);
+        let (tx, order) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    let _slot = driver_compile_turn(&S, || false, || DriverDemand::FutureSubmit);
+                    tx.send("submit").unwrap();
+                });
+            }
+            wait_for_gate_count(&S.urgent, 4);
+            scope.spawn(|| {
+                let _slot = driver_compile_turn(&S, || false, || DriverDemand::Blocking);
+                tx.send("draw").unwrap();
+            });
+            wait_for_gate_count(&S.blocking, 1);
+            drop(held);
+            assert_eq!(order.recv_timeout(Duration::from_secs(5)).unwrap(), "draw");
+            for _ in 0..4 { assert_eq!(order.recv_timeout(Duration::from_secs(5)).unwrap(), "submit"); }
+        });
+        assert_eq!(S.urgent.load(Ordering::Relaxed), 0);
+        assert_eq!(S.blocking.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn native_slot_tracks_demand_changes_while_parked() {
+        static S: Slots = Slots::closed_to_ahead(1, 1);
+        let phase = std::sync::atomic::AtomicU8::new(0);
+        let held = driver_compile_turn(&S, || true, || DriverDemand::Used);
+        let (tx, order) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            struct ReleasePhase<'a>(&'a std::sync::atomic::AtomicU8);
+            impl Drop for ReleasePhase<'_> {
+                fn drop(&mut self) { self.0.store(3, Ordering::Release); }
+            }
+            let _release = ReleasePhase(&phase);
+            scope.spawn(|| {
+                let _slot = driver_compile_turn(&S, || false, || match phase.load(Ordering::Acquire) {
+                    0 => DriverDemand::FutureSubmit,
+                    1 => DriverDemand::Blocking,
+                    2 => DriverDemand::Ahead,
+                    _ => DriverDemand::FutureSubmit,
+                });
+                tx.send("first").unwrap();
+            });
+            wait_for_gate_count(&S.urgent, 1);
+            phase.store(1, Ordering::Release);
+            wait_for_gate_count(&S.blocking, 1);
+            phase.store(2, Ordering::Release);
+            wait_for_gate_count(&S.blocking, 0);
+            wait_for_gate_count(&S.urgent, 0);
+            scope.spawn(|| {
+                let _slot = driver_compile_turn(&S, || false, || DriverDemand::FutureSubmit);
+                tx.send("other").unwrap();
+            });
+            wait_for_gate_count(&S.urgent, 1);
+            drop(held);
+            assert_eq!(order.recv_timeout(Duration::from_secs(5)).unwrap(), "other");
+            // The timed-out build became speculative. The giant lane stays closed to it
+            // until the title asks for it again.
+            phase.store(3, Ordering::Release);
+            assert_eq!(order.recv_timeout(Duration::from_secs(5)).unwrap(), "first");
+        });
+        assert_eq!(S.blocking.load(Ordering::Relaxed), 0);
+        assert_eq!(S.urgent.load(Ordering::Relaxed), 0);
+    }
+
+    fn wait_for_gate_count(count: &AtomicUsize, expected: usize) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while count.load(Ordering::Acquire) != expected {
+            assert!(Instant::now() < end, "native compile waiter count did not reach {expected}");
+            std::thread::yield_now();
+        }
     }
 
     #[test]

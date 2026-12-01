@@ -337,12 +337,40 @@ thread_local! {
 
 /// This thread is a worker and one of the title's threads waits for what it is building: the
 /// build must not stand back for the title's sake (`real::big_compile_turn`).
-pub(super) fn build_is_wanted() -> bool {
+#[cfg(test)]
+fn build_is_wanted() -> bool {
     BUILDING.with(|b| b.borrow().as_ref().is_some_and(|build| build.wanted.load(Ordering::Acquire)))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DriverDemand {
+    Ahead,
+    Used,
+    FutureSubmit,
+    Blocking,
+}
+
+/// Take one snapshot of the native compile's demand. A recorded future submit may use the
+/// wanted admission limit, while a thread blocked on this build gets the next available slot.
+pub(super) fn driver_demand() -> DriverDemand {
+    BUILDING.with(|current| {
+        let current = current.borrow();
+        let Some(build) = current.as_ref() else { return DriverDemand::Used };
+        let demand = build.demand.lock().unwrap();
+        if demand.waiters > u32::from(demand.ahead) {
+            DriverDemand::Blocking
+        } else if demand.ahead {
+            DriverDemand::FutureSubmit
+        } else if demand.preload_thread != 0 && !build.used.load(Ordering::Relaxed) {
+            DriverDemand::Ahead
+        } else {
+            DriverDemand::Used
+        }
+    })
+}
+
 /// Whether one of the title's threads waits for what this thread is doing, to be asked later and
-/// from another thread: a worker's build as `build_is_wanted`; a thread that is not XCL's is the
+/// from another thread: a worker's build reports its wanted flag; a thread that is not XCL's is the
 /// title's own.
 pub fn wanted_here() -> crate::gpu::recomp::dxc::Wanted {
     if let Some(build) = BUILDING.with(|b| b.borrow().clone()) {
@@ -10076,6 +10104,25 @@ mod used_tests {
         assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).expect("wanted probe took the demand lock"));
         drop(demand);
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn native_compile_demand_tracks_future_submit_and_overlapping_actual_waiters() {
+        let build = Arc::new(Build::new(Box::new(|| 0), true));
+        let pending = structured_pending(build.clone(), true);
+        let before = BUILDING.with(|current| current.replace(Some(build.clone())));
+        let _restore = RestoreBuilding(before);
+        assert_eq!(driver_demand(), DriverDemand::Used);
+        want_ahead(&pending);
+        assert_eq!(driver_demand(), DriverDemand::FutureSubmit);
+        build.want();
+        build.want();
+        build.unwant();
+        assert_eq!(driver_demand(), DriverDemand::Blocking);
+        build.unwant();
+        assert_eq!(driver_demand(), DriverDemand::FutureSubmit);
+        build.unwant_ahead();
+        assert_eq!(driver_demand(), DriverDemand::Used);
     }
 
     #[test]
