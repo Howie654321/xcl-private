@@ -1485,7 +1485,13 @@ pub(super) fn set_heaps(list: *mut c_void, heaps: &[usize]) {
 
 /// bytes of parameter `i` at constant `offset` (of the compute or the graphics arguments)
 fn put_in(list: *mut c_void, gfx: bool, i: u32, offset: u32, bytes: &[u8]) {
-    with(list, |s| {
+    with(list, |s| put_in_state(s, gfx, i, offset, bytes))
+}
+
+/// `put_in` on a list's state already taken (the root constant hooks keep the PC arguments in the
+/// same turn: one lock a call)
+fn put_in_state(s: &mut State, gfx: bool, i: u32, offset: u32, bytes: &[u8]) {
+    {
         let (layout, args) = if gfx { (&s.layout_gfx, &mut s.args_gfx) } else { (&s.layout, &mut s.args) };
         let Some((at, limit)) = layout.as_ref().and_then(|l| l.params.get(i as usize)).and_then(|p| match *p {
             Param::Constants { at, count } => {
@@ -1507,7 +1513,7 @@ fn put_in(list: *mut c_void, gfx: bool, i: u32, offset: u32, bytes: &[u8]) {
                 t.copy_from_slice(&bytes[..write_end - at]);
             }
         }
-    })
+    }
 }
 
 fn put(list: *mut c_void, i: u32, offset: u32, bytes: &[u8]) {
@@ -1545,8 +1551,10 @@ pub(super) unsafe extern "system" fn set_graphics_root_table(this: *mut c_void, 
 pub(super) unsafe extern "system" fn set_graphics_root_constant(this: *mut c_void, i: u32, value: u32, offset: u32) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
-    put_in(this, true, i, offset, &value.to_le_bytes());
-    with(this, |s| s.pc_args_gfx.constants(i, offset, &[value]));
+    with(this, |s| {
+        put_in_state(s, true, i, offset, &value.to_le_bytes());
+        s.pc_args_gfx.constants(i, offset, &[value]);
+    });
 }
 
 /// #40 SetGraphicsRoot32BitConstants (PC #36)
@@ -1556,8 +1564,10 @@ pub(super) unsafe extern "system" fn set_graphics_root_constants(this: *mut c_vo
     if !data.is_null() {
         let values = std::slice::from_raw_parts(data, n as usize);
         let bytes: Vec<u8> = values.iter().flat_map(|w| w.to_le_bytes()).collect();
-        put_in(this, true, i, offset, &bytes);
-        with(this, |s| s.pc_args_gfx.constants(i, offset, values));
+        with(this, |s| {
+            put_in_state(s, true, i, offset, &bytes);
+            s.pc_args_gfx.constants(i, offset, values);
+        });
     }
 }
 
