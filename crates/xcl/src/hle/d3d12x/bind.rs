@@ -94,6 +94,9 @@ static TWO_PASS_LIST_COUNT: AtomicU64 = AtomicU64::new(0);
 static TWO_PASS_LISTS: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
 static FENCED_RES: Mutex<VecDeque<FencedBatch>> = Mutex::new(VecDeque::new());
 static FENCED_BYTES: AtomicU64 = AtomicU64::new(0);
+/// `reclaim_fenced` calls that reclaimed something: a wait (`wait_oldest_fenced_until`) counts
+/// one by another thread as its progress
+static RECLAIMS: AtomicU64 = AtomicU64::new(0);
 
 /// Two-pass buffers left by a retired recording, waiting on the GPU fence mark(s) from the
 /// submit(s) of that command list before returning to `FREE_RES`.
@@ -467,6 +470,10 @@ fn wait_oldest_fenced_until(deadline: std::time::Instant) -> WaitStep {
     if FENCED_BYTES.load(Ordering::Acquire) == 0 || now() >= deadline {
         return WaitStep::Stopped;
     }
+    // (a batch another thread reclaimed meanwhile is progress too: what the caller waits for is
+    // room, and its own reclaim would find nothing left)
+    let reclaims = RECLAIMS.load(Ordering::Acquire);
+    let reclaimed_elsewhere = || RECLAIMS.load(Ordering::Acquire) != reclaims;
     let marks = {
         let fenced = FENCED_RES.lock().unwrap();
         let Some(oldest) = fenced.iter().find(|b| !b.marks.iter().any(|(f, v)| unsafe { fence_state(f, *v) == FenceState::Removed })) else {
@@ -497,7 +504,7 @@ fn wait_oldest_fenced_until(deadline: std::time::Instant) -> WaitStep {
                         break 'wait;
                     }
                     if polled_at >= next_reclaim {
-                        if reclaim_fenced() > 0 {
+                        if reclaim_fenced() > 0 || reclaimed_elsewhere() {
                             note_two_pass(TP_WAITED);
                             return WaitStep::Progressed;
                         }
@@ -513,7 +520,7 @@ fn wait_oldest_fenced_until(deadline: std::time::Instant) -> WaitStep {
             }
         }
     }
-    if reclaim_fenced() > 0 {
+    if reclaim_fenced() > 0 || reclaimed_elsewhere() {
         note_two_pass(TP_WAITED);
         return WaitStep::Progressed;
     }
@@ -649,6 +656,7 @@ fn reclaim_fenced() -> u64 {
         if reclaimed > 0 {
             FENCED_BYTES.fetch_sub(reclaimed, Ordering::Release);
             WAIT_BACKOFF_UNTIL_MS.store(0, Ordering::Release);
+            RECLAIMS.fetch_add(1, Ordering::Release);
         }
     }
     put_free_bufs(reclaimed_bufs);
@@ -10133,6 +10141,8 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
         oldest: ID3D12Fence,
         later_value: Arc<AtomicU64>,
         now: std::time::Instant,
+        /// reclaim at once when the later fence completes, as another thread would
+        reclaim_too: bool,
     }
 
     thread_local! {
@@ -10150,16 +10160,21 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
     }
 
     pub(super) fn signal_fence_on_wait(fence: &ID3D12Fence, polls: u32) {
-        LATER_FENCE_COMPLETION.with_borrow_mut(|schedule| {
+        let reclaim = LATER_FENCE_COMPLETION.with_borrow_mut(|schedule| {
             if let Some(schedule) = schedule {
                 if polls >= FENCE_WAIT_YIELD_POLLS {
                     schedule.now += FENCE_WAIT_SLEEP;
                 }
                 if polls == FENCE_WAIT_YIELD_POLLS + 8 && schedule.oldest.as_raw() == fence.as_raw() {
                     schedule.later_value.store(1, Ordering::Release);
+                    return schedule.reclaim_too;
                 }
             }
+            false
         });
+        if reclaim {
+            assert!(reclaim_fenced() > 0, "the later queue's batch was not reclaimed");
+        }
         FENCES_TO_SIGNAL_ON_WAIT.with_borrow_mut(|signals| {
             if let Some(index) = signals.iter().position(|(test, _)| test.as_raw() == fence.as_raw()) {
                 let (_, value) = signals.swap_remove(index);
@@ -10281,6 +10296,18 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
 
     #[test]
     fn later_queue_completion_during_sleep_reclaims_before_wait_deadline() {
+        later_queue_completion_during_sleep(false);
+    }
+
+    /// Another thread reclaims the later queue's batch first: the wait's own reclaim finds
+    /// nothing, and the wait still counts it as progress (it went on to its deadline before, and
+    /// backed off – what made the test above fail now and then with other tests running).
+    #[test]
+    fn a_reclaim_by_another_thread_during_the_wait_is_progress() {
+        later_queue_completion_during_sleep(true);
+    }
+
+    fn later_queue_completion_during_sleep(reclaim_too: bool) {
         let _warp_guard = lock_warp_tests();
         let Some(dev) = warp_device_for_test() else { return };
         let key = dev.as_raw() as usize;
@@ -10297,7 +10324,7 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
         let start = std::time::Instant::now();
         let deadline = start + FENCE_WAIT_LIMIT;
         LATER_FENCE_COMPLETION.with_borrow_mut(|schedule| {
-            *schedule = Some(LaterFenceCompletion { oldest: oldest_fence, later_value: later_value.clone(), now: start });
+            *schedule = Some(LaterFenceCompletion { oldest: oldest_fence, later_value: later_value.clone(), now: start, reclaim_too });
         });
         let result = wait_oldest_fenced_until(deadline);
         let finished_at = LATER_FENCE_COMPLETION.with_borrow_mut(Option::take).unwrap().now;
