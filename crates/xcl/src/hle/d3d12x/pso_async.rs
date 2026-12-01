@@ -10161,7 +10161,8 @@ mod used_tests {
     fn graphics_first_use_carries_the_exact_serialized_recipe_identity() {
         let standin = 0x7E57_7013usize;
         let payload = b"canonical graphics recipe".to_vec();
-        submit_lazy(standin, false, Box::new(|| 0x4332), 0x5EED_0013);
+        // (no pipeline: a worker that builds it ahead while it is released would Release the result)
+        submit_lazy(standin, false, Box::new(|| 0), 0x5EED_0013);
         on_first_use_graphics(standin, payload.clone());
         let pending = entry(standin).unwrap();
         assert_eq!(pending.manifest_recipe.load(Ordering::Acquire), super::super::gfx_records::payload_key(&payload));
