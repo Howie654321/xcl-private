@@ -393,6 +393,12 @@ pub fn uses(d: &Decoded) -> (Regs, Regs) {
     uses_with_table(d, use_plans())
 }
 
+/// Width-aware `(read whole, overwritten)` SGPRs of one instruction.
+/// In wave32, pixel VALU mask writes and `SAVEEXEC`/`WREXEC` write one dword, not a pair.
+pub fn uses_for_width(d: &Decoded, wave64: bool) -> (Regs, Regs) {
+    liveness_uses(d, use_plans(), wave64)
+}
+
 #[derive(Clone, Copy)]
 enum BlockSucc {
     Indirect,
@@ -544,7 +550,7 @@ pub fn whole_live_out(insts: &[Decoded], end_reads_all: bool) -> Vec<Regs> {
     whole_live_out_for_width(insts, end_reads_all, true)
 }
 
-fn whole_live_out_for_width(insts: &[Decoded], end_reads_all: bool, wave64: bool) -> Vec<Regs> {
+pub fn whole_live_out_for_width(insts: &[Decoded], end_reads_all: bool, wave64: bool) -> Vec<Regs> {
     let n = insts.len();
     if n == 0 {
         return Vec::new();

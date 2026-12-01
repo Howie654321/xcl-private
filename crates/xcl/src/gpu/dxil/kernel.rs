@@ -810,7 +810,7 @@ impl Lw {
             lw.whole_live = crate::gpu::recomp::x64_masks::by_pc(insts, kernel);
         }
         if matches!(entry, Entry::Pixel(_)) && !split {
-            lw.ps_masks = crate::gpu::recomp::ps_masks::forms(insts);
+            lw.ps_masks = crate::gpu::recomp::ps_masks::forms(insts, o.wave64);
         }
         // (before the storage: the spin exchange has its own slots and counters)
         if let (Some(t), true) = (group_threads, split) {
