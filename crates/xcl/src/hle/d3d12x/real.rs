@@ -9542,7 +9542,33 @@ fn passthrough_mesh_stream_accepts_a_triangle_driver_blob() {
     }
 }
 
+mod compute_pass_flights;
 mod two_pass_identity;
+
+static TWO_PASS_COMPUTE_FLIGHTS: compute_pass_flights::Flights<(HRESULT, ID3D12PipelineState)> =
+    compute_pass_flights::Flights::new();
+
+/// Share only cold compute passes that can't park for a driver slot. A speculative owner
+/// parked for first use must never prevent a different, already-wanted variant from building.
+fn share_ungated_compute_pass(bytes: usize, huge: usize, vendor: u32) -> bool {
+    bytes >= COMPUTE_BLOB_MIN_DXIL && bytes < huge && !medium_compute_compile("compute pass", bytes, huge, vendor)
+}
+
+#[cfg(test)]
+mod compute_pass_admission_tests {
+    use super::*;
+
+    #[test]
+    fn only_ungated_cold_passes_share_the_driver_call() {
+        let huge = 256 << 10;
+        assert!(share_ungated_compute_pass(155052, huge, 0x10de));
+        assert!(share_ungated_compute_pass(168132, huge, 0x10de));
+        assert!(!share_ungated_compute_pass(168132, huge, 0x1002));
+        assert!(!share_ungated_compute_pass(168132, 128 << 10, 0x10de));
+        assert!(!share_ungated_compute_pass(huge, huge, 0x10de));
+        assert!(!share_ungated_compute_pass(1024, huge, 0x10de));
+    }
+}
 use two_pass_identity::Fnv64;
 
 /// The adapter of `device` and its driver (vendor, device, subsystem, revision, user-mode
@@ -9768,11 +9794,49 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
     }
     let iid = pc_iid(Kind::PipelineState);
     let mut compute: *mut c_void = library_compute.map_or(std::ptr::null_mut(), |pso| pso.into_raw());
+    let create_compute = |raw: &mut *mut c_void| {
+        driver_compile_identified("compute pass", tp.cs.len(), ccached.is_none(), None, ccached.is_some(), || {
+            driver_pso(fc, this, &cdesc as *const _ as *const c_void, &iid, raw)
+        })
+    };
+    // Hold the flight through blob publication. Each variant receives an owned reference
+    // to the native pass, which its own TwoPassPso will retire after GPU use.
+    let flight = (!compute_from_library && ccached.is_none()
+        && share_ungated_compute_pass(tp.cs.len(), huge_pso_bytes(), ADAPTER_VENDOR.load(Ordering::Acquire)))
+        .then(|| TWO_PASS_COMPUTE_FLIGHTS.join(
+            compute_pass_flights::ComputePassDevice { device: this as usize, root: rs as usize, node_mask },
+            &tp.cs,
+        ));
+    let mut shared_compute = false;
     let (mut hc, mut cin_driver) = if compute_from_library {
         (S_OK, library_compute_time)
-    } else { driver_compile_identified("compute pass", tp.cs.len(), ccached.is_none(), None, ccached.is_some(), || {
-        driver_pso(fc, this, &cdesc as *const _ as *const c_void, &iid, &mut compute)
-    }) };
+    } else if let Some(flight) = &flight {
+        let mut native_time = std::time::Duration::ZERO;
+        match flight.get_or_build(|| {
+            let (status, took) = create_compute(&mut compute);
+            native_time = took;
+            if status < 0 || compute.is_null() {
+                return Err(status);
+            }
+            Ok((status, ID3D12PipelineState::from_raw(compute)))
+        }) {
+            Ok(((status, pso), shared)) => {
+                compute = pso.into_raw();
+                shared_compute = shared;
+                if shared {
+                    static REUSED: AtomicU64 = AtomicU64::new(0);
+                    let count = REUSED.fetch_add(1, Ordering::Relaxed) + 1;
+                    if count.is_power_of_two() || pso_trace() {
+                        crate::xlog_info!("D3D12.X: reused in-flight two-pass compute PSO {cname} ({} B DXIL, {count} shared calls so far)", tp.cs.len());
+                    }
+                }
+                (status, native_time)
+            }
+            Err(status) => (status, native_time),
+        }
+    } else {
+        create_compute(&mut compute)
+    };
     let mut cpersist_took = cin_driver;
     if hc < 0 && ccached.is_some() {
         hc = cached_creation_status(this, hc);
@@ -9795,7 +9859,7 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
         cpersist_took = took;
     }
     let creused = compute_from_library || (hc >= 0 && ccached.is_some() && cdesc.CachedPSO.CachedBlobSizeInBytes != 0);
-    if hc >= 0 && use_history && !compute_from_library {
+    if hc >= 0 && use_history && !compute_from_library && !shared_compute {
         if let Some(pipeline) = ID3D12PipelineState::from_raw_borrowed(&compute) {
             crate::shaders::history_compute::remember(&cname, pipeline, cpersist_took);
         }
@@ -9805,7 +9869,7 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
             warm_replay::accepted(ReplayPass::TwoPassCompute, cdisk.as_deref(), blob);
         }
     }
-    if hc >= 0 && !creused && !compute.is_null() {
+    if hc >= 0 && !creused && !shared_compute && !compute.is_null() {
         let kept = keep_driver_blob_at(&COMPUTE_BLOBS, COMPUTE_BLOBS_MAX, ckey, tp.cs.len(), cdisk.as_deref(), cpersist_took,
             driver_cache::compute_keep_threshold(), || read_pso_cached_blob(compute)).or_else(|| compute_blob(ckey));
         if let (Some(p), Some(b)) = (cdisk.as_deref(), kept) {
@@ -9816,6 +9880,9 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
         driver_cache::note(true, cloaded.take());
     }
     if hc < 0 || compute.is_null() {
+        if !compute.is_null() {
+            drop(ID3D12PipelineState::from_raw(compute));
+        }
         note_translation_error(format!("the driver rejected the compute pass of the console {kind} ({hc:#x})"));
         return E_INVALIDARG;
     }
