@@ -1321,10 +1321,10 @@ pub fn run(path: &Path, args: &[String]) -> i32 {
             Ok(work) => work,
             Err(e) => { eprintln!("xcl shaders: {e}"); return 2; }
         };
-        let indirect = (opts.used_only && opts.pipelines)
-            .then(crate::hle::d3d12x::real::earlier_indirect_split_records);
+        let indirect = selected_indirect_records(selected.as_ref(), opts.pipelines,
+            crate::hle::d3d12x::real::earlier_indirect_split_records);
         return match precompile(&input, opts.limit, windows, opts.split, opts.only.as_deref(), opts.pipelines,
-            selected.as_ref(), indirect.as_ref(), opts.threads, t0, None, None,
+            selected.as_ref(), indirect.as_ref().map(|records| IndirectHistory { records, include_cbv: opts.used_only }), opts.threads, t0, None, None,
             work.as_deref().map(ComputeRecords::Work)) {
             Ok(()) => 0,
             Err(e) => { eprintln!("xcl shaders: {e}"); 2 }
@@ -1808,6 +1808,13 @@ fn split_piece_roots(prewarm_indirect: bool) -> &'static [PipelineRoot] {
     } else {
         &[PipelineRoot::DirectChain]
     }
+}
+
+/// ExecuteIndirect consumes the same pieces and whole fallback under the direct root at
+/// runtime. The broader historical pass also primes the alternate CBV root.
+fn offline_split_roots(dispatched_indirectly: bool, include_cbv: bool) -> (&'static [PipelineRoot], &'static [PipelineRoot]) {
+    let pieces = split_piece_roots(dispatched_indirectly && include_cbv);
+    (pieces, if dispatched_indirectly { pieces } else { &[] })
 }
 
 /// Whether startup preparation builds a split program's dispatch chain once its whole form was
@@ -2614,25 +2621,26 @@ impl Pipelines {
     /// dispatch-chain root signature (`.chain.pso`) as the runtime does (`dispatch_chain::build`),
     /// instead of the unsplit whole container.
     fn make(&self, c: &recomp::pso::Compiled) {
-        self.make_selected(c, false, None);
+        self.make_selected(c, false, false, None);
     }
 
     #[cfg(test)]
     fn make_with_cache_path(&self, c: &recomp::pso::Compiled, path_override: Option<PathBuf>) {
-        self.make_selected(c, false, path_override);
+        self.make_selected(c, false, false, path_override);
     }
 
-    fn make_selected(&self, c: &recomp::pso::Compiled, prewarm_indirect: bool, path_override: Option<PathBuf>) {
+    fn make_selected(&self, c: &recomp::pso::Compiled, prewarm_indirect: bool, include_cbv: bool, path_override: Option<PathBuf>) {
         if path_override.is_none() {
             if let Some(chain) = c.dispatch_chain.as_deref().filter(|chain| chain.pieces.len() >= 2) {
                 self.split_programs.fetch_add(1, Ordering::Relaxed);
                 self.split_pieces.fetch_add(chain.pieces.len(), Ordering::Relaxed);
-                for &root in split_piece_roots(prewarm_indirect) {
+                let (pieces, whole) = offline_split_roots(prewarm_indirect, include_cbv);
+                for &root in pieces {
                     self.make_chain_pieces(&chain.pieces, &c.samplers, root);
                 }
-                if prewarm_indirect {
+                if !whole.is_empty() {
                     self.indirect_programs.fetch_add(1, Ordering::Relaxed);
-                    for &root in split_whole_roots(true) {
+                    for &root in whole {
                         self.make_one(&c.dxil, &c.samplers, root, None);
                     }
                 }
@@ -2992,6 +3000,26 @@ fn selected_keys(blob: &[u8], selected: &std::collections::HashSet<u64>) -> Vec<
     [shader::fnv64(blob), pipeline_key(blob)].into_iter().filter(|key| selected.contains(key)).collect()
 }
 
+#[derive(Clone, Copy)]
+struct IndirectHistory<'a> {
+    records: &'a HashSet<u64>,
+    /// The broader `--used` pass also prepares the alternate CBV root signature.
+    include_cbv: bool,
+}
+
+/// Indirect history selects a root variant for an already requested compute record. An
+/// explicit selection may name the source record directly or the runtime's single-shader key.
+fn selected_indirect_records(selected: Option<&HashSet<u64>>, pipelines: bool,
+    history: impl FnOnce() -> HashSet<u64>,
+) -> Option<HashSet<u64>> {
+    selected.filter(|_| pipelines).map(|keys| {
+        let mut records = history();
+        records.retain(|&record| keys.contains(&record) ||
+            keys.contains(&crate::hle::d3d12x::real::shader_key_of_hash(record)));
+        records
+    })
+}
+
 /// What `--pipelines` made of one program, with the driver's blob of an earlier run or without one
 /// (`build_with_blob`).
 enum BlobBuild<P, B, E> {
@@ -3224,11 +3252,11 @@ fn order_pipeline_jobs(jobs: &mut [PipelineJob]) {
     jobs.sort_by(|a, b| b.used.cmp(&a.used).then(b.compiled.dxil.len().cmp(&a.compiled.dxil.len())));
 }
 
-fn make_pipelines(pipelines: &Pipelines, mut jobs: Vec<PipelineJob>) {
+fn make_pipelines(pipelines: &Pipelines, mut jobs: Vec<PipelineJob>, include_cbv: bool) {
     order_pipeline_jobs(&mut jobs);
     let used = jobs.iter().filter(|job| job.used).count();
     println!("pipelines: {} compute programs ({used} used earlier: first), {} driver compiles at once", jobs.len(), pipelines.most);
-    run_pipeline_jobs(jobs, pipelines.most, |job| pipelines.make_selected(&job.compiled, job.prewarm_indirect, None));
+    run_pipeline_jobs(jobs, pipelines.most, |job| pipelines.make_selected(&job.compiled, job.prewarm_indirect, include_cbv, None));
 }
 
 fn run_pipeline_jobs<T: Send>(jobs: Vec<T>, workers: usize, build: impl Fn(&T) + Sync) {
@@ -3535,7 +3563,7 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
         // about two pipelines at a time for one process, whatever the processors)
         let result = if (workers > 1 || history) && matches!(input, Input::Pack { .. }) {
             let ranked = Mutex::new(Vec::new());
-            precompile(input, usize::MAX, windows, None, only, false, used.as_ref(), indirect.as_ref(), None,
+            precompile(input, usize::MAX, windows, None, only, false, used.as_ref(), indirect.as_ref().map(|records| IndirectHistory { records, include_cbv: true }), None,
                 std::time::Instant::now(), Some(progress), coverage.as_ref(),
                 Some(ComputeRecords::Collect(&ranked, &order, indirect_order)))
                 .and_then(|()| {
@@ -4300,7 +4328,7 @@ fn standalone_graphics_variants(blob: &[u8], sh: &xbox::XboxShader, split: bool,
 }
 
 fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, only: Option<&str>, pipelines: bool,
-    selected: Option<&std::collections::HashSet<u64>>, indirect: Option<&std::collections::HashSet<u64>>,
+    selected: Option<&std::collections::HashSet<u64>>, indirect: Option<IndirectHistory<'_>>,
     pipeline_threads: Option<usize>, t0: std::time::Instant, startup: Option<&LaunchPreparation>,
     coverage: Option<&ComputeCoverage>, compute_records: Option<ComputeRecords<'_>>) -> Result<(), String> {
     if startup.is_none() { end_with_parent(); }
@@ -4356,7 +4384,7 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
         println!("selection: {} record hashes or pipeline keys requested", selected.len());
     }
     if let Some(i) = indirect {
-        println!("--used-only: {} split programs earlier runs dispatched indirectly get direct and indirect pieces/whole", i.len());
+        println!("indirect history: {} recorded split programs selected for whole fallback preparation", i.records.len());
     }
     // the compiles run on the DXC pool; these threads translate and keep it fed
     let threads = recomp::dxc::compile_threads() + 2;
@@ -4479,7 +4507,7 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
                         Ok(c) => {
                             if let Some(p) = pipelines {
                                 // (history's ExecuteIndirect records, or a preparation worker's own)
-                                let prewarm_indirect = indirect.or(worker_indirect.as_ref()).is_some_and(|i| used_indirect_split(&blob, i));
+                                let prewarm_indirect = indirect.map(|i| i.records).or(worker_indirect.as_ref()).is_some_and(|i| used_indirect_split(&blob, i));
                                 if mandatory {
                                     if let Err(e) = p.prepare_compiled_compute(&c, true, prewarm_indirect) {
                                         failed.fetch_add(1, Ordering::Relaxed);
@@ -4679,7 +4707,7 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
     );
     if let Some(p) = pipelines {
         if startup.is_none() {
-            make_pipelines(p, pipeline_jobs.into_inner().unwrap());
+            make_pipelines(p, pipeline_jobs.into_inner().unwrap(), indirect.is_some_and(|i| i.include_cbv));
         }
         println!("pipelines made on the GPU {}, refused {}", p.made.load(Ordering::Relaxed), p.refused.load(Ordering::Relaxed));
         if let Some(book) = &p.warm_blobs {
@@ -4719,7 +4747,7 @@ fn precompile(input: &Input, limit: usize, windows: u32, split: Option<bool>, on
         }
         let indirect_programs = p.indirect_programs.load(Ordering::Relaxed);
         if indirect_programs != 0 {
-            println!("indirect split programs (direct and indirect pieces/whole): {indirect_programs}");
+            println!("split programs prepared with an ExecuteIndirect whole fallback: {indirect_programs}");
         }
         let capped = p.capped.load(Ordering::Relaxed);
         if capped != 0 {
@@ -5296,6 +5324,30 @@ mod tests {
         let indirect: std::collections::HashSet<u64> = [crate::gpu::shader::fnv64(&a)].into();
         assert!(super::used_indirect_split(&a, &indirect));
         assert!(!super::used_indirect_split(&b, &indirect));
+    }
+
+    #[test]
+    fn explicit_compute_records_replay_only_their_recorded_indirect_variants() {
+        let source = [1u8, 2];
+        let pipeline = [3u8, 4];
+        let direct = [5u8, 6];
+        let unrelated = [7u8, 8];
+        let selected = [shader::fnv64(&source), pipeline_key(&pipeline), shader::fnv64(&direct)].into();
+        let history = || [shader::fnv64(&source), shader::fnv64(&pipeline), shader::fnv64(&unrelated)].into();
+
+        let indirect = selected_indirect_records(Some(&selected), true, history).unwrap();
+        assert_eq!(indirect, [shader::fnv64(&source), shader::fnv64(&pipeline)].into());
+        assert!(selected_keys(&unrelated, &selected).is_empty());
+        assert!(!selected_keys(&direct, &selected).is_empty());
+        assert!(selected_indirect_records(None, true, || panic!("no selection")).is_none());
+        assert!(selected_indirect_records(Some(&selected), false, || panic!("no PSOs")).is_none());
+
+        let direct_root = &[PipelineRoot::DirectChain][..];
+        let both = &[PipelineRoot::DirectChain, PipelineRoot::IndirectChain][..];
+        assert_eq!(offline_split_roots(true, false), (direct_root, direct_root));
+        assert_eq!(offline_split_roots(true, true), (both, both));
+        assert_eq!(offline_split_roots(false, false), (direct_root, &[][..]));
+        assert_eq!(offline_split_roots(false, true), (direct_root, &[][..]));
     }
 
     #[test]
