@@ -11662,6 +11662,17 @@ impl PipelineResolution {
     /// up `original` in the registry: an address reused since the bind cannot redirect the wait.
     /// An evicted generation waits only on the exact ticket retained by this bind.
     #[allow(dead_code)] // consumed by the later command-list integration stage
+    /// `resolve_for_emission` gives the same pipeline from now on: a built bind with its pin, or
+    /// an initial one whose generation was promoted. (A deferred, restoring or failed one may
+    /// still change.)
+    pub(super) fn settled(&self) -> bool {
+        match &self.0 {
+            StructuredResolve::Ready { pin, .. } => pin.is_some(),
+            StructuredResolve::Initial { promoted, .. } => promoted.get().is_some(),
+            _ => false,
+        }
+    }
+
     pub(super) fn resolve_for_emission(&self) -> PipelineChoice {
         match &self.0 {
             StructuredResolve::Ready { pending, raw, pin: Some(generation), .. } => {

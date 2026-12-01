@@ -38,6 +38,8 @@ struct State {
     /// XCL's ABI root signature and the views after the first two are on the PC list as of this
     /// `gfx_epoch` (`set_abi_roots`): (epoch, root signature, views 2..6)
     abi_gfx_applied: Option<(u64, usize, [u64; 4])>,
+    /// what the last draw found out about `pso` (`graphics_bound`), for the draws after it
+    draw_memo: Option<DrawMemo>,
     pso: usize,
     /// Retained nonblocking decision for `pso`.
     resolution: Option<super::pso_async::PipelineResolution>,
@@ -78,6 +80,21 @@ struct State {
     batch_buf: Option<TwoPassBuf>,
     batch_used: u64,
     batch_open: bool,
+}
+
+/// A draw's pipeline, found out once for the draws after it with the same one: the PC pipeline
+/// its resolution gave (settled: it gives that one from now on), whether it is translated and
+/// its ABI root signature (0: none known). Kept for one frame (the resolution's resident use is
+/// noted once a frame) and while no list's pins were taken (`list_x::pins_taken`: the pin of
+/// `raw` this recording holds is then still there).
+#[derive(Clone, Copy)]
+struct DrawMemo {
+    pso: usize,
+    frame: u64,
+    pins: u64,
+    raw: usize,
+    translated: bool,
+    rs: usize,
 }
 
 /// A recording's blocks of rewritten indirect arguments, and most bytes of them (past it, its
@@ -1326,6 +1343,7 @@ fn install_reset(
         s.arena = Default::default();
         s.heap_bound = false;
         s.pso = initial_pso;
+        s.draw_memo = None;
         let old_resolution = std::mem::replace(&mut s.resolution, resolution);
         s.layout = None;
         s.args.clear();
@@ -1440,6 +1458,7 @@ fn install_clear_state(
     let old_resolution = with(list, |s| {
         s.heap_bound = false;
         s.pso = pso;
+        s.draw_memo = None;
         let old_resolution = std::mem::replace(&mut s.resolution, resolution);
         s.layout = None;
         s.args.clear();
@@ -1553,6 +1572,7 @@ pub(super) fn install_prepared_split(prepared: PreparedSplit) {
         s.abi_gfx_applied = None;
         s.pso = pso;
         s.heaps = heaps;
+        s.draw_memo = None;
         std::mem::replace(&mut s.resolution, resolution)
     };
     drop(old_resolution);
@@ -4741,6 +4761,14 @@ fn resolve_pipeline(
     pso: usize,
     resolution: Option<super::pso_async::PipelineResolution>,
 ) -> Option<usize> {
+    resolve_pipeline_ref(list, pso, resolution.as_ref())
+}
+
+fn resolve_pipeline_ref(
+    list: usize,
+    pso: usize,
+    resolution: Option<&super::pso_async::PipelineResolution>,
+) -> Option<usize> {
     match resolution.map(|resolution| resolution.resolve_for_emission()) {
         Some(super::pso_async::PipelineChoice::Available { raw, generation }) => {
             super::list_x::record_native_generation(list, Some(generation));
@@ -4751,20 +4779,46 @@ fn resolve_pipeline(
     }
 }
 
-fn resolve_bound_graphics_pipeline(this: *mut c_void, list: usize) -> Option<(usize, usize)> {
+/// The title's pipeline, the PC one it resolves to, and whether that resolution is settled.
+fn resolve_bound_graphics_pipeline(this: *mut c_void, list: usize) -> Option<(usize, usize, bool)> {
     let (pso, resolution) = with(this, |s| (s.pso, s.resolution.clone()));
-    resolve_pipeline(list, pso, resolution).map(|real| (pso, real))
+    let real = resolve_pipeline_ref(list, pso, resolution.as_ref())?;
+    Some((pso, real, resolution.as_ref().map_or(true, |r| r.settled())))
+}
+
+/// The draw's pipeline (`DrawMemo`): from the memo of a draw before it this frame with the same
+/// one – no resolution clone (reference counts: locked instructions, the first after the last
+/// draw's driver calls waiting for their writes), no pin again, no lookups – or found out now.
+/// None: the draw is skipped (an unavailable pipeline).
+fn memo_draw_pipeline(this: *mut c_void, list: usize) -> Option<DrawMemo> {
+    // (both read before the pin below: a take after them shows in the next draw's check)
+    let (frame, pins) = (super::present::presents(), super::list_x::pins_taken());
+    if let Some(memo) = with(this, |s| s.draw_memo.filter(|m| m.pso == s.pso && m.frame == frame && m.pins == pins)) {
+        return Some(memo);
+    }
+    let (pso, raw, settled) = resolve_bound_graphics_pipeline(this, list)?;
+    let translated = super::real::is_translated_graphics(raw);
+    let rs = if translated { super::real::pso_root_signature_exact(raw).unwrap_or(0) } else { 0 };
+    let memo = DrawMemo { pso, frame, pins, raw, translated, rs };
+    if settled {
+        with(this, |s| {
+            if s.pso == pso {
+                s.draw_memo = Some(memo);
+            }
+        });
+    }
+    Some(memo)
 }
 
 /// The list, the pipeline the draw runs with and the title's pipeline object (for `gpu_profile`).
 unsafe fn graphics_bound(this: *mut c_void) -> Option<(ListRef, usize, usize)> {
     let list = list_ref(this)?;
-    let Some((pso, real)) = resolve_bound_graphics_pipeline(this, list.as_raw() as usize) else {
+    let Some(DrawMemo { pso, raw: real, translated, rs, .. }) = memo_draw_pipeline(this, list.as_raw() as usize) else {
         super::list_x::note_dropped_draw(this);
         count(DRAWS_SKIPPED);
         return None;
     };
-    if !super::real::is_translated_graphics(real) {
+    if !translated {
         // A finished two-pass MS/GS pipeline is a PC mesh shader pipeline (MS+PS) registered in
         // TWO_PASS rather than TRANSLATED_GRAPHICS. Binding the title's graphics RS and issuing
         // DrawInstanced / DrawIndexedInstanced against a mesh PSO invalidates the command list
@@ -4814,7 +4868,7 @@ unsafe fn graphics_bound(this: *mut c_void) -> Option<(ListRef, usize, usize)> {
     if super::present::trace_frame() {
         trace_ui_draw(this, pso, real, false);
     }
-    match bind_abi_draw(this, &list, pso, real) {
+    match bind_abi_draw(this, &list, pso, real, rs) {
         Ok(()) => {
             super::targets::note_draw(this, super::targets::RAN);
             count(DRAWS);
@@ -5216,6 +5270,7 @@ fn install_tracked_pipeline_state(
 ) {
     let old_resolution = with(this, |s| {
         s.pso = pso;
+        s.draw_memo = None;
         std::mem::replace(&mut s.resolution, resolution)
     });
     drop(old_resolution);
@@ -5825,8 +5880,9 @@ unsafe fn bind_abi_resolved(
 /// A draw's bind on XCL's ABI (`bind_abi_resolved` without a `Bound`: it holds no references,
 /// whose release – locked instructions – would come right after the bind's driver calls and wait
 /// for their writes).
-unsafe fn bind_abi_draw(this: *mut c_void, list: &ID3D12GraphicsCommandList, original: usize, pso: usize) -> Result<(), String> {
-    bind_abi_raw(this, list, original, pso, true, 0, [0; 3], None, 0).map(|_| ())
+/// `rs`: the pipeline's ABI root signature when known (`DrawMemo`; 0: looked up).
+unsafe fn bind_abi_draw(this: *mut c_void, list: &ID3D12GraphicsCommandList, original: usize, pso: usize, rs: usize) -> Result<(), String> {
+    bind_abi_raw(this, list, original, pso, true, 0, [0; 3], None, 0, rs).map(|_| ())
 }
 
 /// A bind on XCL's ABI of `pso`, the PC pipeline resolved for the title's `original`. `root`:
@@ -5836,7 +5892,7 @@ unsafe fn bind_abi_with_root_resolved(
     this: *mut c_void, list: &ID3D12GraphicsCommandList, original: usize, pso: usize, gfx: bool,
     root: usize, limits: [u32; 3], groups: Option<[u32; 3]>, group_limit: u32,
 ) -> Result<Bound, String> {
-    let (rs, views, allocator) = bind_abi_raw(this, list, original, pso, gfx, root, limits, groups, group_limit)?;
+    let (rs, views, allocator) = bind_abi_raw(this, list, original, pso, gfx, root, limits, groups, group_limit, 0)?;
     let rs = rs as *mut c_void;
     let rs = ID3D12RootSignature::from_raw_borrowed(&rs).ok_or("root signature")?.clone();
     let pc = ID3D12PipelineState::from_raw_borrowed(&(pso as *mut c_void)).ok_or("pipeline")?.clone();
@@ -5845,10 +5901,11 @@ unsafe fn bind_abi_with_root_resolved(
 
 /// `bind_abi_with_root_resolved`'s bind: the root signature (its address), the root views and
 /// the PC allocator. It takes no reference of any object (the title holds the pipeline, XCL's
-/// tables the root signature, while the call runs).
+/// tables the root signature, while the call runs). `known_rs`: `pso`'s ABI root signature when
+/// the caller knows it (0: looked up).
 unsafe fn bind_abi_raw(
     this: *mut c_void, list: &ID3D12GraphicsCommandList, original: usize, pso: usize, gfx: bool,
-    root: usize, limits: [u32; 3], groups: Option<[u32; 3]>, group_limit: u32,
+    root: usize, limits: [u32; 3], groups: Option<[u32; 3]>, group_limit: u32, known_rs: usize,
 ) -> Result<(usize, [u64; 6], usize), String> {
     #[cfg(test)]
     {
@@ -5898,6 +5955,7 @@ unsafe fn bind_abi_raw(
     std::ptr::write_bytes(res_at as *mut u8, 0, 256);
     let va = |p: usize| super::real::uma_va_of(p).unwrap_or(first);
     let rs_raw = (root != 0).then_some(root)
+        .or_else(|| (known_rs != 0).then_some(known_rs))
         .or_else(|| super::real::pso_root_signature_exact(pso))
         .or_else(|| super::real::abi_rs_cached().map(|p| p as usize))
         .ok_or("no XCL ABI root signature")?;
@@ -7172,6 +7230,38 @@ void main(uint t : SV_GroupIndex) {
         list_x::on_release(list as usize);
     }
 
+    /// A draw's pipeline memo serves the draws after it with the same pipeline, and is found out
+    /// again after a pipeline change, a new frame or any list's pins taken.
+    #[test]
+    fn the_draw_memo_lasts_while_pipeline_frame_and_pins_do() {
+        let key = Box::new(0u8);
+        let list = (&*key as *const u8) as *mut c_void;
+        // pipelines no build knows: no resolution, the pipeline itself (settled)
+        reset(list, 0, 0x7E57_D3A1);
+        let first = memo_draw_pipeline(list, list as usize).unwrap();
+        assert_eq!((first.pso, first.raw, first.translated), (0x7E57_D3A1, 0x7E57_D3A1, false));
+        let kept = with(list, |s| s.draw_memo).expect("a settled pipeline is kept");
+        assert_eq!((kept.frame, kept.pins), (first.frame, first.pins));
+
+        install_tracked_pipeline_state(list, 0x7E57_D3A2, None);
+        assert!(with(list, |s| s.draw_memo.is_none()), "a pipeline change clears it");
+        assert_eq!(memo_draw_pipeline(list, list as usize).unwrap().raw, 0x7E57_D3A2);
+
+        // any list's pins taken: found out (and pinned) again
+        let other_key = Box::new(0u8);
+        let other = (&*other_key as *const u8) as usize;
+        // (an entry for the other list, by its address only)
+        list_x::poison_recording(other);
+        let before = list_x::pins_taken();
+        list_x::clear_segment_state(other);
+        assert!(list_x::pins_taken() > before);
+        let after = memo_draw_pipeline(list, list as usize).unwrap();
+        assert_eq!(after.pins, list_x::pins_taken(), "found out again after the take");
+        assert_eq!(with(list, |s| s.draw_memo.map(|m| m.pins)), Some(after.pins));
+        forget(list);
+        list_x::on_release(other);
+    }
+
     #[test]
     fn graphics_resolution_waits_outside_states_and_selects_only_once() {
         let vtable = [0usize, resolution_add_ref as usize, resolution_release as usize];
@@ -7189,7 +7279,7 @@ void main(uint t : SV_GroupIndex) {
         }), false, 0, None);
         set_tracked_pipeline_state(list, standin);
 
-        assert_eq!(resolve_bound_graphics_pipeline(list, list as usize), Some((standin, raw)));
+        assert_eq!(resolve_bound_graphics_pipeline(list, list as usize).map(|(pso, real, _)| (pso, real)), Some((standin, raw)));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert!(cpu_rect_expansion(raw));
         assert_eq!(calls.load(Ordering::Relaxed), 1, "downstream draw decisions must reuse the selected raw PSO");

@@ -1027,6 +1027,7 @@ impl ListState {
     }
 
     fn take_native_generations(&mut self) -> Vec<super::pso_async::NativeGeneration> {
+        PINS_TAKEN.fetch_add(1, Ordering::AcqRel);
         self.native_generation_identities.clear();
         std::mem::take(&mut self.native_generations)
     }
@@ -1128,6 +1129,14 @@ fn propagate_bundle_shared_view_use(states: &mut HashMap<usize, ListState>, pare
     if states.get(&bundle).is_some_and(|state| state.uses_shared_view_heap) {
         states.entry(parent).or_default().uses_shared_view_heap = true;
     }
+}
+
+/// Times any list's pinned generations were taken (a submit, a split, a reset): a pin recorded
+/// before a change of this no longer holds (`bind`'s draw memo pins again).
+static PINS_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn pins_taken() -> u64 {
+    PINS_TAKEN.load(Ordering::Acquire)
 }
 
 pub(super) fn record_native_generation(list: usize, generation: Option<super::pso_async::NativeGeneration>) {
