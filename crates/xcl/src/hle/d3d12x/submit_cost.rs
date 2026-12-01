@@ -109,8 +109,42 @@ pub(super) fn textures(d: Duration) {
 }
 
 /// The texture uploads: [looked at, unchanged, uploaded, bytes compared, bytes uploaded, µs
-/// comparing, batches, µs uploading].
-static TEX: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// comparing, batches, µs uploading], followed by the microseconds in `TexturePreparation`.
+const TEX_STAGES: usize = 17;
+static TEX: [AtomicU64; TEX_STAGES] = [const { AtomicU64::new(0) }; TEX_STAGES];
+
+/// Local to one upload_all. Publish once so a mip or a texture never updates a shared counter.
+#[derive(Default)]
+pub(super) struct TexturePreparation {
+    pub compare: Duration,
+    pub source: Duration,
+    pub inspect_2d: Duration,
+    pub inspect_3d: Duration,
+    pub tile_mapping: Duration,
+    pub page_state: Duration,
+    pub submitted_batches: Duration,
+    pub failed_batches: Duration,
+}
+
+impl TexturePreparation {
+    fn phases(&self, total: Duration) -> [Duration; 9] {
+        let covered = self.compare + self.source + self.inspect_2d + self.inspect_3d
+            + self.tile_mapping + self.page_state + self.submitted_batches + self.failed_batches;
+        [self.compare, self.source, self.inspect_2d, self.inspect_3d, self.tile_mapping, self.page_state,
+            self.submitted_batches, self.failed_batches, total.saturating_sub(covered)]
+    }
+
+    pub fn publish(self, total: Duration) {
+        // The residual belongs to this call. Concurrent uploads may span a 1024-submit
+        // reporting boundary, so derive it before adding this call's phases to the totals.
+        for (sum, elapsed) in TEX[8..].iter().zip(self.phases(total)) {
+            let micros = elapsed.as_micros() as u64;
+            if micros != 0 {
+                sum.fetch_add(micros, Ordering::Relaxed);
+            }
+        }
+    }
+}
 
 /// Textures with written pages were compared with what those held.
 pub(super) fn textures_compared(textures: usize, unchanged: usize, bytes: usize, took: Duration) {
@@ -144,7 +178,7 @@ pub(super) fn done(t0: Instant) {
     struct Last {
         sum: [u64; STAGES],
         parts: [u64; 4],
-        tex: [u64; 8],
+        tex: [u64; TEX_STAGES],
         at: Instant,
     }
     static LAST: Mutex<Option<Last>> = Mutex::new(None);
@@ -152,7 +186,7 @@ pub(super) fn done(t0: Instant) {
     let now: [u64; STAGES] = std::array::from_fn(|i| SUM[i].load(Ordering::Relaxed));
     // [look, STATE lock wait, chunk scan, upload] µs inside the refreshes
     let parts = super::sparse::timing_totals();
-    let tex: [u64; 8] = std::array::from_fn(|i| TEX[i].load(Ordering::Relaxed));
+    let tex: [u64; TEX_STAGES] = std::array::from_fn(|i| TEX[i].load(Ordering::Relaxed));
     if let Some(l) = g.as_ref() {
         let x = |i: usize| tex[i].saturating_sub(l.tex[i]);
         crate::xlog_info!(
@@ -168,6 +202,14 @@ pub(super) fn done(t0: Instant) {
         );
         let d = |i: usize| now[i].saturating_sub(l.sum[i]) as f64 / 1024.0 / 1000.0;
         let p = |i: usize| parts[i].saturating_sub(l.parts[i]) as f64 / 1024.0 / 1000.0;
+        if super::memory_report::enabled() && (8..TEX_STAGES).any(|i| x(i) != 0) {
+            let per_submit = |i| x(i) as f64 / 1024.0 / 1000.0;
+            crate::xlog_info!(
+                "texture cost, ms per submit: compare {:.2}, source reads {:.2}, 2D mip scans {:.2}, 3D mip scans {:.2}, tile mapping {:.2}, page state {:.2}, submitted batches {:.2}, failed batches {:.2}, other {:.2}",
+                per_submit(8), per_submit(9), per_submit(10), per_submit(11), per_submit(12), per_submit(13),
+                per_submit(14), per_submit(15), per_submit(16)
+            );
+        }
         let refresh = d(REFRESH);
         let mut ms: [f64; STAGES] = std::array::from_fn(d);
         ms[SPLITS] = now[SPLITS].saturating_sub(l.sum[SPLITS]) as f64 / 1024.0;
@@ -196,6 +238,16 @@ pub(super) fn done(t0: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_preparation_residual_belongs_to_the_same_upload() {
+        let us = Duration::from_micros;
+        let p = TexturePreparation {
+            compare: us(1), source: us(2), inspect_2d: us(3), inspect_3d: us(4),
+            tile_mapping: us(5), page_state: us(6), submitted_batches: us(7), failed_batches: us(8),
+        };
+        assert_eq!(p.phases(us(45)), [1, 2, 3, 4, 5, 6, 7, 8, 9].map(us));
+    }
 
     /// The part for what lies outside the named stages: the refresh's call less its lock wait and
     /// itself, the submission less its driver, after and previous-submit parts; never below 0.

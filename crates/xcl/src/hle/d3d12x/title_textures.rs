@@ -2796,6 +2796,8 @@ fn requeue_generations(table: &mut Table, keys: &[(usize, u64)]) -> Vec<usize> {
 /// What changed of the textures `todo` (written pages: `dirty`, sorted) goes up, in batches of up to
 /// `BATCH_BYTES` and `BATCH_ITEMS` (one list each).
 unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option<&ID3D12CommandQueue>) {
+    let profile = super::memory_report::enabled();
+    let mut timing = super::submit_cost::TexturePreparation::default();
     static N: AtomicU64 = AtomicU64::new(0);
     let warn = |e: &str| {
         if N.fetch_add(1, Ordering::Relaxed) < 4 {
@@ -2839,7 +2841,9 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
         if same > 0 && (before == 0 || (before >= 512 && before.ilog2() != (before + same).ilog2())) {
             crate::xlog_info!("title textures: {} uploads left out so far – the texture's memory held what it held at its last upload", before + same);
         }
-        super::submit_cost::textures_compared(written.len(), same as usize, compared, t.elapsed());
+        let elapsed = t.elapsed();
+        if profile { timing.compare = elapsed; }
+        super::submit_cost::textures_compared(written.len(), same as usize, compared, elapsed);
         changes.into()
     };
     let mut todo = todo.into_iter().filter_map(|d| {
@@ -2869,11 +2873,18 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
             if super::vram::level_pages() && super::vram::has_lazy_levels(d.res.as_raw() as usize) {
                 // (the queue waits for these mappings before the copies: `vram::before_execute`
                 // below; what a level's fresh pages held is another texture's, so all of it goes up)
-                if !map_levels_with_texels_in(&d.res, d.src, &d.tex, d.pages.as_deref()).is_empty() {
+                // Select outside the mip/slice loops so the ordinary scan has no profiling work.
+                let mapped = if profile {
+                    map_levels_with_texels_in::<true>(&d.res, d.src, &d.tex, d.pages.as_deref(), &mut timing)
+                } else {
+                    map_levels_with_texels_in::<false>(&d.res, d.src, &d.tex, d.pages.as_deref(), &mut timing)
+                };
+                if !mapped.is_empty() {
                     changed = None;
                 }
                 unmapped = super::vram::has_unmapped_levels(d.res.as_raw() as usize);
             }
+            let page_state = profile.then(std::time::Instant::now);
             if unmapped {
                 // A level left without pages (zeros when looked at above) may get its texels
                 // before the copy reads them: the copy to its tiles is dropped, and what it read
@@ -2885,6 +2896,7 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
                 // (before its bytes are read: what is written from here on is compared)
                 texture_upload::all_sent(&d.known, d.src, d.tex.size() as usize);
             }
+            if let Some(start) = page_state { timing.page_state += start.elapsed(); }
             if super::present::trace_frame() {
                 note_content(d.src, &d.res, &subresources_in(d.src, &d.tex, d.pages.as_deref()));
             }
@@ -2929,7 +2941,9 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
                     }
                 }
                 UPLOADS.fetch_add((items.len() - failed.len()) as u64, Ordering::Relaxed);
-                super::submit_cost::textures_uploaded(items.len() - failed.len(), bytes as usize, t_submit.elapsed());
+                let elapsed = t_submit.elapsed();
+                if profile { timing.submitted_batches += elapsed; }
+                super::submit_cost::textures_uploaded(items.len() - failed.len(), bytes as usize, elapsed);
             }
             Err(e) => {
                 warn(&e);
@@ -2937,9 +2951,11 @@ unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option
                 // (no memory for a buffer, most likely: again in a moment)
                 let at = std::time::Instant::now() + RETRY_AFTER;
                 RETRY.lock().unwrap().extend(items.iter().zip(&generations).map(|(it, &generation)| (at, it.res.as_raw() as usize, generation)));
+                if profile { timing.failed_batches += t_submit.elapsed(); }
             }
         }
     }
+    if profile { timing.publish(t.elapsed()); }
 }
 
 /// textures of batches that could not be uploaded, with their registration generation, and when
@@ -3000,32 +3016,74 @@ unsafe fn map_levels_from_present(r: &ID3D12Resource, count: usize, present: Vec
 
 /// (`vram::level_pages`) Like `map_levels_with_texels`, checking each level's tiled bytes in place
 /// (`Chain::level_has_nonzero` / `volume_has_nonzero`) without allocating or detiling subresources.
-unsafe fn map_levels_with_texels_in(r: &ID3D12Resource, va: usize, tex: &xg::Texture, pages: Option<&texture_upload::PageMap>) -> Vec<u32> {
+unsafe fn map_levels_with_texels_in<const PROFILE: bool>(r: &ID3D12Resource, va: usize, tex: &xg::Texture,
+    pages: Option<&texture_upload::PageMap>, timing: &mut super::submit_cost::TexturePreparation,
+) -> Vec<u32> {
     if !super::vram::has_lazy_levels(r.as_raw() as usize) {
         return Vec::new();
     }
     let Some(tex) = tex.texels() else { return Vec::new() };
     let c = &tex.chain;
+    let source = PROFILE.then(std::time::Instant::now);
+    let mut inspect = std::time::Duration::ZERO;
     let (count, present) = if tex.depth > 0 {
         let present = texture_upload::read(pages, va, tex.size() as usize, |mem| {
-            (0..c.levels.len()).filter(|&i| c.volume_has_nonzero(mem, i)).map(|i| i as u32).collect()
+            time_texture_scan::<PROFILE, _>(&mut inspect, || {
+                (0..c.levels.len()).filter(|&i| c.volume_has_nonzero(mem, i)).map(|i| i as u32).collect()
+            })
         });
+        if PROFILE { timing.inspect_3d += inspect; }
         (c.levels.len(), present)
     } else {
         let n = tex.array as usize * c.levels.len();
         let mut present = Vec::new();
         for s in 0..tex.array as usize {
             texture_upload::read(pages, va + s * c.slice_bytes, c.slice_bytes, |slice| {
-                for i in 0..c.levels.len() {
-                    if c.level_has_nonzero(slice, i, s) {
-                        present.push((s * c.levels.len() + i) as u32);
+                time_texture_scan::<PROFILE, _>(&mut inspect, || {
+                    for i in 0..c.levels.len() {
+                        if c.level_has_nonzero(slice, i, s) {
+                            present.push((s * c.levels.len() + i) as u32);
+                        }
                     }
-                }
+                })
             });
         }
+        if PROFILE { timing.inspect_2d += inspect; }
         (n, present)
     };
-    map_levels_from_present(r, count, present)
+    if let Some(source) = source {
+        let mapping = std::time::Instant::now();
+        timing.source += mapping.duration_since(source).saturating_sub(inspect);
+        let mapped = map_levels_from_present(r, count, present);
+        timing.tile_mapping += mapping.elapsed();
+        mapped
+    } else {
+        map_levels_from_present(r, count, present)
+    }
+}
+
+#[inline]
+fn time_texture_scan<const PROFILE: bool, T>(elapsed: &mut std::time::Duration, scan: impl FnOnce() -> T) -> T {
+    if PROFILE {
+        let start = std::time::Instant::now();
+        let result = scan();
+        *elapsed += start.elapsed();
+        result
+    } else {
+        scan()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn texture_scan_timing_keeps_results_in_both_modes() {
+    use std::time::Duration;
+    let mut elapsed = Duration::ZERO;
+    let work = || { std::thread::sleep(Duration::from_millis(2)); 42 };
+    assert_eq!(time_texture_scan::<false, _>(&mut elapsed, work), 42);
+    assert_eq!(elapsed, Duration::ZERO);
+    assert_eq!(time_texture_scan::<true, _>(&mut elapsed, work), 42);
+    assert!(elapsed > Duration::ZERO);
 }
 
 #[cfg(test)]
