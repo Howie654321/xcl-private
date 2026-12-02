@@ -1108,6 +1108,28 @@ struct PhysicalAlias {
 }
 
 const PHYSICAL_PAGE_KEY: usize = 1 << 63;
+/// Host descriptor fields used to separate incompatible aliases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct AliasLayout {
+    dimension: i32,
+    width: u64,
+    height: u32,
+    layers: u16,
+    mips: u16,
+    format: i32,
+    samples: u32,
+    quality: u32,
+    flags: i32,
+}
+impl AliasLayout {
+    fn from_desc(d: D3D12_RESOURCE_DESC) -> Self {
+        Self {
+            dimension: d.Dimension.0, width: d.Width, height: d.Height, layers: d.DepthOrArraySize,
+            mips: d.MipLevels, format: d.Format.0, samples: d.SampleDesc.Count,
+            quality: d.SampleDesc.Quality, flags: d.Flags.0,
+        }
+    }
+}
 
 fn tile_key_for_address(
     pages: &std::collections::HashMap<usize, Page>,
@@ -2460,7 +2482,25 @@ pub(super) fn canonical_va(va: usize) -> usize {
     if mapped { va } else { src }
 }
 
-fn physical_pages_under(va: usize, console_bytes: Option<u64>, total: u32, gpu_owned: bool) -> Vec<Option<usize>> {
+/// Keep the legacy physical keys and the experimental layout-tagged keys in disjoint ranges.
+const PHYSICAL_LAYOUT_TAG: usize = 1 << 62;
+const PHYSICAL_LAYOUT_MAX: usize = 262_144;
+type PhysicalLayouts = std::collections::HashMap<(usize, AliasLayout, usize), usize>;
+
+fn layout_key(keys: &mut PhysicalLayouts, page: usize, layout: AliasLayout, index: usize) -> Option<usize> {
+    let next = keys.len();
+    if let Some(key) = keys.get(&(page, layout, index)) {
+        return Some(*key);
+    }
+    if next >= PHYSICAL_LAYOUT_MAX {
+        return None; // fall back to virtual key, not to unsafe raw sharing
+    }
+    let key = PHYSICAL_LAYOUT_TAG | next;
+    keys.insert((page, layout, index), key);
+    Some(key)
+}
+
+fn physical_pages_under(va: usize, console_bytes: Option<u64>, total: u32, gpu_owned: bool, res: &ID3D12Resource) -> Vec<Option<usize>> {
     if !gpu_owned || console_bytes.is_none() {
         return Vec::new();
     }
@@ -2468,8 +2508,19 @@ fn physical_pages_under(va: usize, console_bytes: Option<u64>, total: u32, gpu_o
     if !*ENABLED.get_or_init(|| !std::env::var("XCL_GPU_TARGET_PHYSICAL_ALIAS").is_ok_and(|v| v.trim() == "0")) {
         return Vec::new();
     }
-    owned_pages(va, console_bytes, total as usize)
-        .map_or_else(Vec::new, |(first, count)| crate::hle::kernelx::mapped_physical_pages(first, count))
+    let mut physical = owned_pages(va, console_bytes, total as usize)
+        .map_or_else(Vec::new, |(first, count)| crate::hle::kernelx::mapped_physical_pages(first, count));
+    static LAYOUT_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !physical.is_empty() && *LAYOUT_ONLY.get_or_init(|| std::env::var("XCL_GPU_TARGET_ALIAS_EXACT_LAYOUT").is_ok_and(|v| v.trim() == "1")) {
+        static KEYS: std::sync::OnceLock<Mutex<PhysicalLayouts>> = std::sync::OnceLock::new();
+        let desc = unsafe { res.GetDesc() };
+        let layout = AliasLayout::from_desc(desc);
+        let mut keys = KEYS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        for (i, slot) in physical.iter_mut().enumerate() {
+            *slot = slot.and_then(|page| layout_key(&mut keys, page, layout, i));
+        }
+    }
+    physical
 }
 
 /// A texture at `va` as a reserved resource on the title's shared 64 KiB pages
@@ -2571,7 +2622,7 @@ unsafe fn place_on_pages(
         None
     };
     let texels = (!require_aligned && super::memory_report::enabled()).then(|| TexelMeta::from_desc(desc, levels.is_none()));
-    let physical = physical_pages_under(va, console_bytes, total, require_aligned);
+    let physical = physical_pages_under(va, console_bytes, total, require_aligned, res);
     let bound = {
         let mut g = PAGES.lock().unwrap();
         if let Some(Some(pages)) = g.get_mut(&dev_key) {
@@ -2692,7 +2743,7 @@ pub(super) unsafe fn remap_if_unmapped(res: &ID3D12Resource) -> bool {
         }
         (t.va, t.console_bytes, t.total, t.gpu_owned)
     };
-    let physical = physical_pages_under(va, console_bytes, total, gpu_owned);
+    let physical = physical_pages_under(va, console_bytes, total, gpu_owned, res);
     let mut g = PAGES.lock().unwrap();
     let Some(Some(pages)) = g.get_mut(&dev_key) else { return false };
     let Some((va, console_bytes, total, mapped)) = pages.targets.get(&key).map(|t| (t.va, t.console_bytes, t.total, t.mapped)) else {
@@ -4403,6 +4454,24 @@ mod tests {
         };
 
         assert_eq!(target_page_keys(&target), (vec![0x1000], vec![(0x2000, 1)]));
+    }
+
+    #[test]
+    fn exact_physical_layout_keys_split_shape_format_and_native_index() {
+        let base = AliasLayout { dimension: 3, width: 2048, height: 2048, layers: 1, mips: 12, format: 28, samples: 1, quality: 0, flags: 5 };
+        let mut keys = PhysicalLayouts::new();
+        let first = layout_key(&mut keys, 0x80, base, 210).unwrap();
+        assert_eq!(first & PHYSICAL_LAYOUT_TAG, PHYSICAL_LAYOUT_TAG);
+        assert_eq!(layout_key(&mut keys, 0x80, base, 210), Some(first));
+        for (page, layout, index) in [
+            (0x81, base, 210),
+            (0x80, base, 211),
+            (0x80, AliasLayout { width: 1280, height: 720, mips: 1, ..base }, 210),
+            (0x80, AliasLayout { format: 34, ..base }, 210),
+        ] {
+            assert_ne!(layout_key(&mut keys, page, layout, index), Some(first));
+        }
+        assert_eq!(keys.len(), 5);
     }
 
     #[test]
