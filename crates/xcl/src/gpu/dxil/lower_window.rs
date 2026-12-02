@@ -28,7 +28,7 @@ impl Lw {
     /// The high dword of the UMA base (`IO_UMA_BASE_HI` of the io buffer, `xcl_uma_base`),
     /// hoisted to the entry block so multi-window shaders load it once rather than on every
     /// memory operation.
-    fn uma_base(&mut self) -> Value {
+    pub(super) fn uma_base(&mut self) -> Value {
         if let Some(v) = self.uma_base_val {
             return v;
         }
@@ -148,7 +148,30 @@ impl Lw {
             let zero = self.c(0);
             w = self.sel(z, zero, w);
         }
+        self.flat_read_high = (self.heap_flat && !write).then_some((w, hi));
         self.wr(VAR_WIN, w);
+    }
+
+    /// Descriptor-table reads whose 32-bit address overflowed have high dword one.
+    /// Its unsigned distance from the runtime UMA base, validity and safe heap slot
+    /// are dispatch invariants. Without overflow the read always uses window zero.
+    pub(super) fn high_one_slot(&mut self) -> (Value, Value) {
+        if let Some(pair) = self.high_one_slot { return pair; }
+        let heap_base = crate::gpu::recomp::MEM_HEAP_BASE;
+        let base = self.uma_base();
+        let block = self.cur();
+        let prev = self.s.m.set_insert_before_term(true);
+        self.s.m.set_block(self.init.entry);
+        let one = self.c(1);
+        let w1 = self.sub(one, base);
+        let valid = self.cmpc(Pred::ULt, w1, self.mems.len() as u32);
+        let slot = self.addc(w1, heap_base);
+        let zero_slot = self.c(heap_base);
+        let safe = self.sel(valid, slot, zero_slot);
+        self.s.m.set_block(block);
+        self.s.m.set_insert_before_term(prev);
+        self.high_one_slot = Some((valid, safe));
+        (valid, safe)
     }
 
     /// `Lw::rodata` (the HLSL kernel's `xcl_gload`): the dwords `vals` a load read from memory

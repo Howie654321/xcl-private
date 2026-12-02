@@ -734,6 +734,12 @@ impl Em {
         self.upper.as_ref().is_some_and(|u| u.shadows.iter().any(|&(_, l)| l >= 32))
     }
 
+    /// A wave64 VS / PS needs `xcl_hw32` only when a read replaces an absent upper lane with a
+    /// proven constant in 32-lane hardware waves.
+    fn upper_const(&self) -> bool {
+        self.upper.as_ref().is_some_and(|u| u.reads.values().any(|r| matches!(r, Read::Const(_))))
+    }
+
     /// `ballot` of the program's wave (both halves' words in the split form, the helper lanes'
     /// bits in a pixel shader).
     fn ballot_fn(&self) -> &'static str {
@@ -1979,19 +1985,21 @@ impl Em {
                 }
             }
         } else {
-            let imm = ((imm << 11) as i32 >> 11) as u32; // 21-bit signed
+            // RDNA2 ISA 7.2.1: each address component ignores its low two bits,
+            // before addition; otherwise discarded bits can carry into the address.
+            let imm = (((imm << 11) as i32 >> 11) as u32) & !3; // 21-bit signed
             let b = self.sreg(sbase);
             let hi = self.sreg(sbase + 1);
             // the dwords are contiguous: Load2 / Load4 (one window switch per four dwords)
             if self.opt.mem_windows > 1 {
                 self.line(&format!(
-                    "uint64_t {t}_ea = ((((uint64_t){hi}) << 32) | (uint64_t){b}) + (uint64_t)(int64_t)(int){} + (uint64_t){soff};",
+                    "uint64_t {t}_ea = ((((uint64_t){hi}) << 32) | (uint64_t)({b} & ~3u)) + (uint64_t)(int64_t)(int){} + (uint64_t)({soff} & ~3u);",
                     hex(imm)
                 ));
                 self.window_read(&format!("(uint)({t}_ea >> 32)"));
                 self.line(&format!("uint {t}_a = (uint){t}_ea & ~3u;"));
             } else {
-                self.line(&format!("uint {t}_a = ({b} + {} + {soff}) & ~3u;", hex(imm)));
+                self.line(&format!("uint {t}_a = ({b} & ~3u) + {} + ({soff} & ~3u);", hex(imm)));
             }
             // (with constant data in the code, which `s_load` reads too: `rodata_loader`)
             let load = if self.opt.rodata.is_empty() { "mem.Load" } else { "xcl_gload" };
@@ -3054,7 +3062,7 @@ impl Em {
                         Some(k) if d16 => {
                             let v = self.vreg(vdata + k as u64 / 2);
                             let hpart = format!("(({v} >> {}u) & 0xFFFFu)", 16 * (k % 2));
-                            format!("(({t}_cls == 0u) ? asuint(f16tof32({hpart})) : {hpart})")
+                            format!("(({t}_cls == 0u) ? asuint(f16tof32({hpart})) : (({t}_cls == 2u) ? (uint)(((int)({hpart} << 16)) >> 16) : {hpart}))")
                         }
                         Some(k) => self.vreg(vdata + k as u64),
                         None => "0u".into(),
@@ -4241,9 +4249,9 @@ impl Em {
                 }
                 let rla = self.rla_uniform_fn();
                 let read = format!("{rla}({a}, {b} & {wmask}u)");
-                // wave64 VS / PS (`upper_lanes`): replace absent upper lanes with known values;
+                // VS / PS (`upper_lanes`): replace absent upper lanes with known values (wave64);
                 // read a spill slot from its shadow when its physical lane was not launched
-                let slot = super::upper_lanes::slot(d);
+                let slot = super::upper_lanes::slot_for(d, self.opt.wave64);
                 match (self.upper.as_ref().and_then(|u| u.reads.get(&d.pc)).copied(), slot) {
                     (Some(Read::Const(c)), Some(_)) => self.line(&format!("uint {t} = {c:#010x}u; if (!xcl_hw32) {t} = {read};")),
                     (Some(Read::Const(c)), None) => {
@@ -4266,7 +4274,7 @@ impl Em {
                     let v = self.vreg(*n);
                     self.line(&format!("if (lane_id == ({b} & {wmask}u)) {v} = {a};"));
                     // a spill slot some read takes from its shadow (`upper_lanes`)
-                    let slot = super::upper_lanes::slot(d).filter(|s| self.upper.as_ref().is_some_and(|u| u.shadows.contains(s)));
+                    let slot = super::upper_lanes::slot_for(d, self.opt.wave64).filter(|s| self.upper.as_ref().is_some_and(|u| u.shadows.contains(s)));
                     if let Some((v, l)) = slot {
                         self.line(&format!("xcl_sh{v}_{l} = {a};"));
                     }
@@ -4535,7 +4543,8 @@ impl Em {
                 self.line(&format!("if ({act}) st_bytes({t}_a, uint4({}, 0u, 0u, 0u), {n}u);", d16_data(&v, half)));
             } else {
                 let v = self.vreg(f("VDST"));
-                self.line(&format!("if ({act}) {v} = {};", d16_merge(&v, &format!("ld_raw({t}_a).x"), n, signed, half)));
+                let raw = if self.opt.rodata.iter().any(|b| !b.1.is_empty()) { format!("xcl_gload_u32({t}_a)") } else { format!("ld_raw({t}_a).x") };
+                self.line(&format!("if ({act}) {v} = {};", d16_merge(&v, &raw, n, signed, half)));
             }
             return Ok(());
         }
@@ -5106,8 +5115,10 @@ static uint xcl_cap = 1u << 16;
             self.x64_prelude(&mut h);
         }
         if let Some(u) = &self.upper {
-            // wave64 VS / PS missing-lane values (`upper_lanes`)
-            h.push_str("static bool xcl_hw32 = false;\n");
+            // VS / PS missing-lane values and spill shadows (`upper_lanes`)
+            if self.upper_const() {
+                h.push_str("static bool xcl_hw32 = false;\n");
+            }
             if self.upper_presence() {
                 h.push_str("static uint2 xcl_present = uint2(0u, 0u); // physical lanes (PS: whole live quads)\n");
             }
@@ -5197,7 +5208,7 @@ static uint xcl_cap = 1u << 16;
                 out_struct(&mut h, "XclOut", &vs.outputs);
                 h.push_str("XclOut main(XclIn xi)\n{\n    XclOut xo = (XclOut)0;\n");
                 h.push_str(if self.opt.wave64 { "    lane_id = WaveGetLaneIndex();\n" } else { "    uint xcl_hw_lane = WaveGetLaneIndex();\n    xcl_w32 = WaveGetLaneCount() > 32u;\n    xcl_half = xcl_w32 ? xcl_hw_lane >> 5 : 0u;\n    lane_id = xcl_hw_lane & 31u;\n" });
-                if self.upper.is_some() {
+                if self.upper_const() {
                     h.push_str("    xcl_hw32 = WaveGetLaneCount() < 64u;\n");
                 }
                 if self.upper_presence() {
@@ -5617,7 +5628,7 @@ static uint xcl_cap = 1u << 16;
                 }
                 h.push_str("    bool xcl_live = false;\n");
                 h.push_str(if self.opt.wave64 { "    lane_id = WaveGetLaneIndex();\n" } else { "    uint xcl_hw_lane = WaveGetLaneIndex();\n    xcl_w32 = WaveGetLaneCount() > 32u;\n    xcl_half = xcl_w32 ? xcl_hw_lane >> 5 : 0u;\n    lane_id = xcl_hw_lane & 31u;\n" });
-                if self.upper.is_some() {
+                if self.upper_const() {
                     h.push_str("    xcl_hw32 = WaveGetLaneCount() < 64u;\n");
                 }
                 if self.upper_presence() {
@@ -6115,6 +6126,9 @@ fn rodata_loader(rodata: &[(u32, Vec<u32>)], windows: bool) -> String {
     let inside = format!("{w0}({})", inside.join(" || "));
     let _ = writeln!(s, "uint2 xcl_gload2(uint a) {{ [branch] if ({inside}) {{ return uint2(xcl_gload(a), xcl_gload(a + 4u)); }} return mem.Load2(a); }}");
     let _ = writeln!(s, "uint4 xcl_gload4(uint a) {{ [branch] if ({inside}) {{ return uint4(xcl_gload(a), xcl_gload(a + 4u), xcl_gload(a + 8u), xcl_gload(a + 12u)); }} return mem.Load4(a); }}");
+    // (each dword looked up on its own, as `rodata_loads`: a load from 1 - 3 bytes before a block
+    // takes its upper bytes from the block)
+    let _ = writeln!(s, "uint xcl_gload_u32(uint a) {{ uint b = a & ~3u; uint s = (a & 3u) * 8u; uint2 w = uint2(xcl_gload(b), xcl_gload(b + 4u)); return select(s == 0u, w.x, (w.x >> s) | (w.y << ((32u - s) & 31u))); }}");
     s
 }
 

@@ -322,12 +322,12 @@ fn translate_on_this_thread(
     let kernel = matches!(entry, Entry::Kernel);
     let follow_loads = matches!(entry, Entry::Kernel | Entry::Compute(_));
     let gfx = matches!(entry, Entry::Vertex(_) | Entry::Pixel(_));
-    if gfx && o.wave64 {
-        let upper = crate::gpu::recomp::upper_lanes::analyze(&cfg.insts);
+    if gfx {
+        let upper = crate::gpu::recomp::upper_lanes::analyze_for(&cfg.insts, o.wave64);
         if upper.reads.values().any(|&r| r == crate::gpu::recomp::upper_lanes::Read::Shadow) {
-            return Err("wave64 graphics v_writelane spill needs the HLSL path".into());
+            return Err("graphics v_writelane spill needs the HLSL path".into());
         }
-        if o.split && upper.reads.values().any(|&r| r != crate::gpu::recomp::upper_lanes::Read::Native) {
+        if o.wave64 && o.split && upper.reads.values().any(|&r| r != crate::gpu::recomp::upper_lanes::Read::Native) {
             return Err("wave64 VS / PS in 32-lane waves: a read of lanes 32–63".into());
         }
     }
@@ -342,6 +342,7 @@ fn translate_on_this_thread(
     if gfx && !crate::gpu::recomp::graphics_reductions(&cfg.insts, &leaders, o.wave64).reads.is_empty() {
         return Err("graphics whole-wave reduction needs the HLSL path".into());
     }
+    let waterfall_ssamp = super::waterfall::collapse(&mut cfg);
     let lane_batches = if tuning.lane_batches && split
         && matches!(&entry, Entry::Compute(cs) if cs.threads.iter().product::<u32>() == 64)
         && (compact == Some(false) || (compact.is_none() && !super::compact::large(&cfg) && !super::compact::atomic_candidate(&cfg))) {
@@ -349,8 +350,23 @@ fn translate_on_this_thread(
     } else {
         Default::default()
     };
-    let mut lw = Lw::new_with_lds(&cfg.insts, &leaders, o, &entry, tuning.lds_words, lane_batches.width);
-    lw.rodata = rodata;
+    // The two exchange plans use the same shared slots; do not stack them.
+    // With LDS, a removed rendezvous can also order guest memory and larger slots
+    // would cut into the guest LDS. Keep its existing exchange schedule.
+    let masks = if lane_batches.width == 0 && (compute || matches!(entry, Entry::Mesh(_))) && split && std::env::var_os("XCL_X64_ALL_MASKS").is_none()
+        && !cfg.insts.iter().any(real_lds_access) {
+        super::mask_exchange::plan(&cfg)
+    } else { Default::default() };
+    let mut lw = Lw::new_with_lds(&cfg.insts, &leaders, o, &entry, tuning.lds_words, lane_batches.width.max(masks.words));
+    lw.whole_live.extend(masks.demand);
+    lw.mask_batch_end = masks.batch_end;
+    lw.waterfall_ssamp = waterfall_ssamp;
+    // In non-kernel entries, constant data after the program is only reachable via `s_getpc_b64`
+    // (which supplies `CODE_ADDRESS_HI`). Without `s_getpc_b64`, probing every loaded dword against
+    // `xcl_rodata` is dead code (~15% IR bloat on large wave32 compute shaders).
+    if kernel || cfg.insts.iter().any(|d| d.inst.name == "S_GETPC_B64") {
+        lw.rodata = rodata;
+    }
     let uses_lds = lw.lds.is_some();
     let res = lw.res;
     let io = lw.init.io.expect("the I/O buffer");
@@ -720,6 +736,8 @@ impl Lw {
             fmt_comp1_cache: HashMap::new(),
             reload: None,
             uma_base_val: None,
+            high_one_slot: None,
+            flat_read_high: None,
             ntmp: 0,
             scratch: None,
             static_samplers: Default::default(),
@@ -763,6 +781,9 @@ impl Lw {
             gfx_half: None,
             whole_live: Default::default(),
             ps_masks: Default::default(),
+            mask_batch_end: Default::default(),
+            waterfall_ssamp: Default::default(),
+            pending_masks: Vec::new(),
             guard_override: None,
             mask_override: None,
             local_masks: false,
@@ -817,7 +838,7 @@ impl Lw {
             lw.whole_live = crate::gpu::recomp::x64_masks::by_pc(insts, kernel);
         }
         if matches!(entry, Entry::Pixel(_)) && !split {
-            lw.ps_masks = crate::gpu::recomp::ps_masks::forms(insts);
+            lw.ps_masks = crate::gpu::recomp::ps_masks::forms(insts, o.wave64);
         }
         // (before the storage: the spin exchange has its own slots and counters)
         if let (Some(t), true) = (group_threads, split) {

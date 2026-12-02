@@ -83,17 +83,30 @@ fn log_open(api: &str, path: &str, flags: u32) {
 }
 
 fn apply_open_decision(
-    decision: Decision,
+    vfs: &vfs::Vfs,
+    (decision, commit_rel): (Decision, Option<String>),
     disposition: u32,
     passthrough: impl FnOnce() -> HANDLE,
     redirected: impl FnOnce(*const u16, u32) -> HANDLE,
 ) -> HANDLE {
+    let commit_if_ok = |handle: HANDLE| {
+        if handle != INVALID_HANDLE_VALUE {
+            if let Some(rel) = commit_rel {
+                // Preserve Win32 last-error (e.g. ERROR_ALREADY_EXISTS for OPEN_ALWAYS /
+                // CREATE_ALWAYS) across commit_write's whiteout persistence I/O.
+                let err = unsafe { GetLastError() };
+                vfs.commit_write(&rel);
+                unsafe { SetLastError(err) };
+            }
+        }
+        handle
+    };
     match decision {
         Decision::Pass => passthrough(),
-        Decision::Use(path) => redirected(wide(&path).as_ptr(), disposition),
-        Decision::UseWithDisposition(path, disposition) => redirected(wide(&path).as_ptr(), disposition),
+        Decision::Use(path) => commit_if_ok(redirected(wide(&path).as_ptr(), disposition)),
+        Decision::UseWithDisposition(path, disposition) => commit_if_ok(redirected(wide(&path).as_ptr(), disposition)),
         Decision::CreateOverOriginal(path) => {
-            let handle = redirected(wide(&path).as_ptr(), disposition);
+            let handle = commit_if_ok(redirected(wide(&path).as_ptr(), disposition));
             // Report that the virtual file existed before the open.
             if handle != INVALID_HANDLE_VALUE {
                 unsafe { SetLastError(vfs::ERROR_ALREADY_EXISTS) };
@@ -113,7 +126,8 @@ unsafe extern "system" fn hk_create_file_w(n: *const u16, acc: u32, sh: u32, sa:
     let Some(path) = from_wide_ptr(n) else { return orig(n, acc, sh, sa, disp, fl, t) };
     log_open("CreateFileW", &path, fl);
     apply_open_decision(
-        v.open_decision(&path, acc, disp, fl),
+        v,
+        v.open_decision_staged(&path, acc, disp, fl),
         disp,
         || orig(n, acc, sh, sa, disp, fl, t),
         |p, d| orig(p, acc, sh, sa, d, fl, t),
@@ -126,7 +140,8 @@ unsafe extern "system" fn hk_create_file_a(n: *const u8, acc: u32, sh: u32, sa: 
     let Some(path) = from_ansi_ptr(n) else { return orig(n, acc, sh, sa, disp, fl, t) };
     log_open("CreateFileA", &path, fl);
     apply_open_decision(
-        v.open_decision(&path, acc, disp, fl),
+        v,
+        v.open_decision_staged(&path, acc, disp, fl),
         disp,
         || orig(n, acc, sh, sa, disp, fl, t),
         |p, d| orig!(O_CREATE_FILE_W as FnCreateFileW)(p, acc, sh, sa, d, fl, t),
@@ -141,7 +156,8 @@ unsafe extern "system" fn hk_create_file_2(n: *const u16, acc: u32, sh: u32, dis
     let flags = if params.is_null() { 0 } else { *((params as *const u8).add(8) as *const u32) };
     log_open("CreateFile2", &path, flags);
     apply_open_decision(
-        v.open_decision(&path, acc, disp, flags),
+        v,
+        v.open_decision_staged(&path, acc, disp, flags),
         disp,
         || orig(n, acc, sh, disp, params),
         |p, d| orig(p, acc, sh, d, params),
@@ -484,6 +500,11 @@ static O_CREATE_DIR_W: AtomicUsize = AtomicUsize::new(0);
 static O_REMOVE_DIR_W: AtomicUsize = AtomicUsize::new(0);
 static O_DELETE_FILE_W: AtomicUsize = AtomicUsize::new(0);
 static O_READ_FILE: AtomicUsize = AtomicUsize::new(0);
+static O_READ_FILE_EX: AtomicUsize = AtomicUsize::new(0);
+static O_READ_FILE_SCATTER: AtomicUsize = AtomicUsize::new(0);
+static O_WRITE_FILE: AtomicUsize = AtomicUsize::new(0);
+static O_WRITE_FILE_EX: AtomicUsize = AtomicUsize::new(0);
+static O_WRITE_FILE_GATHER: AtomicUsize = AtomicUsize::new(0);
 static O_MOVE_FILE_EX_W: AtomicUsize = AtomicUsize::new(0);
 static O_MOVE_FILE_PROGRESS_W: AtomicUsize = AtomicUsize::new(0);
 static O_MOVE_FILE_A: AtomicUsize = AtomicUsize::new(0);
@@ -540,6 +561,85 @@ unsafe extern "system" fn hk_read_file(h: *mut c_void, buf: *mut c_void, n: u32,
     crate::hle::d3d12x::file_reads::returned(r != 0, error, buf, n, read, ov);
     SetLastError(error);
     r
+}
+
+// ReadFileEx, WriteFile and WriteFileEx reach NtReadFile / NtWriteFile without ReadFile, and
+// the scatter / gather calls NtReadFileScatter / NtWriteFileGather: their buffers too.
+unsafe extern "system" fn hk_read_file_ex(h: *mut c_void, buf: *mut c_void, n: u32, ov: *mut c_void, done: *const c_void) -> i32 {
+    type F = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void, *const c_void) -> i32;
+    let orig = orig!(O_READ_FILE_EX as F);
+    if !buf.is_null() {
+        crate::hle::kernelx::lazy::ensure(buf as usize, n as usize);
+    }
+    orig(h, buf, n, ov, done)
+}
+
+unsafe extern "system" fn hk_write_file(h: *mut c_void, buf: *const c_void, n: u32, written: *mut u32, ov: *mut c_void) -> i32 {
+    type F = unsafe extern "system" fn(*mut c_void, *const c_void, u32, *mut u32, *mut c_void) -> i32;
+    let orig = orig!(O_WRITE_FILE as F);
+    if !buf.is_null() {
+        crate::hle::kernelx::lazy::ensure(buf as usize, n as usize);
+    }
+    orig(h, buf, n, written, ov)
+}
+
+unsafe extern "system" fn hk_write_file_ex(h: *mut c_void, buf: *const c_void, n: u32, ov: *mut c_void, done: *const c_void) -> i32 {
+    type F = unsafe extern "system" fn(*mut c_void, *const c_void, u32, *mut c_void, *const c_void) -> i32;
+    let orig = orig!(O_WRITE_FILE_EX as F);
+    if !buf.is_null() {
+        crate::hle::kernelx::lazy::ensure(buf as usize, n as usize);
+    }
+    orig(h, buf, n, ov, done)
+}
+
+/// The buffers of a FILE_SEGMENT_ELEMENT array: one system page each, as many as `n` bytes
+/// fill (a null one ends the array). Reads each entry through `ReadProcessMemory` so an
+/// invalid or unreadable segment pointer never faults here and is left for the kernel API to
+/// reject with its normal error.
+unsafe fn ensure_segments(segs: *const u64, n: u32) {
+    const SYSTEM_PAGE: usize = 0x1000;
+    if segs.is_null() || n == 0 {
+        return;
+    }
+    let me = windows_sys::Win32::System::Threading::GetCurrentProcess();
+    let base = segs as usize;
+    for i in 0..(n as usize).div_ceil(SYSTEM_PAGE) {
+        let Some(addr) = base.checked_add(i * std::mem::size_of::<u64>()) else {
+            return;
+        };
+        crate::hle::kernelx::lazy::ensure(addr, std::mem::size_of::<u64>());
+        let mut entry: u64 = 0;
+        let mut read: usize = 0;
+        let ok = windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+            me,
+            addr as *const c_void,
+            &mut entry as *mut u64 as *mut c_void,
+            std::mem::size_of::<u64>(),
+            &mut read,
+        );
+        if ok == 0 || read != std::mem::size_of::<u64>() {
+            return;
+        }
+        let p = entry as usize;
+        if p == 0 {
+            break;
+        }
+        crate::hle::kernelx::lazy::ensure(p, SYSTEM_PAGE);
+    }
+}
+
+unsafe extern "system" fn hk_read_file_scatter(h: *mut c_void, segs: *const u64, n: u32, rsv: *mut u32, ov: *mut c_void) -> i32 {
+    type F = unsafe extern "system" fn(*mut c_void, *const u64, u32, *mut u32, *mut c_void) -> i32;
+    let orig = orig!(O_READ_FILE_SCATTER as F);
+    ensure_segments(segs, n);
+    orig(h, segs, n, rsv, ov)
+}
+
+unsafe extern "system" fn hk_write_file_gather(h: *mut c_void, segs: *const u64, n: u32, rsv: *mut u32, ov: *mut c_void) -> i32 {
+    type F = unsafe extern "system" fn(*mut c_void, *const u64, u32, *mut u32, *mut c_void) -> i32;
+    let orig = orig!(O_WRITE_FILE_GATHER as F);
+    ensure_segments(segs, n);
+    orig(h, segs, n, rsv, ov)
 }
 
 unsafe extern "system" fn hk_delete_file_w(n: *const u16) -> i32 {
@@ -1207,6 +1307,11 @@ pub fn install() -> Result<(), String> {
         ("RemoveDirectoryW", hk_remove_dir_w as usize, &O_REMOVE_DIR_W),
         ("DeleteFileW", hk_delete_file_w as usize, &O_DELETE_FILE_W),
         ("ReadFile", hk_read_file as usize, &O_READ_FILE),
+        ("ReadFileEx", hk_read_file_ex as usize, &O_READ_FILE_EX),
+        ("ReadFileScatter", hk_read_file_scatter as usize, &O_READ_FILE_SCATTER),
+        ("WriteFile", hk_write_file as usize, &O_WRITE_FILE),
+        ("WriteFileEx", hk_write_file_ex as usize, &O_WRITE_FILE_EX),
+        ("WriteFileGather", hk_write_file_gather as usize, &O_WRITE_FILE_GATHER),
         ("MoveFileExW", hk_move_file_ex_w as usize, &O_MOVE_FILE_EX_W),
         ("MoveFileWithProgressW", hk_move_file_with_progress_w as usize, &O_MOVE_FILE_PROGRESS_W),
         ("CopyFileExW", hk_copy_file_ex_w as usize, &O_COPY_FILE_EX_W),
@@ -1250,7 +1355,7 @@ mod tests {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_WRITE};
     use windows_sys::Win32::Storage::FileSystem::{
         CopyFile2, CopyFileExW, CopyFileW, CreateFileW, MoveFileExW, COPYFILE2_EXTENDED_PARAMETERS,
-        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+        CREATE_ALWAYS, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, OPEN_ALWAYS,
     };
 
     struct HookFixture {
@@ -1344,8 +1449,9 @@ mod tests {
     fn create_always_reports_existing_game_file() {
         let f = HookFixture::new("create_always");
         let overwrite = |path| {
-            let decision = f.vfs.open_decision(path, GENERIC_WRITE, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL);
+            let decision = f.vfs.open_decision_staged(path, GENERIC_WRITE, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL);
             let handle = apply_open_decision(
+                &f.vfs,
                 decision,
                 CREATE_ALWAYS,
                 || panic!("game paths must go through the overlay"),
@@ -1374,8 +1480,9 @@ mod tests {
         assert_eq!(std::fs::read(f.game().join("data/hello.txt")).unwrap(), b"original");
 
         assert_eq!(overwrite(r"G:\data\new.txt"), 0);
-        let decision = f.vfs.open_decision(r"G:\data\gone.txt", GENERIC_WRITE, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL);
+        let decision = f.vfs.open_decision_staged(r"G:\data\gone.txt", GENERIC_WRITE, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL);
         let handle = apply_open_decision(
+            &f.vfs,
             decision,
             CREATE_ALWAYS,
             || panic!("expected overlay redirection"),
@@ -1390,6 +1497,70 @@ mod tests {
 
         f.vfs.delete_file(r"data\gone.txt").unwrap();
         assert_eq!(overwrite(r"G:\data\gone.txt"), 0, "creating a whited-out file");
+    }
+
+    #[test]
+    fn failed_create_file_preserves_whiteout_and_last_error() {
+        let f = HookFixture::new("failed_create_whiteout");
+        f.vfs.delete_file(r"data\gone.txt").unwrap();
+        assert!(f.vfs.is_whiteout(r"data\gone.txt"));
+
+        let writes_before = f.vfs.redirected_writes();
+
+        // A failed CreateFile* against a whited-out game file must not clear its whiteout
+        // or resurrect the deleted original file.
+        for disp in [CREATE_NEW, CREATE_ALWAYS, OPEN_ALWAYS] {
+            let staged = f.vfs.open_decision_staged(r"G:\data\gone.txt", GENERIC_WRITE, disp, FILE_ATTRIBUTE_NORMAL);
+            let handle = apply_open_decision(
+                &f.vfs,
+                staged,
+                disp,
+                || panic!("expected overlay redirection"),
+                |_, _| {
+                    unsafe { SetLastError(vfs::ERROR_ACCESS_DENIED) };
+                    INVALID_HANDLE_VALUE
+                },
+            );
+            assert_eq!(handle, INVALID_HANDLE_VALUE);
+            assert_eq!(unsafe { GetLastError() }, vfs::ERROR_ACCESS_DENIED);
+            assert!(f.vfs.is_whiteout(r"data\gone.txt"), "whiteout must remain after failed open (disp={disp})");
+            assert_eq!(f.read_vfs(r"G:\data\gone.txt"), None, "deleted original must not resurrect (disp={disp})");
+        }
+        assert_eq!(f.vfs.redirected_writes(), writes_before);
+
+        // Once CreateFileW actually succeeds, the whiteout clears and Win32 last-error is preserved.
+        let staged = f.vfs.open_decision_staged(r"G:\data\gone.txt", GENERIC_WRITE, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL);
+        let handle = apply_open_decision(
+            &f.vfs,
+            staged,
+            CREATE_ALWAYS,
+            || panic!("expected overlay redirection"),
+            |p, d| unsafe {
+                CreateFileW(p, GENERIC_WRITE, 0, std::ptr::null(), d, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut())
+            },
+        );
+        let err = unsafe { GetLastError() };
+        assert_ne!(handle, INVALID_HANDLE_VALUE);
+        assert_eq!(err, 0);
+        assert_ne!(unsafe { CloseHandle(handle) }, 0);
+        assert!(!f.vfs.is_whiteout(r"data\gone.txt"));
+        assert_eq!(f.read_vfs(r"G:\data\gone.txt").as_deref(), Some(&b""[..]));
+
+        // Re-opening the overlay file with OPEN_ALWAYS must preserve ERROR_ALREADY_EXISTS across commit_write.
+        let staged = f.vfs.open_decision_staged(r"G:\data\gone.txt", GENERIC_WRITE, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL);
+        let handle = apply_open_decision(
+            &f.vfs,
+            staged,
+            OPEN_ALWAYS,
+            || panic!("expected overlay redirection"),
+            |p, d| unsafe {
+                CreateFileW(p, GENERIC_WRITE, 0, std::ptr::null(), d, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut())
+            },
+        );
+        let err = unsafe { GetLastError() };
+        assert_ne!(handle, INVALID_HANDLE_VALUE);
+        assert_eq!(err, vfs::ERROR_ALREADY_EXISTS);
+        assert_ne!(unsafe { CloseHandle(handle) }, 0);
     }
 
     fn real_move(s: *const u16, d: *const u16, f: u32) -> i32 {

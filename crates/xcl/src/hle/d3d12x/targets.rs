@@ -7,6 +7,11 @@
 //! the first one. A black picture over a scene that was drawn tells a lost composite from a scene
 //! that never was; the passes after the scene's (a few draws each) are among the last ranks.
 //! `XCL_DUMP_AFTER_S=<s>`: no frame is dumped until `s` seconds after the first present.
+//! `XCL_DUMP_ON=<file>`: no frame is dumped until `file` appears (`touch` it at the scene to look
+//! at); every 15th present looks for it and removes it, and the next `frames` frames with at least
+//! `work` draws and dispatches are dumped – again each time the file appears. The path is as the
+//! title's process sees it: under Wine, `Z:\tmp\dump` is `/tmp/dump`. `XCL_DUMP_AFTER_S` is not
+//! used then.
 //!
 //! A draw counts for the frame whose PresentX follows its recording (bundles, and lists executed
 //! twice or never, are not exact); an ExecuteIndirect counts once, whatever its count.
@@ -35,7 +40,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -103,6 +108,12 @@ fn parse(v: &str) -> Option<(u64, u64, usize)> {
 /// `XCL_DUMP_AFTER_S`: seconds, fractions too (None: not a number of seconds)
 fn parse_after(v: &str) -> Option<Duration> {
     v.trim().parse::<f64>().ok().and_then(|s| Duration::try_from_secs_f64(s).ok())
+}
+
+/// `XCL_DUMP_ON`: the file whose appearance starts a dump
+fn dump_on() -> Option<&'static str> {
+    static F: OnceLock<Option<String>> = OnceLock::new();
+    F.get_or_init(|| std::env::var("XCL_DUMP_ON").ok().filter(|v| !v.trim().is_empty())).as_deref()
 }
 
 pub fn enabled() -> bool {
@@ -310,6 +321,15 @@ fn due(c: &Config, work: u64, done: u64, since: Duration) -> bool {
     work >= c.work && done < c.frames && since >= c.after
 }
 
+/// `XCL_DUMP_ON` looks for its file at this many presents
+const DUMP_ON_EVERY: u64 = 15;
+
+/// Whether the dump `XCL_DUMP_ON` waits for is asked for at present `n`: the file is there (looked
+/// for at every `DUMP_ON_EVERY`th present) and could be removed, so that it asks once.
+fn asked(file: &str, n: u64) -> bool {
+    n % DUMP_ON_EVERY == 0 && std::fs::remove_file(file).is_ok()
+}
+
 /// The title presents: a frame that did enough work is dumped at the next present that copies
 /// (one still waiting for that is kept, and this one dropped).
 pub fn frame_end() {
@@ -317,6 +337,27 @@ pub fn frame_end() {
     static T0: OnceLock<Instant> = OnceLock::new();
     let t0 = *T0.get_or_init(Instant::now);
     let f = FRAME.lock().unwrap().take().unwrap_or_default();
+    if let Some(file) = dump_on() {
+        static PRESENTS: AtomicU64 = AtomicU64::new(0);
+        static ARMED: AtomicBool = AtomicBool::new(false);
+        if !ARMED.load(Ordering::Relaxed) {
+            if !asked(file, PRESENTS.fetch_add(1, Ordering::Relaxed)) {
+                return;
+            }
+            crate::xlog_info!("D3D12.X: XCL_DUMP_ON: {file} found, the next {} frame(s) with {} draws and dispatches are dumped", c.frames, c.work);
+            DONE.store(0, Ordering::Relaxed);
+            ARMED.store(true, Ordering::Relaxed);
+        }
+        let done = DONE.load(Ordering::Relaxed);
+        if done >= c.frames {
+            ARMED.store(false, Ordering::Relaxed);
+            return;
+        }
+        if due(&c, f.work, done, Duration::MAX) {
+            PENDING.lock().unwrap().get_or_insert(f);
+        }
+        return;
+    }
     if !due(&c, f.work, DONE.load(Ordering::Relaxed), t0.elapsed()) {
         return;
     }
@@ -752,6 +793,24 @@ mod tests {
         assert!(!due(&c, 99, 0, Duration::from_secs(40)), "too little work");
         assert!(due(&c, 100, 1, Duration::from_secs(40)));
         assert!(!due(&c, 100, 2, Duration::from_secs(40)), "frames all dumped");
+    }
+
+    #[test]
+    fn a_file_asks_for_one_dump_and_is_looked_for_every_fifteenth_present() {
+        let file = std::env::temp_dir().join(format!("xcl-dump-on-{}", std::process::id()));
+        let path = file.to_str().unwrap();
+        let _ = std::fs::remove_file(&file);
+        assert!(!asked(path, 0), "no file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(!asked(path, 1), "not a present that looks");
+        assert!(file.exists(), "a present that does not look leaves the file");
+        assert!(asked(path, DUMP_ON_EVERY));
+        assert!(!file.exists(), "the file is removed");
+        assert!(!asked(path, 2 * DUMP_ON_EVERY), "it asked once");
+        // the wait for the file replaces XCL_DUMP_AFTER_S
+        let c = Config { work: 100, frames: 2, after: Duration::from_secs(30), targets: DUMPED };
+        assert!(due(&c, 100, 0, Duration::MAX));
+        assert!(!due(&c, 100, 2, Duration::MAX), "frames all dumped");
     }
 
     #[test]

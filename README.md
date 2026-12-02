@@ -34,10 +34,6 @@ XCL is a compatibility layer that runs Xbox Series X|S (GDK) games you own on a 
 
 ## Games
 
-<p align="center">
-  <img src="assets/readme/status.svg" width="100%" alt="A newer retail game, about 60 % of the way to playable (estimate): ~4 s to its first frame, 30 fps in its menus, ~5 fps in its 3D world, 100 % of its shaders translate">
-</p>
-
 | Game | State | What works | Limits |
 |---|---|---|---|
 | **Minecraft Preview**<br><sub>`Microsoft.MinecraftBeta` 1.18.3064.0</sub> | ✅&nbsp;playable | fully playable | – |
@@ -147,7 +143,7 @@ A gamepad is recommended ([Controls](#controls)). The game folder is never modif
 
 | Feature | State | What it does | Verified by |
 |---|---|---|---|
-| **Shader recompiler** | ✅ | RDNA2 → HLSL → DXIL: VS, PS, CS, mesh (NGG), GS; atomics, LDS, scratch, images, samplers incl. static ones, wave ops, ray-tracing instructions; structured control flow; parallel DXC, disk cache | 26 698 / 26 698 programs of the retail pack; 0 DXC errors on random samples; per-instruction GPU tests |
+| **Shader recompiler** | ✅ | RDNA2 → HLSL → DXIL: VS, PS, CS, mesh (NGG), GS; atomics, LDS, scratch, images, samplers incl. static ones, wave ops, ray-tracing instructions; structured control flow; `s_load*` aligns each address component before addition; parallel DXC, disk cache | 26 698 / 26 698 programs of the retail pack; 0 DXC errors on random samples; per-instruction GPU tests |
 | **Pipelines** | ✅ | PSOs from console shaders: VS+PS, CS, MS+PS, VS+GS+PS; root signature with the shaders' static samplers; non-blocking creation – a pipeline whose shaders are not compiled yet gets a stand-in at once and is built in the background | GPU tests drawing the game's own VS / PS pairs, also built in the background |
 | **D3D12.X compute** | ✅ | console device slots, console descriptor heaps (T# / V# / S#), buffers at their console addresses, compute command lists recorded in the console format and replayed (tables, barriers with console flag translation, clears, copies) | the game's BVH builder and FSR 4 record and run through XCL |
 | **D3D12.X graphics** | ✅ | device, resources and heaps (also placed in title memory), pipelines; the title's graphics command lists – draws, indirect draws, graphics root arguments, barriers, copies, clears – and command lists recorded by console code, replayed; `PresentX` and frame pacing into an XCL window | Minecraft Preview plays its worlds (millions of draws, none skipped); Fortnite and XDefiant draw their screens |
@@ -474,6 +470,9 @@ Fill the reusable DXIL cache ahead of a run with the read-only package wrapper. 
   `XCL_DUMP_TARGETS=<draws>[,<frames>]` logs, for the first frames with that many draws and dispatches,
   each render target and the depth buffer drawn into (draws ran / stand-in / PC / skipped) and dumps
   the eight drawn into most (`target<k>_<n>.bmp`); `XCL_DUMP_AFTER_S=<s>` waits `s` seconds first.
+  `XCL_DUMP_ON=<file>` waits for `file` instead: each time it appears (looked for every 15th present
+  and removed), the next frames are dumped, so `touch /tmp/dump` at a scene dumps that scene (under
+  Wine the path is the title's, `XCL_DUMP_ON=Z:\tmp\dump`).
   `XCL_CAPTURE_FRAME=<draws>[,<s>]` writes the command stream of the first frame with that many draws
   and dispatches (`s` seconds after the first present at the earliest) to `capture_<frame>/` next to
   the log: `frame.jsonl` (every submit, barrier, copy, clear, draw and dispatch in the order the GPU got
