@@ -376,6 +376,15 @@ impl PageMap {
         PageMap { first: va & !(Self::PAGE - 1), at: at.into_boxed_slice() }
     }
 
+    /// Every byte lies on an explicitly unmapped page of this snapshot. Addresses outside
+    /// the table, tagged default-view pages and ordinary backing all take the usual read.
+    pub(super) fn explicitly_unmapped(&self, at: usize, len: usize) -> bool {
+        let Some(first) = at.checked_sub(self.first) else { return false };
+        let Some(last) = len.checked_sub(1).and_then(|n| at.checked_add(n)) else { return false };
+        let pages = first / Self::PAGE..=(last - self.first) / Self::PAGE;
+        self.at.get(pages).is_some_and(|backing| backing.iter().all(|&p| p == 0))
+    }
+
     /// Read adjacent pages in one operation when they have adjacent backing addresses and
     /// the same mapping type. A failed read of mapped pages falls back to the original
     /// page boundaries so one decommitted page cannot erase its readable neighbours.
@@ -917,6 +926,24 @@ pub(super) unsafe fn submit(dev: &ID3D12Device, queue: &ID3D12CommandQueue, item
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicitly_unmapped_requires_every_touched_page_to_be_a_table_hole() {
+        let page = PageMap::PAGE;
+        let base = 0x4000_0000;
+        let map = PageMap::new(base + 15, vec![0x8000_0000, 0, 0, 0x9000_0001, 0]);
+        assert!(map.explicitly_unmapped(base + page, 2 * page));
+        assert!(map.explicitly_unmapped(base + page + 1, 2 * page - 2));
+        assert!(map.explicitly_unmapped(base + 3 * page - 1, 1));
+        assert!(map.explicitly_unmapped(base + 5 * page - 1, 1));
+        for (at, len) in [
+            (base, 1), (base + page - 1, 2), (base + 3 * page - 1, 2),
+            (base + 3 * page, 1), (base + 5 * page - 1, 2),
+            (base - 1, 2), (base + 5 * page, 1), (base + page, 0), (usize::MAX, 2),
+        ] {
+            assert!(!map.explicitly_unmapped(at, len), "{at:#x} + {len:#x}");
+        }
+    }
 
     /// The written pages of a texture are compared one by one: a page never compared has changed,
     /// one that holds what it held has not, the bytes next to the texture on its first and last

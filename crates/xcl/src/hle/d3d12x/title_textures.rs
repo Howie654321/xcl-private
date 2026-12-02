@@ -3023,11 +3023,30 @@ unsafe fn map_levels_with_texels_in<const PROFILE: bool>(r: &ID3D12Resource, va:
         return Vec::new();
     }
     let Some(tex) = tex.texels() else { return Vec::new() };
-    let c = &tex.chain;
     let source = PROFILE.then(std::time::Instant::now);
+    let (count, present, inspect) = levels_with_texels::<PROFILE>(va, tex, pages, timing);
+    if let Some(source) = source {
+        let mapping = std::time::Instant::now();
+        timing.source += mapping.duration_since(source).saturating_sub(inspect);
+        let mapped = map_levels_from_present(r, count, present);
+        timing.tile_mapping += mapping.elapsed();
+        mapped
+    } else {
+        map_levels_from_present(r, count, present)
+    }
+}
+
+unsafe fn levels_with_texels<const PROFILE: bool>(va: usize, tex: &xg::Surface, pages: Option<&texture_upload::PageMap>,
+    timing: &mut super::submit_cost::TexturePreparation,
+) -> (usize, Vec<u32>, std::time::Duration) {
+    let c = &tex.chain;
     let mut inspect = std::time::Duration::ZERO;
     let (count, present) = if tex.depth > 0 {
-        let present = texture_upload::read(pages, va, tex.size() as usize, |mem| {
+        let size = tex.size() as usize;
+        if pages.is_some_and(|m| m.explicitly_unmapped(va, size)) {
+            return (c.levels.len(), Vec::new(), inspect);
+        }
+        let present = texture_upload::read(pages, va, size, |mem| {
             time_texture_scan::<PROFILE, _>(&mut inspect, || {
                 (0..c.levels.len()).filter(|&i| c.volume_has_nonzero(mem, i)).map(|i| i as u32).collect()
             })
@@ -3038,7 +3057,11 @@ unsafe fn map_levels_with_texels_in<const PROFILE: bool>(r: &ID3D12Resource, va:
         let n = tex.array as usize * c.levels.len();
         let mut present = Vec::new();
         for s in 0..tex.array as usize {
-            texture_upload::read(pages, va + s * c.slice_bytes, c.slice_bytes, |slice| {
+            let at = va + s * c.slice_bytes;
+            if pages.is_some_and(|m| m.explicitly_unmapped(at, c.slice_bytes)) {
+                continue;
+            }
+            texture_upload::read(pages, at, c.slice_bytes, |slice| {
                 time_texture_scan::<PROFILE, _>(&mut inspect, || {
                     for i in 0..c.levels.len() {
                         if c.level_has_nonzero(slice, i, s) {
@@ -3051,15 +3074,7 @@ unsafe fn map_levels_with_texels_in<const PROFILE: bool>(r: &ID3D12Resource, va:
         if PROFILE { timing.inspect_2d += inspect; }
         (n, present)
     };
-    if let Some(source) = source {
-        let mapping = std::time::Instant::now();
-        timing.source += mapping.duration_since(source).saturating_sub(inspect);
-        let mapped = map_levels_from_present(r, count, present);
-        timing.tile_mapping += mapping.elapsed();
-        mapped
-    } else {
-        map_levels_from_present(r, count, present)
-    }
+    (count, present, inspect)
 }
 
 #[inline]
@@ -4371,6 +4386,53 @@ pub(super) unsafe fn prepare_texture_download(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_holes_preserve_array_slice_mip_tail_and_volume_texels() {
+        const PAGE: usize = 64 << 10;
+        let va = 0x7e40_0000_0000;
+        for desc in [console_desc(3, 512, 256, 3, 4, 28, 0x119), console_desc(4, 128, 64, 8, 4, 28, 0x115)] {
+            let texture = xg::Texture::new(&desc).unwrap();
+            let s = texture.texels().unwrap();
+            let size = s.size() as usize;
+            let mut buffer = vec![0u8; size + PAGE];
+            let start = buffer.as_ptr() as usize;
+            let physical = start.next_multiple_of(PAGE);
+            let offset = physical - start;
+            let bytes = &mut buffer[offset..offset + size];
+            let mip = 2;
+            let l = s.chain.levels[mip];
+            let texels = vec![0x95; l.width * l.height * l.depth * s.bpe as usize];
+            let expected_sub = if s.depth == 0 {
+                let slice = s.chain.slice_bytes;
+                assert_eq!(slice % PAGE, 0);
+                s.chain.tile_level(&mut bytes[slice..slice * 2], mip, 1, &texels);
+                s.chain.levels.len() + mip
+            } else {
+                s.chain.tile_volume(bytes, mip, &texels);
+                mip
+            };
+            let holes = texture_upload::PageMap::new(va, vec![0; size.div_ceil(PAGE)]);
+            // Keep real backing only where it contains texels. The default-view tag must read
+            // the backing too. Other pages, including the other two array slices, are real holes.
+            for tag in [0, 1] {
+                let pages = bytes.chunks(PAGE).enumerate().map(|(i, page)| {
+                    if page.iter().any(|&b| b != 0) { (physical + i * PAGE) | tag } else { 0 }
+                }).collect();
+                let mixed = texture_upload::PageMap::new(va, pages);
+                for (at, table, expected) in [(va, Some(&holes), vec![]), (va, Some(&mixed), vec![expected_sub as u32]),
+                                              (physical, None, vec![expected_sub as u32])] {
+                    let (count, actual, _) = unsafe { levels_with_texels::<false>(at, s, table, &mut Default::default()) };
+                    let reference = unsafe { subresources_in(at, &texture, table) };
+                    assert_eq!(count, reference.len());
+                    assert_eq!(actual, expected);
+                    let present: Vec<_> = reference.iter().enumerate().filter(|(_, sub)| sub.data.iter().any(|&b| b != 0))
+                        .map(|(i, _)| i as u32).collect();
+                    assert_eq!(actual, present, "all backing read and detiled");
+                }
+            }
+        }
+    }
 
     /// A 64x64 R8 texture's upload from memory full of `value`, with that memory.
     fn r8_item(texture: &ID3D12Resource, value: u8) -> (texture_upload::Item, Vec<u8>) {
